@@ -1,8 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/logo_per_dark.png">
-    <img src="docs/logo_per.png" alt="TorReader PDF" width="140">
-  </picture>
+  <img src="docs/logo_2.5.png" alt="TorReader PDF" width="128">
 </p>
 <h1 align="center">TorReader PDF</h1>
 <p align="center">
@@ -52,8 +49,6 @@ Full notes: [Release 2.5.0](https://github.com/FelixNgH/TorreaderPDF/releases/ta
 
 #### 2.4
 
-![What's new in TorReader PDF 2.4](docs/screenshots/whats_new_2.4.png)
-
 - **New interface** — high-contrast light and dark themes, consistent borders and selection
   states, and a neutral desk so the page edge is always visible.
 - **OCR for scanned documents — 10 languages.** Vietnamese, English, Chinese (Simplified and
@@ -86,17 +81,7 @@ Full notes: [`RELEASE_NOTES_2.4.md`](RELEASE_NOTES_2.4.md)
 
 </details>
 
-<details>
-<summary>More screenshots (2.5 markup &amp; comments · 2.4 dark mode, search, OCR, merge)</summary>
-<br>
-
-| | |
-|---|---|
-| ![Markup and comments — 2.5](docs/screenshots/2.5/markup.png) | ![Dark mode](docs/screenshots/02_dark_mode.png) |
-| ![Markup](docs/screenshots/05_markup.png) | ![Full-text search](docs/screenshots/04_search.png) |
-| ![OCR](docs/screenshots/10_ocr.png) | ![Merge PDFs](docs/screenshots/09_merge_dialog.png) |
-
-</details>
+![Markup and comments in TorReader PDF 2.5](docs/screenshots/2.5/markup.png)
 
 ### ⬇ Download
 
@@ -170,7 +155,7 @@ TorReader PDF is listed in its category, not on a pedestal.
 | Okular (KDE) | ● | ● | ◐ | ● | ◐ | ○ | ○ | ◐ | ● | ○ | ● | ○ |
 | Qoppa Studio Viewer | ● | ○ | ○ | ● | ◐ | ○ | ○ | ◐ | ● | ○ | ● | ○ |
 | Sumatra PDF | ● | ● | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| **TorReader PDF** | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| **TorReader PDF** | ● | ◐ | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | Xodo PDF | ● | ○ | ○ | ◐ | ◐ | ● | ● | ● | ● | ○ | ◐ | ◐ |
 | **Self-hosted** | | | | | | | | | | | | |
 | PDF Arranger | ● | ● | ◐ | ● | ○ | ● | ● | ○ | ○ | ○ | ◐ | ○ |
@@ -192,7 +177,8 @@ Source data: [`docs/compare_matrix.csv`](docs/compare_matrix.csv).</sub>
 
 ## FAQ
 
-**Is it free?** Yes — free and open-source (MIT). No ads, no account, no watermark.
+**Is it free?** Yes — free to use, no ads, no account, no watermark. The application shell is
+open source (MIT); some 2.5 components are closed (see [License](#license)).
 
 **Do I need to install it?** No. Unzip and run on Windows; `chmod +x` the AppImage on Linux.
 
