@@ -20,7 +20,7 @@ No installer, no account, no upload, no internet required. A **300-page A1 CAD s
 one to two seconds and scrolls without freezing: pages render in short interruptible slices
 backed by a memory + disk cache, and off-screen pages are evicted so RAM stays flat.
 
-![TorReader PDF demo](docs/screenshots/demo.gif)
+![TorReader PDF 2.5 — drawing set with the Tools panel](docs/screenshots/2.5/viewer.png)
 
 ### ✨ What's new in 2.5
 
@@ -87,12 +87,12 @@ Full notes: [`RELEASE_NOTES_2.4.md`](RELEASE_NOTES_2.4.md)
 </details>
 
 <details>
-<summary>More screenshots (viewer, dark mode, markup, search, OCR, merge)</summary>
+<summary>More screenshots (2.5 markup &amp; comments · 2.4 dark mode, search, OCR, merge)</summary>
 <br>
 
 | | |
 |---|---|
-| ![Viewer](docs/screenshots/01_main_viewer.png) | ![Dark mode](docs/screenshots/02_dark_mode.png) |
+| ![Markup and comments — 2.5](docs/screenshots/2.5/markup.png) | ![Dark mode](docs/screenshots/02_dark_mode.png) |
 | ![Markup](docs/screenshots/05_markup.png) | ![Full-text search](docs/screenshots/04_search.png) |
 | ![OCR](docs/screenshots/10_ocr.png) | ![Merge PDFs](docs/screenshots/09_merge_dialog.png) |
 
