@@ -35,52 +35,6 @@ PDF tools, all free, portable and offline:
 
 Full notes: [Release 2.5.0](https://github.com/FelixNgH/TorreaderPDF/releases/tag/v2.5.0)
 
-### 🧩 The TorReader suite
-
-| | |
-|---|---|
-| **TorReader PDF** (this repo) | Desktop PDF reader/editor for Windows and Linux — free, portable, offline. |
-| **[TorReader PDF Online](https://drive.torreader.cloud)** | Your PDFs in the browser: view, search and mark up large drawing sets, and let **Claude or ChatGPT** read them through a connector. |
-| **[TorSlides](https://torreader.cloud/torslides.html)** | Present PDF drawings as slides — no PowerPoint needed. |
-| **[TorReader 3D](https://torreader.cloud/torreader-3d.html)** | Open SketchUp, GLB and IFC models (even 1 GB), measure, cut sections and export elevations to DXF. |
-
-<details>
-<summary>Earlier releases (2.4.x)</summary>
-
-#### 2.4
-
-- **New interface** — high-contrast light and dark themes, consistent borders and selection
-  states, and a neutral desk so the page edge is always visible.
-- **OCR for scanned documents — 10 languages.** Vietnamese, English, Chinese (Simplified and
-  Traditional), Japanese, Korean, French, Russian, Portuguese, Spanish. Bundled in the app, fully
-  offline, and **your file is never modified** — the recognised text lives in memory only.
-- **Select, find and copy text — in PDFs and in scans.** Character-level selection across lines
-  and pages, double-click for a word, triple-click for a line. Search ignores diacritics by
-  default, so `MAT` also finds `MẶT`. Results scroll straight to the match.
-- **Links work** — internal links jump and briefly outline the target; external links show the
-  full address and ask before opening.
-- **Faster** — one shared page cache means a page is parsed once instead of several times.
-
-Full notes: [`RELEASE_NOTES_2.4.md`](RELEASE_NOTES_2.4.md)
-
-**Point releases since 2.4**
-
-- **2.4.3** — stability with several large drawings open: closing a tab no longer crashes, switching
-  tabs keeps your page, zoom and markups, long freezes on dense CAD pages are gone, and memory with
-  three large files open drops to about 1 GB. In continuous mode, clicking a comment jumps to it in
-  the comment list. ([`RELEASE_NOTES_2.4.3.md`](RELEASE_NOTES_2.4.3.md))
-- **2.4.2** — the Text tool now writes a real FreeText annotation, so text you add is a proper PDF
-  comment that Acrobat and other PDF software can read and edit. Vietnamese types correctly into
-  annotations with any input method, text wraps to its box, and the box resizes by dragging a
-  corner. Fixes striped text over vector pages and a crash when closing a tab.
-  ([`RELEASE_NOTES_2.4.2.md`](RELEASE_NOTES_2.4.2.md))
-- **2.4.1** — markups appear the instant you draw them instead of re-rendering the page, and stay
-  visible through zoom and in continuous mode. Comments written in other PDF software keep their
-  own font and background. Heavy CAD drawings reopen in a fraction of a second.
-  ([`RELEASE_NOTES_2.4.1.md`](RELEASE_NOTES_2.4.1.md))
-
-</details>
-
 ![Markup and comments in TorReader PDF 2.5](docs/screenshots/2.5/markup.png)
 
 ### ⬇ Download
