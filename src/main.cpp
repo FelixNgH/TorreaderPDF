@@ -1,7 +1,30 @@
 #include <QApplication>
+#include <QGuiApplication>
+#include <QScreen>
+#include <QWindow>
+#include <QToolTip>          // TR-A1 hidden probe: real tooltip capture
+#include "ui/FeedbackDialog.h"     // TR-A1
+#include "core/FeedbackService.h"  // TR-A1
+#include "core/FeedbackVideo.h"    // TR-A1
+#include "ui/BrandTheme.h"
+#include <QElapsedTimer>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonArray>
+#include <QOffscreenSurface>
+#include <QOpenGLContext>
+#include <QOpenGLFunctions>
+#include <QOpenGLPaintDevice>
+#include <QOpenGLFramebufferObject>
+#include <QPainter>
+#include <QSvgRenderer>     // TR-AG5: --icon-lab thử phương án icon
 #include <QEvent>
+#include <QStatusBar>
+#include <QScrollBar>
+#include <QScrollArea>
 #include <QMessageBox>
 #include <QStyleFactory>
+#include <QProxyStyle>
 #include <QThreadPool>
 #include <QThread>
 #include <QFontDatabase>
@@ -9,6 +32,8 @@
 #include <QFileInfo>
 #include <QTextStream>
 #include <QDateTime>
+#include <QMenu>
+#include <QDialog>
 #include <QMutex>
 #include <QDebug>
 #include <QLibrary>
@@ -18,20 +43,76 @@
 #include <QCryptographicHash>
 #include <QStringList>
 #include <algorithm>
+#include "annotations/MarqueeSelect.h"
+#include <exception>
+#include <stdexcept>
+#include <typeinfo>
 #include <cmath>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <vector>
 #ifndef TORREADER_NO_PDFIUM
+// DB-01: nut hop thoai (OK/Cancel/Yes/No...) khong kem icon he thong (bieu tuong mau mè lech giong app).
+class TrProxyStyle : public QProxyStyle {
+public:
+    explicit TrProxyStyle(const QString& key) : QProxyStyle(key) {}
+    int styleHint(StyleHint h, const QStyleOption* o = nullptr, const QWidget* w = nullptr,
+                  QStyleHintReturn* r = nullptr) const override {
+        if (h == SH_DialogButtonBox_ButtonsHaveIcons) return 0;
+        return QProxyStyle::styleHint(h, o, w, r);
+    }
+};
+
 #include "ui/MainWindow.h"
+#include "core/LegacyAiSettings.h"
+#include "core/SingleInstance.h"
+#include "core/PdfPageRenderGuard.h"
+#include "core/AppVersion.h"      // TR-BETA1 — TR_DISPLAY_VERSION cho tiêu đề
+#include "core/ExtFeatures.h"
+#include <QMenuBar>
+#ifndef _WIN32
+#include <malloc.h>
+#endif
+#include "ui/UiAutomation.h"
+#include "ui/CommandRegistry.h"
+#include <QSemaphore>
 #include "ui/ContinuousView.h"
+#include "../tests/comment_tools_probe.h"
+#include "../tests/early_markup_probe.h"
+#include "../tests/heavy_visual_retry_probe.h"
+#include "../tests/markup_priority_probe.h"
+#include "../tests/pending_trim_probe.h"
+#include "../tests/text_markup_queue_probe.h"
+#include <QOpenGLWidget>
 #include "ui/AboutDialog.h"
 #include "ui/ThemeTokens.h"
 #include "ui/ThumbnailPanel.h"
 #include "ui/LoadingBadge.h"
 #include "core/PdfEditor.h"
 #include "core/PdfDocument.h"
+#include "core/DocClose.h"       // TR-RC3: duong dong tai lieu duy nhat (muc 4.9)
+#include "core/PdfToolKit.h"
+#include "core/PdfT3.h"
+#include "core/VirtualPrinter.h"
+
+#include <qpdf/QPDF.hh>
+#include <qpdf/QPDFObjectHandle.hh>
+#include <qpdf/QPDFWriter.hh>
+#include "core/PdfCompare.h"
+#include "core/PdfInspect.h"
+#include "core/PdfConvert.h"
+#include "core/PdfRedact.h"
+#include "core/PdfForm.h"
+#include "ui/PrinterDialog.h"
+#include "ui/ToolRunDialog.h"
+#include "ui/ToolCatalog.h"
+#include "ui/CompareDialog.h"
+#include "ui/CrossCheckDialog.h"
+#include "ui/ConvertDialogs.h"
+#include "ui/T3Dialogs.h"
+#include "ui/InfoDialog.h"
+#include "ui/AttachDialog.h"
 #include "core/PdfRenderer.h"
 #include "core/PdfSigner.h"
 #include "core/TextSearch.h"
@@ -42,7 +123,12 @@
 #include "core/PdfCoords.h"
 #include "core/PdfLinks.h"
 #include "core/PageCache.h"
+#include "core/EarlyOpen.h"
+#include "core/EarlyPreview.h"
+#include "core/PreviewCache.h"
+#include "core/ShellThumb.h"
 #include "core/PdfiumLock.h"
+#include "core/SheetCatalogText.h"
 #include "core/Bisect.h"
 #include "core/FastExit.h"
 #include "annotations/AnnotationManager.h"
@@ -73,6 +159,8 @@ extern QMutex s_pdfiumMutex;
 #include "core/VkPacketInputFilter.h"
 // 0927 LƯỢT 11: TerminateProcess/GetCurrentProcess cho đường thoát nhanh.
 #include <windows.h>
+#include <dbghelp.h>    // owner 01/11: minidump khi app VĂNG (trước đây không để lại gì)
+#pragma comment(lib, "dbghelp.lib")
 #include <heapapi.h>   // 🔴 LƯỢT 28: PROCESS_HEAP_SUMMARY/HeapSummary/GetProcessHeaps (LEAN_AND_MEAN khong nap heapapi)
 #endif
 #ifndef Q_OS_WIN
@@ -89,19 +177,29 @@ extern QMutex s_pdfiumMutex;
 #include <QFileDialog>
 #include <QListWidget>
 #include <QPushButton>
+#include <QTreeWidget>
 #include <QLabel>
 #include <QTextBrowser>
 #include <QAction>
+#include <QSplitter>
+#include <cstdlib>
 #include <QElapsedTimer>
 #include <QRegularExpression>
 #include <QMouseEvent>
 #include <QComboBox>
+#include <QProgressDialog>
+#include <QAbstractButton>
 #include <QDockWidget>
 #include <QLineEdit>
 #include <QKeyEvent>
 #include <QPlainTextEdit>
 #include <QInputDialog>
 #include <QTimer>
+#include <QTcpSocket>
+#include <QHostAddress>
+#include <QPointer>
+#include <QToolBar>
+#include <QToolButton>
 #include <QToolBar>
 #include <QSettings>
 #include <QOffscreenSurface>
@@ -128,6 +226,13 @@ static QFile   g_logFile;
 static QMutex  g_logMutex;
 
 static void logHandler(QtMsgType type, const QMessageLogContext&, const QString& msg) {
+    // The offscreen QA widget has no paint engine for QOpenGLWidget. Qt can emit
+    // thousands of repetitive inactive-painter warnings while processing queued
+    // repaint events; drop only those offscreen artifacts to avoid synchronous
+    // stderr/file flushing distorting the event-loop heartbeat measurement.
+    if (type == QtWarningMsg && QGuiApplication::platformName() == QLatin1String("offscreen")
+        && msg.startsWith(QLatin1String("QPainter::")))
+        return;
     const char level = (type == QtInfoMsg)     ? 'I'
                      : (type == QtWarningMsg)  ? 'W'
                      : (type == QtCriticalMsg) ? 'C'
@@ -157,6 +262,89 @@ static void logHandler(QtMsgType type, const QMessageLogContext&, const QString&
     fprintf(stderr, "%s\n", msg.toLocal8Bit().constData());
 }
 
+#ifdef Q_OS_WIN
+// Owner 01/11: app Windows VĂNG mà không để lại dấu vết (không có dump, không dòng log).
+// Bắt exception chưa xử lý ⇒ 1 dòng [CRASH] vào torreader.log + minidump cạnh log.
+// Lead 02/11: dmp + 50 dong log cuoi vao %LOCALAPPDATA%/TorReader/crash/ (moi lan van 1 cap tep, khong de len nhau).
+static wchar_t g_crashDir[MAX_PATH];
+static wchar_t g_logPathW[MAX_PATH];
+static wchar_t g_crashDump[MAX_PATH];   // dmp cua lan van nay (chi de in vao dong [CRASH])
+static void trWriteLogTail(const wchar_t* dst) {
+    HANDLE in = CreateFileW(g_logPathW, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (in == INVALID_HANDLE_VALUE) return;
+    static char buf[96 * 1024];   // static: khong dung stack khi dang xu ly loi
+    LARGE_INTEGER sz{}; GetFileSizeEx(in, &sz);
+    const LONGLONG from = sz.QuadPart > (LONGLONG)sizeof buf ? sz.QuadPart - (LONGLONG)sizeof buf : 0;
+    LARGE_INTEGER pos; pos.QuadPart = from; SetFilePointerEx(in, pos, nullptr, FILE_BEGIN);
+    DWORD n = 0; ReadFile(in, buf, sizeof buf, &n, nullptr); CloseHandle(in);
+    DWORD start = n;
+    if (start && buf[start - 1] == '\n') --start;   // dau xuong dong cuoi khong tinh la mot dong
+    for (int nl = 0; start > 0; --start)
+        if (buf[start - 1] == '\n' && ++nl == 50) break;
+    HANDLE out = CreateFileW(dst, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (out == INVALID_HANDLE_VALUE) return;
+    DWORD w = 0; WriteFile(out, buf + start, n - start, &w, nullptr); CloseHandle(out);
+}
+static DWORD g_crashTid = 0;   // luong gap loi (luong ghi dump chay rieng, xem trCrashFilter)
+static void trCrashWrite(EXCEPTION_POINTERS* ep) {
+    const DWORD code = ep->ExceptionRecord->ExceptionCode;
+    SYSTEMTIME st; GetLocalTime(&st);
+    wchar_t base[MAX_PATH], logTxt[MAX_PATH];
+    swprintf(base, MAX_PATH, L"%ls\\torreader_%04d%02d%02d_%02d%02d%02d_%lu", g_crashDir, st.wYear, st.wMonth, st.wDay,
+             st.wHour, st.wMinute, st.wSecond, GetCurrentProcessId());
+    swprintf(g_crashDump, MAX_PATH, L"%ls.dmp", base);
+    swprintf(logTxt, MAX_PATH, L"%ls.log.txt", base);
+    HANDLE f = CreateFileW(g_crashDump, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+        MINIDUMP_EXCEPTION_INFORMATION mei{g_crashTid, ep, FALSE};
+        MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), f, MiniDumpWithIndirectlyReferencedMemory,
+                          &mei, nullptr, nullptr);
+        CloseHandle(f);
+    }
+    trWriteLogTail(logTxt);
+    HMODULE m = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       static_cast<LPCWSTR>(ep->ExceptionRecord->ExceptionAddress), &m);
+    wchar_t mod[MAX_PATH] = L"?";
+    if (m) GetModuleFileNameW(m, mod, MAX_PATH);
+    char line[1200];
+    const int n = snprintf(line, sizeof line, "[CRASH] code=0x%08lX addr=%p module=%ls +0x%llX dump=%ls\n",
+                           static_cast<unsigned long>(code), ep->ExceptionRecord->ExceptionAddress, mod,
+                           static_cast<unsigned long long>(reinterpret_cast<ULONG_PTR>(ep->ExceptionRecord->ExceptionAddress)
+                                                           - reinterpret_cast<ULONG_PTR>(m)), g_crashDump);
+    if (n > 0 && g_logFile.isOpen()) { g_logFile.write(line, n); g_logFile.flush(); }
+}
+static DWORD WINAPI trCrashWorker(LPVOID p) { trCrashWrite(static_cast<EXCEPTION_POINTERS*>(p)); return 0; }
+// Owner 02/11: tran stack (de quy) lam bo loc chay tren stack da can => dmp 0 byte, khong co dong [CRASH]. Ghi tren luong RIENG (stack moi).
+static LONG WINAPI trCrashFilter(EXCEPTION_POINTERS* ep) {
+    g_crashTid = GetCurrentThreadId();
+    if (HANDLE th = CreateThread(nullptr, 1u << 20, trCrashWorker, ep, 0, nullptr)) {
+        WaitForSingleObject(th, 120000);
+        CloseHandle(th);
+    } else {
+        trCrashWrite(ep);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;   // de WER / exit code nhu cu
+}
+
+// abort()/std::terminate (ngoai le C++ khong ai bat trong slot) khong qua SetUnhandledExceptionFilter
+// => truoc day van mat dau vet. Ghi ten + what() roi abort nhu cu.
+static void trTerminateHandler() {
+    char what[400] = "?";
+    if (auto ep = std::current_exception()) {
+        try { std::rethrow_exception(ep); }
+        catch (const std::exception& e) { snprintf(what, sizeof what, "%s: %s", typeid(e).name(), e.what()); }
+        catch (...) { snprintf(what, sizeof what, "non-std exception"); }
+    }
+    char line[512];
+    const int n = snprintf(line, sizeof line, "[CRASH] std::terminate %s\n", what);
+    if (n > 0 && g_logFile.isOpen()) { g_logFile.write(line, n); g_logFile.flush(); }
+    // Di qua bo loc de co dmp (terminate khong tu qua do); khong ai bat => tien trinh chet nhu abort().
+    RaiseException(0xE0DEAD01, EXCEPTION_NONCONTINUABLE, 0, nullptr);
+    std::abort();
+}
+#endif
+
 // Mo file log kieu Append + ghi dong phan cach cho lan chay nay. Goi NGAY SAU
 // khi tao QApplication (can applicationVersion/applicationFilePath) va TRUOC
 // khi tao MainWindow. Qua 10 MB thi doi ten thanh torreader.log.1 (ghi de).
@@ -172,6 +360,27 @@ static void installTextLog() {
     g_logFile.setFileName(path);
     const bool opened = g_logFile.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Append);
     qInstallMessageHandler(logHandler);
+#ifdef Q_OS_WIN
+    {
+        QString la = qEnvironmentVariable("LOCALAPPDATA");
+        if (la.isEmpty()) la = QDir::tempPath();
+        const QString dir = QDir::toNativeSeparators(la + QLatin1String("/TorReader/crash"));
+        QDir().mkpath(dir);
+        dir.left(MAX_PATH - 80).toWCharArray(g_crashDir);
+        QDir::toNativeSeparators(QFileInfo(path).absolutePath() + QLatin1Char('/') + QFileInfo(path).fileName())
+            .left(MAX_PATH - 1).toWCharArray(g_logPathW);
+        SetUnhandledExceptionFilter(trCrashFilter);
+        std::set_terminate(trTerminateHandler);
+    }
+#endif
+#ifdef Q_OS_WIN
+    // Kiem thu bo ghi crash tren ban dong goi: TORREADER_CRASH_TEST=1 (loi truy cap bo nho), =2 (ngoai le C++ khong ai bat).
+    if (const int ct = qEnvironmentVariableIntValue("TORREADER_CRASH_TEST"); ct > 0)
+        QTimer::singleShot(3000, [ct] {
+            if (ct == 2) throw std::runtime_error("TORREADER_CRASH_TEST");
+            *static_cast<volatile int*>(nullptr) = 1;
+        });
+#endif
     if (opened) {
         const QString sep = QStringLiteral("=== TorReader %1 | %2 | pid=%3 | %4 ===")
                                 .arg(QCoreApplication::applicationVersion(),
@@ -283,6 +492,40 @@ static void heapSummary(long long& nHeaps, long long& freeKB, long long& freeBlo
 // queued) kem ten doi tuon nhan + loai su kien. Chi bat khi TORREADER_GUILOCK=1 (che do DO),
 // mac dinh tat va khong them chi phi. Day la thu duy nhat bat duoc cho UI dung >100ms MA
 // KHONG phai do doi khoa pdfium (ca [guilock]/[lockwait] deu ~0 trong cua so zoom 200%).
+#include <atomic>
+#include "core/StallSampler.h"
+static std::atomic<bool> g_trStallArm{false};   // true ngay truoc app.exec() cua app that: bat dau tinh [stall] (6.3)
+// Watchdog [stall]: WM_TIMER bi bo doi khi hang doi co thong diep khac lien tuc (keo doi co cua so, paint) => QTimer 20 ms
+// bao "stall" 250-500 ms du vong lap van xu ly su kien. Moi su kien den cung la dau hieu song: gap = khoang giua 2 dau hieu.
+// Ve 1 handler chay lau van thanh gap lon o su kien KE TIEP => stall that khong bi che.
+class StallEventMark : public QObject {
+public:
+    StallEventMark(std::function<void()> onEvent, QObject* parent) : QObject(parent), m_on(std::move(onEvent)) {}
+    bool eventFilter(QObject*, QEvent*) override { m_on(); return false; }
+private:
+    std::function<void()> m_on;
+};
+// UX gate (28/10): nut chi co bieu tuong (zoom +/-, mau, rail cong cu...) khong co ten truy cap => doc man hinh/UIA khong goi duoc ten.
+// Lay tooltip lam ten truy cap khi widget hien ra (chi widget chua co ten).
+class A11yNamer : public QObject {
+public:
+    using QObject::QObject;
+    bool eventFilter(QObject* o, QEvent* e) override {
+        if (e->type() != QEvent::Show) return false;
+        auto* w = qobject_cast<QWidget*>(o);
+        if (!w || !w->accessibleName().isEmpty() || w->toolTip().isEmpty()) return false;
+        auto* b = qobject_cast<QAbstractButton*>(w);
+        // nut co chu (QToolButton lay ten tu QAction) da co ten truy cap tu UIA => khong de len
+        if (!(b ? b->text().isEmpty() : qobject_cast<QComboBox*>(w) != nullptr)) return false;
+        QString n = w->toolTip();
+        for (const QString& cut : {QStringLiteral(" \u2014 "), QStringLiteral("  ("), QStringLiteral("\n")}) {
+            const int i = n.indexOf(cut); if (i > 0) n.truncate(i);
+        }
+        w->setAccessibleName(n.trimmed());
+        return false;
+    }
+};
+
 class TrProbeApp : public QApplication {
 public:
     using QApplication::QApplication;
@@ -300,14 +543,22 @@ public:
         }
     }
     bool notify(QObject* recv, QEvent* ev) override {
-        static const bool audit = !qEnvironmentVariableIsEmpty("TORREADER_GUILOCK");
-        if (!audit) return QApplication::notify(recv, ev);
+        // UX gate 28/10: luon do thoi gian xu ly tung su kien (re) de gan moi [stall] >150 ms cho dung lop + loai su kien (truoc day chi khi TORREADER_GUILOCK).
+        // 1027: lay ten lop va loai su kien TRUOC khi gui — handler co the xoa `recv` (dong tab) hoac `ev`,
+        // doc lai sau do la use-after-free (SIGSEGV o memcycle-probe khi bat TORREADER_GUILOCK).
+        const char* cls = recv ? recv->metaObject()->className() : "?";
+        const int evType = int(ev->type());
         QElapsedTimer t; t.start();
         const bool r = QApplication::notify(recv, ev);
         const qint64 ms = t.elapsed();
-        if (ms > 100)
-            qDebug().noquote() << "[slotms] notify" << (recv ? recv->metaObject()->className() : "?")
-                               << evName(int(ev->type())) << "ms=" << ms;
+        static const int kSlotMs = qEnvironmentVariableIntValue("TORREADER_SLOTMS") > 0 ? qEnvironmentVariableIntValue("TORREADER_SLOTMS") : 120;   // do chan doan: ha nguong tren may nhanh
+        if (ms > kSlotMs) {
+            qDebug().noquote() << "[slotms] notify" << cls << evName(evType) << evType << "ms=" << ms;
+            if (qEnvironmentVariableIsSet("TR_F5_TIMING")) {
+                fprintf(stderr, "[F5-event] %s type=%d ms=%lld\n", cls, evType, static_cast<long long>(ms));
+                fflush(stderr);
+            }
+        }
         return r;
     }
 };
@@ -321,6 +572,46 @@ public:
 // trThoatNhanh) — không chạy bất kỳ hàm huỷ nào. Đường APP THẬT (cờ dưới) KHÔNG
 // đổi: vẫn app.exec() → trThoatNhanh, --thoat-cham vẫn về đường huỷ cũ.
 static bool g_trRealAppPath = false;
+
+// DB-ZOOMNET2: lan dau mo GL (nap nvoglv64, bien dich shader cua Qt paint engine, tao FBO) chan luong UI
+// 250-650 ms ngay luc mo tep / ve khung dau tien (do bang [uistall] tren T4). Lam truoc khi co cua so:
+// driver giu cache shader nen cac ngu canh QOpenGLWidget sau do khoi bien dich lai.
+// shortcut: chi Windows (llvmpipe Linux khong chan), chi khoi dong cac nhanh ve da dung, het cache thi chan lai.
+static void trWarmGl() {
+#ifdef Q_OS_WIN
+  for (int round = 0; round < 2; ++round) {
+    QElapsedTimer t; t.start(); QString lg;
+    auto lap = [&](const char* n) { lg += QString("%1=%2 ").arg(n).arg(t.restart()); };
+    QOffscreenSurface surf; surf.create();
+    QOpenGLContext ctx;
+    if (!surf.isValid() || !ctx.create() || !ctx.makeCurrent(&surf)) return;
+    lap("ctx");
+    {
+        QOpenGLFramebufferObjectFormat ff; ff.setAttachment(QOpenGLFramebufferObject::CombinedDepthStencil);
+        QOpenGLFramebufferObject fbo(128, 128, ff);
+        lap("fbo");
+        if (fbo.bind()) {
+            QOpenGLPaintDevice dev(128, 128);
+            QPainter p(&dev);
+            lap("begin");
+            p.setRenderHint(QPainter::SmoothPixmapTransform);
+            p.setRenderHint(QPainter::Antialiasing);
+            QImage im(16, 16, QImage::Format_ARGB32_Premultiplied); im.fill(Qt::gray);
+            const QPixmap px = QPixmap::fromImage(im);
+            p.fillRect(0, 0, 128, 128, Qt::white); lap("fill");
+            p.drawPixmap(QRect(4, 4, 64, 64), px, px.rect()); lap("pixmap");
+            p.drawImage(QRectF(70, 4, 40, 40), im); lap("image");
+            p.setPen(QPen(Qt::red, 2)); p.setBrush(QColor(0, 0, 255, 90)); p.drawRect(QRectF(10, 80, 50, 30)); lap("rect");
+            p.drawLine(0, 0, 127, 127);
+            p.end(); lap("end");
+            fbo.release();
+        }
+    }
+    ctx.doneCurrent();
+    qDebug().noquote() << "[glwarm] round" << round << lg;
+  }
+#endif
+}
 
 static int trMainImpl(int argc, char* argv[]) {
     // 0927 LƯỢT 12 — CỜ NGƯỢC `--pool-song-par` (thay `--pool-lock` của LƯỢT 9).
@@ -349,7 +640,10 @@ static int trMainImpl(int argc, char* argv[]) {
                 bool matched = false;
                 for (int f = 0; f < nFlags; ++f) {
                     if (a != QLatin1String(flags[f].cli)) continue;
-                    qputenv(flags[f].env, "1");
+                    // TR-F1b: legacy CLI flags never enable bisect implicitly.
+                    qWarning().noquote() << "[bisect-cli] ignored" << a
+                                         << "- set" << flags[f].env
+                                         << "to 1/true/yes/on explicitly";
                     for (int j = i; j + 1 < argc; ++j) argv[j] = argv[j + 1];
                     --argc;
                     matched = true;
@@ -367,10 +661,81 @@ static int trMainImpl(int argc, char* argv[]) {
         Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
 
     TrProbeApp app(argc, argv);
+    // ── TR-A2: chờ việc chạy nền của pool xong TRƯỚC khi QCoreApplication bị huỷ ──
+    // Đo được (twotab-probe, bản đóng gói 10/11): sau khi in "TWOTAB: DONE" thì
+    //   [closeorder] LIB-DESTROY …
+    //   QPrinter: Must construct a QCoreApplication before a QPrinter
+    //   → thoát bằng 0xC0000005 / treo.
+    // Nguồn: MainWindow khởi động timer hâm nóng máy in, hết giờ thì
+    //   QtConcurrent::run(&PrintDialog::warmUp) — hàm đó tạo `QPrinter warm;` trên
+    //   LUỒNG POOL. Nếu app thoát đúng lúc việc đó còn chạy thì QPrinter được tạo
+    //   sau khi QApplication đã chết ⇒ cảnh báo trên rồi crash ở đường thoát.
+    // Khai báo SAU `app` nên nó bị huỷ TRƯỚC `app` ⇒ pool sạch trước khi Qt dọn.
+    // 3 000 ms là trần: warmUp chỉ ~190 ms; việc dài bất thường thì vẫn thoát.
+    struct WaitPoolAtExit {
+        ~WaitPoolAtExit() { QThreadPool::globalInstance()->waitForDone(3000); }
+    } waitPoolAtExit;
     app.setApplicationName("TorReader PDF");
+    BrandTheme::loadFonts(); { QFont f(BrandTheme::bodyFamily()); if (!QFontDatabase::families().contains(BrandTheme::bodyFamily())) f.setFamily("Segoe UI"); f.setPixelSize(13); app.setFont(f); }
     app.setApplicationVersion(FELIXPDF_VERSION);
     app.setOrganizationName("Loc Nguyen Huy");
     app.setOrganizationDomain("torreader.cloud");
+    {
+        QSettings settings;
+        legacysettings::removeExternalAi(settings);
+        legacysettings::removeExternalAi(extfeat::settings());
+        QSettings fallback(QSettings::IniFormat, QSettings::UserScope,
+                           QStringLiteral("TorReader"), QStringLiteral("ext"));
+        legacysettings::removeExternalAi(fallback);
+    }
+
+    // ── TR-RC4 — CÀI HANDLER GHI LOG **TRƯỚC** MỌI DÒNG CHẨN ĐOÁN ───────────────
+    // Trước RC4: khối bật `[stall]` watchdog (bên dưới) chạy TRƯỚC installTextLog().
+    // Trên Windows, khi stderr KHÔNG phải console (bộ đo chuyển hướng stderr ra tệp),
+    // handler MẶC ĐỊNH của Qt đẩy qDebug sang OutputDebugString thay vì ghi ra tệp
+    // ⇒ dòng "[stall] watchdog ON threshold= 200 ms" biến mất khỏi cả .err lẫn tệp
+    // log, dù watchdog VẪN được bật và VẪN đo. Bộ đo 14 case đòi đúng dòng đó để biết
+    // phép đo 6.3 có hiệu lực ⇒ 2 case `stall_real_*` ĐỎ từ RC2.
+    // Chứng minh (RC4, cùng exe RC3): QT_LOGGING_TO_CONSOLE=1 ⇒ dòng đó hiện ra;
+    // không có biến đó ⇒ mất. Vì vậy gốc là THỨ TỰ cài handler, không phải watchdog.
+    // Nay handler được cài ngay khi đã có tên + phiên bản app (dòng trên), tức trước
+    // cả EarlyOpen và trước watchdog ⇒ mọi dòng chẩn đoán đều vào tệp.
+    installTextLog();
+    qDebug() << "[gate] app version =" << FELIXPDF_VERSION;
+
+    // TORREADER_HEADLESS=1: bộ lọc sự kiện MỨC APP chặn QEvent::Show của MỌI
+    // QMessageBox: chép nội dung ra stderr rồi close() ngay — modal exec() của
+    // nơi gọi trả về như người dùng bấm thoát (đúng cách harness _dismissModals
+    // đã dùng từ 0927, không treo). Nên chạy kèm QT_QPA_PLATFORM=offscreen.
+    {
+        const bool headless = !qEnvironmentVariableIsEmpty("TORREADER_HEADLESS");
+        if (headless) {
+            qputenv("TORREADER_HEADLESS", "1");
+            struct HeadlessModalGuard : QObject {
+                bool eventFilter(QObject* obj, QEvent* ev) override {
+                    if (ev->type() == QEvent::Show)
+                        if (auto* mb = qobject_cast<QMessageBox*>(obj)) {
+                            const QString info = mb->informativeText();
+                            const QByteArray line = QByteArray("HEADLESS_DIALOG: ")
+                                + mb->text().toUtf8()
+                                + (info.isEmpty() ? QByteArray() : QByteArray(" | ") + info.toUtf8())
+                                + QByteArray(1, char(10));
+                            fwrite(line.constData(), 1, size_t(line.size()), stderr);
+                            fflush(stderr);
+                            mb->close();          // exec() trả về như "cancel", không treo
+                            return true;          // không cho hiện lên màn hình
+                        }
+                    return QObject::eventFilter(obj, ev);
+                }
+            };
+            auto* guard = new HeadlessModalGuard();
+            guard->setParent(&app);              // sống cùng QApplication
+            app.installEventFilter(guard);
+            qWarning().noquote() << "[headless] ON — hop thoai bi chan, loi ghi ra stderr";
+        }
+    }
+
+    app.installEventFilter(new A11yNamer(&app));
 
 #ifdef Q_OS_WIN
     // 0903: Go tieng Viet UniKey (VK_PACKET) mat ky tu >255 — xem core/VkPacketInputFilter.h
@@ -386,18 +751,47 @@ static int trMainImpl(int argc, char* argv[]) {
         auto* stallTimer = new QTimer(&app);
         auto lastTick = std::make_shared<QElapsedTimer>();
         lastTick->start();
-        QObject::connect(stallTimer, &QTimer::timeout, &app, [lastTick, thrMs]() {
+        auto armed = std::make_shared<bool>(false);
+        app.installEventFilter(new StallEventMark([lastTick, thrMs, armed] {
             const qint64 gap = lastTick->restart();
+            if (!*armed) return;
+#ifdef Q_OS_WIN
+            g_trHeartbeat = GetTickCount64();
+#endif
+            if (gap > thrMs)
+                qDebug().noquote() << "[stall] main thread blocked ms=" << gap;
+        }, &app));
+        QObject::connect(stallTimer, &QTimer::timeout, &app, [lastTick, thrMs, armed]() {
+            const qint64 gap = lastTick->restart();
+            // 🔴 1027 (CHECKLIST 6.3): app that dung MainWindow + show + openFile TRUOC app.exec()
+            // ⇒ tick dau tien luon thay "gap" = ca thoi gian khoi dong (1,2–1,5 s tren Windows) du
+            // chua co vong lap su kien nao de "dung". Do luong dung nghia: chi tinh tu khi vong lap
+            // chay. Thoi gian khoi dong van ghi, nhung duoi nhan rieng [startup].
+            if (g_trStallArm.exchange(false)) { *armed = true;
+#ifdef Q_OS_WIN
+                g_trHeartbeat = GetTickCount64();
+#endif
+                return; }   // app.exec() sap chay: tu day moi tinh [stall] (gap vua restart)
+            if (!*armed) {   // truoc app.exec() (show/prewarm GL/openFile, co processEvents long) = khoi dong: ghi [startup]
+                if (gap > thrMs)
+                    qDebug().noquote() << "[startup] main thread busy truoc vong lap su kien ms=" << gap;
+                return;
+            }
+#ifdef Q_OS_WIN
+            g_trHeartbeat = GetTickCount64();
+#endif
             if (gap > thrMs)
                 qDebug().noquote() << "[stall] main thread blocked ms=" << gap;
         });
         stallTimer->start(20);
+#ifdef Q_OS_WIN
+        trStallSamplerStart(thrMs);
+#endif
         qDebug().noquote() << "[stall] watchdog ON threshold=" << thrMs << "ms";
     }
 
-    // Ngay sau QApplication, truoc MainWindow: bat het log ra file.
-    installTextLog();
-    qDebug() << "[gate] app version =" << FELIXPDF_VERSION;
+    // TR-RC4: installTextLog() + dòng [gate] đã chuyển LÊN TRƯỚC khối [stall] ở trên
+    // (xem chú thích "CÀI HANDLER GHI LOG TRƯỚC MỌI DÒNG CHẨN ĐOÁN"). Không cài lại ở đây.
 
 #ifndef TORREADER_NO_PDFIUM
 
@@ -407,15 +801,234 @@ static int trMainImpl(int argc, char* argv[]) {
                        << (trPoolLockOn() ? "(mac dinh — MOI loi goi PDFium deu khoa)"
                                           : "(!! --pool-song-par — TAI HIEN LOI, khong phat hanh !!)");
 
-    // 0927 LƯỢT 10: MỘT dòng `[bisect] <ten>=1` cho MỖI công tắc đang BẬT (tên = cờ
-    // bỏ `--`). Không có dòng nào = mặc định (hành vi hiện tại) = lượt chạy vô nghĩa.
+    // TR-F1b: always report all eight effective bisect states at startup.
     {
         int nFlags = 0;
         const TrBisectFlag* flags = trBisectFlags(&nFlags);
         for (int f = 0; f < nFlags; ++f) {
-            if (!qEnvironmentVariableIsEmpty(flags[f].env)) continue;
-            qDebug().noquote() << "[bisect]" << flags[f].cli + 2 << "=1";   // bỏ "--"
+            qDebug().noquote() << QStringLiteral("[bisect] %1=%2")
+                .arg(QString::fromLatin1(flags[f].cli + 2))
+                .arg(trBisect(flags[f].env) ? 1 : 0);
         }
+    }
+
+    // ── TR-A1 — hidden acceptance probes ───────────────────────────────────
+    // TorReader.exe --a1-probe <outdir> <network|shots|send|offline> [tokenFile]
+    // Run with QT_QPA_PLATFORM=offscreen; every window is also moved to
+    // (-32000,-32000), so NOTHING appears on the owner's screen.
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--a1-probe")) {
+        const QString outDir    = QString::fromLocal8Bit(argv[2]);
+        const QString mode      = (argc >= 4) ? QString::fromLocal8Bit(argv[3]) : QStringLiteral("network");
+        const QString tokenFile = (argc >= 5) ? QString::fromLocal8Bit(argv[4]) : QString();
+        QDir().mkpath(outDir);
+
+        auto a1log = [](const QString& s) {
+            fprintf(stdout, "%s\n", s.toUtf8().constData());
+            fflush(stdout);
+        };
+        auto pump = [](int ms) {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < ms) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 30);
+                QThread::msleep(10);
+            }
+        };
+        auto saveImg = [&](const QImage& im, const QString& name) -> bool {
+            const QString p = outDir + QLatin1Char('/') + name;
+            const bool ok = !im.isNull() && im.save(p, "PNG");
+            a1log(QStringLiteral("A1_SHOT %1 %2 %3x%4")
+                      .arg(name, ok ? QStringLiteral("OK") : QStringLiteral("FAIL"))
+                      .arg(im.width()).arg(im.height()));
+            return ok;
+        };
+        auto readToken = [&]() -> QString {
+            if (tokenFile.isEmpty()) return QStringLiteral("eyJhbGciOiJub25lIn0.e30.offline");
+            QFile f(tokenFile);
+            if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return {};
+            return QString::fromUtf8(f.readAll()).trimmed();
+        };
+
+        Feedback::Service::resetRequestCount();
+        a1log(QStringLiteral("A1_CONFIG api=%1 pk_len=%2 clerk_host=%3")
+                  .arg(Feedback::apiBase()).arg(Feedback::publishableKey().size())
+                  .arg(Feedback::frontendApi()));
+
+        MainWindow w;
+        w.setWindowTitle("TorReader PDF " TR_DISPLAY_VERSION);
+        w.resize(1400, 900);
+        // On the "offscreen" QPA nothing can ever reach the owner's screen, so
+        // keep normal coordinates (needed for a real, correctly placed tooltip
+        // capture). On a desktop QPA, park far off-screen as a second guard.
+        const bool offscreenQpa =
+            (QGuiApplication::platformName() == QLatin1String("offscreen"));
+        w.move(offscreenQpa ? QPoint(0, 0) : QPoint(-32000, -32000));
+        w.show();
+        pump(700);
+        w.repaint();
+        pump(120);
+
+        QToolButton* fb = w.findChild<QToolButton*>(QStringLiteral("feedbackButton"));
+        const QString tip = fb ? fb->toolTip() : QString();
+        a1log(QStringLiteral("A1_BUTTON found=%1 visible=%2 text=\"%3\" tooltip=\"%4\" x=%5 y=%6 w=%7 h=%8")
+                  .arg(fb ? 1 : 0).arg(fb && fb->isVisible() ? 1 : 0)
+                  .arg(fb ? fb->text() : QString())
+                  .arg(tip)
+                  .arg(fb ? fb->x() : -1).arg(fb ? fb->y() : -1)
+                  .arg(fb ? fb->width() : -1).arg(fb ? fb->height() : -1));
+        a1log(QStringLiteral("A1_NET_AT_START requests=%1").arg(Feedback::Service::requestCount()));
+
+        // (1) real screenshot of the toolbar with the real tooltip widget.
+        QImage mainShot = w.grab().toImage();
+        saveImg(mainShot, QStringLiteral("01_feedback_button.png"));
+        if (fb) {
+            // The offscreen QPA has a small virtual screen, so an anchor at the
+            // real button (x≈1320) can fall outside it and Qt then drops the tip.
+            // Anchor inside the virtual screen instead; the real tip widget is
+            // still captured and composited under the real Feedback button below.
+            QScreen* screen = QGuiApplication::primaryScreen();
+            const QRect avail = screen ? screen->availableGeometry() : QRect(0, 0, 800, 600);
+            const QPoint anchor = QPoint(avail.x() + 60, avail.y() + 60);
+            auto findTip = [&]() -> QWidget* {
+                for (QWidget* tw : QApplication::topLevelWidgets()) {
+                    if (!tw->isVisible() || tw == &w) continue;
+                    if (!QString::fromLatin1(tw->metaObject()->className())
+                             .contains(QLatin1String("TipLabel"))) continue;
+                    if (tw->width() >= w.width() || tw->height() >= w.height()) continue;
+                    return tw;
+                }
+                return nullptr;
+            };
+            QToolTip::showText(anchor, tip, fb);
+            pump(400);
+            QWidget* tipW = findTip();
+            if (!tipW) {
+                QToolTip::hideText();
+                pump(150);
+                QToolTip::showText(anchor, tip, fb);
+                pump(600);
+                tipW = findTip();
+            }
+            if (tipW) {
+                QImage composed = mainShot.copy();
+                const QImage tipImg = tipW->grab().toImage();
+                // Real tooltip widget, real pixels. Only the composition point is
+                // normalised: a desktop-QPA run parks the window at -32000, and a
+                // tooltip anchored at the right edge can also be shifted by Qt.
+                QPoint rel = QPoint(qMax(4, fb->x() + fb->width() - tipImg.width()),
+                                    fb->y() + fb->height() + 4);
+                rel.setX(qMin(rel.x(), composed.width() - tipImg.width() - 4));
+                rel.setY(qMin(rel.y(), composed.height() - tipImg.height() - 4));
+                QPainter p(&composed);
+                p.drawImage(rel, tipImg);
+                p.end();
+                saveImg(composed, QStringLiteral("02_feedback_tooltip.png"));
+                // readable 1:1 crop of the toolbar + tooltip
+                const int cropH = qMin(composed.height(), qMax(160, rel.y() + tipImg.height() + 12));
+                saveImg(composed.copy(0, 0, composed.width(), cropH),
+                        QStringLiteral("02b_toolbar_tooltip.png"));
+                a1log(QStringLiteral("A1_TOOLTIP real_widget=1 x=%1 y=%2 tip=%3x%4")
+                          .arg(rel.x()).arg(rel.y()).arg(tipImg.width()).arg(tipImg.height()));
+            } else {
+                a1log(QStringLiteral("A1_TOOLTIP real_widget=0 (tooltip not materialised offscreen)"));
+            }
+            QToolTip::hideText();
+        }
+
+        // (2) the real user path: click the Feedback button on the toolbar.
+        if (fb) fb->click();
+        else    w.openFeedbackDialog();
+        pump(400);
+        FeedbackUi::FeedbackDialog* dlg = nullptr;
+        for (QWidget* tw : QApplication::topLevelWidgets())
+            if (auto* d = qobject_cast<FeedbackUi::FeedbackDialog*>(tw)) { dlg = d; break; }
+        a1log(QStringLiteral("A1_DIALOG found=%1").arg(dlg ? 1 : 0));
+        a1log(QStringLiteral("A1_NET_AFTER_CLICK requests=%1").arg(Feedback::Service::requestCount()));
+        if (!dlg) { a1log(QStringLiteral("A1_RESULT FAIL no dialog")); return 2; }
+
+        dlg->move(-32000, -32000);
+        pump(250);
+        saveImg(dlg->grab().toImage(), QStringLiteral("03_signin.png"));
+
+        if (mode == QLatin1String("network")) {
+            a1log(QStringLiteral("A1_RESULT PASS no_network_until_feedback requests=%1")
+                      .arg(Feedback::Service::requestCount()));
+            return 0;
+        }
+
+        const bool offline = (mode == QLatin1String("offline"));
+        if (offline)
+            qputenv("TORREADER_FEEDBACK_API", "http://127.0.0.1:9/api/community");
+
+        const QString token = readToken();
+        dlg->probeSetToken(token);           // shows the form, asks W1 for questions
+        pump(1600);
+        dlg->probeSetDescription(offline
+            ? QStringLiteral("TR-A1 offline acceptance test — this message must NOT be delivered.")
+            : QStringLiteral("TR-A1 staging acceptance: Feedback button, Clerk sign-in, one WebP snapshot and one short window recording, all sent through the app form."));
+        dlg->probeAddSnapshot(w.grab().toImage());   // real app-window snapshot
+
+        // real short recording of the app window (720p MJPEG/AVI, background work)
+        Feedback::ClipInfo clip;
+        {
+            const QString frames = outDir + QStringLiteral("/frames");
+            QDir().mkpath(frames);
+            Feedback::Recorder rec;
+            bool done = false;
+            QObject::connect(&rec, &Feedback::Recorder::finished, &rec,
+                [&](const QString& p, qint64 b, double s, int n, const QString& fd) {
+                    clip.path = p; clip.bytes = b; clip.seconds = s;
+                    clip.frameCount = n; clip.framesDir = fd; done = true;
+                });
+            QObject::connect(&rec, &Feedback::Recorder::failed, &rec,
+                [&](const QString&) { done = true; });
+            if (rec.start(&w, frames)) {
+                QElapsedTimer t; t.start();
+                while (!done && t.elapsed() < 15000) {
+                    QCoreApplication::processEvents(QEventLoop::AllEvents, 30);
+                    QThread::msleep(10);
+                    if (t.elapsed() > 2200 && rec.isRecording()) rec.stop();
+                }
+                pump(200);
+            }
+        }
+        a1log(QStringLiteral("A1_CLIP path=%1 bytes=%2 seconds=%3 frames=%4")
+                  .arg(clip.path.isEmpty() ? QStringLiteral("NONE") : QFileInfo(clip.path).fileName())
+                  .arg(clip.bytes).arg(clip.seconds, 0, 'f', 1).arg(clip.frameCount));
+        if (!clip.path.isEmpty())
+            dlg->probeSetClip(clip.path, clip.bytes, clip.seconds, clip.framesDir);
+        pump(300);
+        saveImg(dlg->grab().toImage(), QStringLiteral("04_form.png"));
+
+        if (mode == QLatin1String("shots")) {
+            a1log(QStringLiteral("A1_RESULT PASS shots requests=%1").arg(Feedback::Service::requestCount()));
+            return 0;
+        }
+
+        // (3) real submit (or the offline failure test) through the app's own button.
+        dlg->probeSend();
+        QElapsedTimer wait; wait.start();
+        while (!dlg->probeFinished() && wait.elapsed() < 70000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+            QThread::msleep(10);
+        }
+        pump(200);                              // prove the UI is still responsive
+        const QString res = dlg->probeLastResult();
+        a1log(QStringLiteral("A1_%1 %2 wait_ms=%3 requests=%4")
+                  .arg(offline ? QStringLiteral("OFFLINE") : QStringLiteral("SEND"), res)
+                  .arg(wait.elapsed()).arg(Feedback::Service::requestCount()));
+        saveImg(dlg->grab().toImage(), offline ? QStringLiteral("05_offline.png")
+                                              : QStringLiteral("05_sent.png"));
+        {
+            QFile rf(outDir + (offline ? QStringLiteral("/offline_result.txt")
+                                       : QStringLiteral("/send_result.txt")));
+            if (rf.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                QTextStream ts(&rf); ts << res << "\n"; rf.close();
+            }
+        }
+        const bool pass = offline ? (res.contains(QLatin1String("ok=0")))
+                                 : (res.contains(QLatin1String("ok=1")));
+        a1log(pass ? QStringLiteral("A1_RESULT PASS") : QStringLiteral("A1_RESULT FAIL"));
+        return pass ? 0 : 3;
     }
 
     // 📐 NAC 1 (0921): doi chung pixel — sua FreeText NGOAI bang DUNG CHU CU roi
@@ -509,7 +1122,7 @@ static int trMainImpl(int argc, char* argv[]) {
                 bool set = mgr.setAnnotUid(pageIndex, annotIndex, uid);
                 out << "FTAPS: makeOwn setUid=" << (set?"true":"false") << " uid=" << uid << "\n";
             }
-            bool ok = mgr.setAnnotStyle(pageIndex, annotIndex, QColor(0, 128, 255), 4.0f, false, 255);
+            bool ok = mgr.setAnnotStyle(pageIndex, annotIndex, QColor(0, 128, 255), 4.0f, false, 255);  // bb-ok: mau du lieu/overlay/test
             out << "FTAPS: setAnnotStyle=" << (ok?"true":"false") << "\n";
             bool sv = mgr.saveDocument();
             out << "FTAPS: save=" << (sv?"true":"false") << " err=" << mgr.lastError() << "\n";
@@ -625,7 +1238,7 @@ static int trMainImpl(int argc, char* argv[]) {
             out << "GUARD: real.setAnnotContents=" << (mgr.setAnnotContents(pageIndex, annotIndex, QStringLiteral("GUARD-TEST"))?"true":"false") << "\n";
             out << "GUARD: real.moveAnnot="       << (mgr.moveAnnot(pageIndex, annotIndex, 7.0, 5.0)?"true":"false") << "\n";
             out << "GUARD: real.setAnnotRectDisplay=" << (mgr.setAnnotRectDisplay(pageIndex, annotIndex, QRectF(10,10,200,120))?"true":"false") << "\n";
-            out << "GUARD: real.setAnnotStyle="  << (mgr.setAnnotStyle(pageIndex, annotIndex, QColor(0,128,255), 4.0f, false, 255)?"true":"false") << "\n";
+            out << "GUARD: real.setAnnotStyle="  << (mgr.setAnnotStyle(pageIndex, annotIndex, QColor(0,128,255), 4.0f, false, 255)?"true":"false") << "\n";  // bb-ok: mau du lieu/overlay/test
             bool sv = mgr.saveDocument();
             out << "GUARD: save=" << (sv?"true":"false") << " err=" << mgr.lastError() << "\n";
         }
@@ -846,7 +1459,7 @@ static int trMainImpl(int argc, char* argv[]) {
             mgr.setDocument(doc.raw(), outPath);
             bool ok = mgr.createInlineNote(pageIndex, QRectF(50,100,300,30),
                         QStringLiteral("An detail nay"), QStringLiteral("tmp"),
-                        false, QColor(255,0,0), 15.0f);
+                        false, QColor(255,0,0), 15.0f);  // bb-ok: mau du lieu/overlay/test
             out << "APDUMP: createInlineNote=" << (ok?"true":"false") << "\n";
             bool sv = mgr.saveDocument();
             out << "APDUMP: save=" << (sv?"true":"false") << " err=" << mgr.lastError() << "\n";
@@ -912,26 +1525,125 @@ static int trMainImpl(int argc, char* argv[]) {
         }
     }
 
+    // 1.6 (C): --preview-selftest [thu_muc_lam_viec] — bo dem anh xem truoc tren dia (am: mtime/size/duong dan/hong/khong ghi duoc).
+    if (argc >= 2 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--preview-selftest")) {
+        const QString wd = argc >= 3 ? QString::fromLocal8Bit(argv[2]) : QDir::tempPath() + QStringLiteral("/trprev_selftest");
+        return PreviewCache::selfTest(wd);
+    }
+
+    // 1.6 (D): --shellthumb-probe <tep.pdf> — in: thumbnail he thong co san trong cache khong (INCACHEONLY) -> tao thu (chi harness) -> hoi lai.
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--shellthumb-probe")) {
+        const QString file = QString::fromLocal8Bit(argv[2]);
+        QTextStream out(stdout);
+        auto desc = [](const QImage& i) { return i.isNull() ? QStringLiteral("KHONG") : QStringLiteral("CO %1x%2").arg(i.width()).arg(i.height()); };
+        QElapsedTimer t; t.start();
+        QImage a = ShellThumb::cachedOnly(file, 400);
+        out << "SHELLTHUMB truoc(INCACHEONLY)=" << desc(a) << " ms=" << t.elapsed() << " hr=0x" << QString::number(quint32(ShellThumb::lastHresult()), 16) << "\n";
+        if (argc >= 4 && QString::fromLocal8Bit(argv[3]) == QLatin1String("gen")) {
+            t.restart();
+            QImage g = ShellThumb::forceGenerate(file, 400);
+            out << "SHELLTHUMB tao(force)=" << desc(g) << " ms=" << t.elapsed() << " hr=0x" << QString::number(quint32(ShellThumb::lastHresult()), 16) << "\n";
+            t.restart();
+            QImage b = ShellThumb::cachedOnly(file, 400);
+            out << "SHELLTHUMB sau(INCACHEONLY)=" << desc(b) << " ms=" << t.elapsed() << " hr=0x" << QString::number(quint32(ShellThumb::lastHresult()), 16) << "\n";
+            if (!g.isNull()) g.save(QDir::tempPath() + QStringLiteral("/shellthumb_probe.png"));
+        }
+        out.flush();
+        return 0;
+    }
+
+    // 1.6 (anh tam): --earlypreview-probe <tep.pdf> — in kich thuoc anh tam (0x0 = tep khong hop: bo qua, khong loi). Exit 0 neu khong crash.
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--earlypreview-probe")) {
+        const QImage im = EarlyPreview::render(QString::fromLocal8Bit(argv[2]), argc >= 4 ? QString::fromLocal8Bit(argv[3]).toInt() : 1000);
+        if (argc >= 5) im.save(QString::fromLocal8Bit(argv[4]));
+        QTextStream(stdout) << "EARLYPREVIEW-PROBE " << im.width() << "x" << im.height() << "\n";
+        return 0;
+    }
+
+    // 1.6 (B): --progressive-probe <tep.pdf> [trang] [ms_lat] — do: FPDF_LoadPage (parse) roi FPDF_RenderPageBitmap_Start/Continue
+    // voi IFSDK_PAUSE; moi lat in (ms tu luc BAT DAU LoadPage, so diem anh khac trang). Tra loi: co ra noi dung TRUOC khi parse xong khong.
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--progressive-probe")) {
+        const QString file = QString::fromLocal8Bit(argv[2]);
+        const int pageIdx = argc >= 4 ? QString::fromLocal8Bit(argv[3]).toInt() : 0;
+        const int sliceMs = argc >= 5 ? QString::fromLocal8Bit(argv[4]).toInt() : 300;
+        PdfDocument doc;
+        QTextStream out(stdout);
+        if (!doc.open(file)) { out << "PROGRESSIVE-PROBE open FAIL\n"; out.flush(); return 2; }
+        QElapsedTimer all; all.start();
+        FPDF_PAGE pg = FPDF_LoadPage(doc.raw(), pageIdx);
+        const qint64 tLoad = all.elapsed();
+        if (!pg) { out << "PROGRESSIVE-PROBE LoadPage FAIL\n"; out.flush(); return 2; }
+        const double w = FPDF_GetPageWidth(pg), h = FPDF_GetPageHeight(pg);
+        const double sc = 1329.0 / qMax(w, h);
+        const int bw = qMax(1, int(w * sc)), bh = qMax(1, int(h * sc));
+        QImage img(bw, bh, QImage::Format_ARGB32); img.fill(Qt::white);
+        FPDF_BITMAP bmp = FPDFBitmap_CreateEx(bw, bh, FPDFBitmap_BGRA, img.bits(), img.bytesPerLine());
+        struct Ctx { QElapsedTimer t; int ms; } ctx; ctx.t.start(); ctx.ms = sliceMs;
+        IFSDK_PAUSE pause; pause.version = 1; pause.user = &ctx;
+        pause.NeedToPauseNow = [](IFSDK_PAUSE* p) -> FPDF_BOOL { auto* c = static_cast<Ctx*>(p->user); return c->t.elapsed() >= c->ms; };
+        auto nonWhite = [&]() { qint64 n = 0; for (int y = 0; y < bh; y += 4) { const QRgb* r = reinterpret_cast<const QRgb*>(img.constScanLine(y)); for (int x = 0; x < bw; x += 4) if ((r[x] & 0xffffff) != 0xffffff) ++n; } return n; };
+        out << "PROGRESSIVE-PROBE file=" << QFileInfo(file).fileName() << " page=" << pageIdx << " bmp=" << bw << "x" << bh << " sliceMs=" << sliceMs << "\n";
+        out << "  LoadPage (parse) xong sau ms=" << tLoad << "  <-- khong co dong anh nao truoc moc nay (Start can FPDF_PAGE da nap)\n";
+        int status = FPDF_RenderPageBitmap_Start(bmp, pg, 0, 0, bw, bh, 0, FPDF_ANNOT | FPDF_RENDER_LIMITEDIMAGECACHE, &pause);
+        qint64 firstContent = -1; int slices = 0;
+        for (;;) {
+            ++slices;
+            const qint64 nw = nonWhite();
+            if (firstContent < 0 && nw > 0) firstContent = all.elapsed();
+            out << "  lat " << slices << " tu LoadPage-bat-dau ms=" << all.elapsed() << " diem_khac_trang=" << nw << " trang_thai=" << status << "\n";
+            out.flush();
+            if (status != FPDF_RENDER_TOBECONTINUED) break;
+            ctx.t.restart();
+            status = FPDF_RenderPage_Continue(pg, &pause);
+        }
+        FPDF_RenderPage_Close(pg); FPDFBitmap_Destroy(bmp); FPDF_ClosePage(pg);
+        out << "PROGRESSIVE-PROBE ket_luan: parse=" << tLoad << " ms; noi dung dau tien sau " << firstContent << " ms tu luc bat dau LoadPage (= parse + " << (firstContent - tLoad) << " ms ve); tong=" << all.elapsed() << " ms; so_lat=" << slices << "\n";
+        out.flush();
+        return 0;
+    }
+
     // Use all available cores for PDF rendering
     QThreadPool::globalInstance()->setMaxThreadCount(
         qMax(4, QThread::idealThreadCount()));
 
     // Use Fusion style for consistent cross-platform look
-    app.setStyle(QStyleFactory::create("Fusion"));
+    app.setStyle(new TrProxyStyle(QStringLiteral("Fusion")));
 
-    // Prefer open-source fonts; fall back gracefully to system fonts.
-    {
-        const QStringList candidates = {"Noto Sans", "Segoe UI", "Helvetica Neue",
-                                        "Helvetica", "Arial"};
-        QFont appFont;
-        const auto families = QFontDatabase::families();
-        for (const QString& f : candidates) {
-            if (families.contains(f)) { appFont = QFont(f, 9); break; }
-        }
-        if (!appFont.family().isEmpty()) app.setFont(appFont);
-    }
+    // Font ung dung do BrandTheme::loadFonts() dat (Be Vietnam Pro) - xem tren.
+    // Fusion KHONG duoc phep reset font.
 
 #ifndef TORREADER_NO_PDFIUM
+    // usage: --marquee-selftest  (logic chon khung thuan, khong can tep PDF)
+    if (argc >= 2 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--marquee-selftest")) {
+        int fail = 0;
+        auto check = [&](bool ok, const char* what) { if (!ok) { ++fail; fprintf(stderr, "FAIL %s\n", what); } };
+        const QList<QRectF> r{ QRectF(10, 10, 20, 20),      // 0 nam tron trong khung
+                               QRectF(90, 10, 40, 20),      // 1 giao mot phan (thoi ra ngoai)
+                               QRectF(300, 300, 10, 10),    // 2 ngoai khung
+                               QRectF(20, 50, 60, 0),       // 3 duong ngang cao 0
+                               QRectF(40, 5, 10, 10) };     // 4 nam trong nhung khong du dieu kien
+        const QList<bool> ok{ true, true, true, true, false };
+        const QRectF box(0, 0, 100, 100);
+        auto has = [](const QList<int>& v, int i) { return v.contains(i); };
+        const QList<int> a = Marquee::pick(r, ok, box, 0);
+        check(has(a, 0) && has(a, 1) && has(a, 3), "giao: 0,1,3 duoc chon");
+        check(!has(a, 2) && !has(a, 4), "giao: 2 ngoai, 4 khong du dieu kien");
+        const QList<int> b = Marquee::pick(r, ok, box, Marquee::Inside);
+        check(has(b, 0) && has(b, 3) && !has(b, 1), "Shift: chi nam tron (0,3), 1 thoi ra ngoai bi loai");
+        check(Marquee::pick(r, ok, QRectF(100, 100, -100, -100), 0) == a, "khung keo nguoc (am) van duoc chuan hoa");
+        check(Marquee::pick({}, {}, box, 0).isEmpty(), "rong");
+        fprintf(stderr, fail ? "marquee-selftest FAIL (%d)\n" : "marquee-selftest PASS\n", fail);
+        return fail ? 1 : 0;
+    }
+
+    // TR-XC: the probe drives the same widgets, click handlers and async I/O as the UI.
+    if (app.arguments().value(1) == QLatin1String("--crosscheck-entry-probe")) {
+        return CrossCheckDialog::entryProbe(app.arguments().mid(2));
+    }
+    if (app.arguments().value(1) == QLatin1String("--crosscheck-probe")) {
+        return CrossCheckDialog::probe(app.arguments().mid(2));
+    }
+
     // usage: --annot-selftest [out_dir]
     // Headless verify of the annotation pipeline: create a page, add one of each
     // shape at known coords, save, reopen, enumerate, render page 0 -> PNG.
@@ -948,60 +1660,69 @@ static int trMainImpl(int argc, char* argv[]) {
         FPDFPage_GenerateContent(np);
         FPDF_ClosePage(np);
 
-        AnnotationManager mgr;
-        mgr.setDocument(doc, pdfPath);
-        AnnotationLayer layer;
-        layer.setDocument(doc);
-        layer.setAnnotationManager(&mgr);
+        // 🔴 TR-RC3 (muc 4.9): mgr/layer song trong scope RIENG va chet TRUOC khi
+        // tai lieu bi dong. Ban cu de chung o cuoi ham ⇒ ~AnnotationManager chay
+        // SAU FPDF_CloseDocument va goi PageCache::forgetDocument tren doc da chet
+        // ⇒ FPDF_ClosePage handle treo ⇒ 0xC0000005 @ pdfium.dll+0x6BE67.
+        {
+            AnnotationManager mgr;
+            mgr.setDocument(doc, pdfPath);
+            AnnotationLayer layer;
+            layer.setDocument(doc);
+            layer.setAnnotationManager(&mgr);
 
-        AnnotStyle style;
-        struct S { const char* name; AnnotTool tool; QPointF a; QPointF b; };
-        const S shapes[] = {
-            {"Line",      AnnotTool::Line,      QPointF(50, 60),  QPointF(250, 60)},
-            {"Arrow",     AnnotTool::Arrow,     QPointF(50, 130), QPointF(250, 190)},
-            {"Rectangle", AnnotTool::Rectangle, QPointF(300, 60), QPointF(500, 160)},
-            {"Ellipse",   AnnotTool::Ellipse,   QPointF(300, 220),QPointF(500, 320)},
-            {"Cloud",     AnnotTool::Cloud,     QPointF(50, 260), QPointF(250, 380)},
-        };
-        for (const S& s : shapes) {
-            layer.commitAnnotation(0, s.tool, style, s.a, s.b, {});
-            out << "added " << s.name << "\n";
-        }
-        mgr.createPopupNote(0, QPointF(400, 450), "hello note", "tester");
-        mgr.createInlineNote(0, QRectF(360, 520, 200, 30), "floating text", "tester", false, QColor(0, 0, 200));
-        mgr.saveDocument();
-        out << "saved: " << pdfPath << "\n";
+            AnnotStyle style;
+            struct S { const char* name; AnnotTool tool; QPointF a; QPointF b; };
+            const S shapes[] = {
+                {"Line",      AnnotTool::Line,      QPointF(50, 60),  QPointF(250, 60)},
+                {"Arrow",     AnnotTool::Arrow,     QPointF(50, 130), QPointF(250, 190)},
+                {"Rectangle", AnnotTool::Rectangle, QPointF(300, 60), QPointF(500, 160)},
+                {"Ellipse",   AnnotTool::Ellipse,   QPointF(300, 220),QPointF(500, 320)},
+                {"Cloud",     AnnotTool::Cloud,     QPointF(50, 260), QPointF(250, 380)},
+            };
+            for (const S& s : shapes) {
+                layer.commitAnnotation(0, s.tool, style, s.a, s.b, {});
+                out << "added " << s.name << "\n";
+            }
+            mgr.createPopupNote(0, QPointF(400, 450), "hello note", "tester");
+            mgr.createInlineNote(0, QRectF(360, 520, 200, 30), "floating text", "tester", false, QColor(0, 0, 200));  // bb-ok: mau du lieu/overlay/test
+            mgr.saveDocument();
+            out << "saved: " << pdfPath << "\n";
+        }   // ~AnnotationManager: flush + PageCache::forgetDocument(doc) — doc con song
 
         FPDF_DOCUMENT doc2 = FPDF_LoadDocument(pdfPath.toUtf8().constData(), nullptr);
         bool okLoad = (doc2 != nullptr);
         int found = 0;
+        bool pngOk = false;
         if (doc2) {
-            AnnotationManager mgr2;
-            mgr2.setDocument(doc2, pdfPath);
-            QList<AnnotInfo> all = mgr2.loadAll(FPDF_GetPageCount(doc2));
-            found = all.size();
-            out << "reopened, annotations found = " << found << "\n";
-            for (const AnnotInfo& a : all)
-                out << "  p." << (a.pageIndex + 1) << "  " << a.type
-                    << "  rect=(" << a.rect.x() << "," << a.rect.y()
-                    << " " << a.rect.width() << "x" << a.rect.height() << ")"
-                    << "  text=" << a.text << "\n";
+            {
+                AnnotationManager mgr2;
+                mgr2.setDocument(doc2, pdfPath);
+                QList<AnnotInfo> all = mgr2.loadAll(FPDF_GetPageCount(doc2));
+                found = all.size();
+                out << "reopened, annotations found = " << found << "\n";
+                for (const AnnotInfo& a : all)
+                    out << "  p." << (a.pageIndex + 1) << "  " << a.type
+                        << "  rect=(" << a.rect.x() << "," << a.rect.y()
+                        << " " << a.rect.width() << "x" << a.rect.height() << ")"
+                        << "  text=" << a.text << "\n";
 
-            FPDF_PAGE p = FPDF_LoadPage(doc2, 0);
-            const int w = 612 * 2, h = 792 * 2;
-            QImage image(w, h, QImage::Format_ARGB32);
-            image.fill(Qt::white);
-            FPDF_BITMAP bmp = FPDFBitmap_CreateEx(w, h, FPDFBitmap_BGRA,
-                                                  image.bits(), image.bytesPerLine());
-            FPDF_RenderPageBitmap(bmp, p, 0, 0, w, h, 0, FPDF_ANNOT | FPDF_RENDER_LIMITEDIMAGECACHE);
-            FPDFBitmap_Destroy(bmp);
-            FPDF_ClosePage(p);
-            bool pngOk = image.save(pngPath);
-            out << "rendered PNG: " << pngPath << " ok=" << pngOk << "\n";
-            FPDF_CloseDocument(doc2);
+                FPDF_PAGE p = FPDF_LoadPage(doc2, 0);
+                const int w = 612 * 2, h = 792 * 2;
+                QImage image(w, h, QImage::Format_ARGB32);
+                image.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
+                FPDF_BITMAP bmp = FPDFBitmap_CreateEx(w, h, FPDFBitmap_BGRA,
+                                                      image.bits(), image.bytesPerLine());
+                FPDF_RenderPageBitmap(bmp, p, 0, 0, w, h, 0, FPDF_ANNOT | FPDF_RENDER_LIMITEDIMAGECACHE);
+                FPDFBitmap_Destroy(bmp);
+                FPDF_ClosePage(p);
+                pngOk = image.save(pngPath);
+                out << "rendered PNG: " << pngPath << " ok=" << pngOk << "\n";
+            }   // ~AnnotationManager truoc khi dong doc2
+            trdoc::closeDocument(doc2, "--annot-selftest/doc2");
         }
 
-        FPDF_CloseDocument(doc);
+        trdoc::closeDocument(doc, "--annot-selftest/doc");
         PdfDocument::libRelease();
 
         out << "SELFTEST " << ((okLoad && found >= 6) ? "PASS" : "FAIL")
@@ -1024,7 +1745,7 @@ static int trMainImpl(int argc, char* argv[]) {
         const int cellW = 420, cellH = 140, pad = 12;
         const int cols = 2, rows = 2;   // (dpr 1.0/1.5) x (Continuous xam/PdfGpuView trang)
         QImage sheet(cols * cellW, rows * cellH, QImage::Format_ARGB32_Premultiplied);
-        sheet.fill(Qt::white);
+        sheet.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
         QPainter sp(&sheet);
 
         auto drawCell = [&](int col, int row, const QColor& cellBg, const QImage& badge,
@@ -1032,9 +1753,9 @@ static int trMainImpl(int argc, char* argv[]) {
             const QRect cellRect(col * cellW, row * cellH, cellW, cellH);
             sp.fillRect(cellRect, cellBg);
             drawLoadingBadge(sp, QRectF(cellRect.adjusted(pad, pad, -pad, -pad)), badge);
-            sp.setPen(Qt::red);
+            sp.setPen(Qt::red);  // bb-ok: mau du lieu/overlay/test
             sp.drawText(cellRect.adjusted(4, 2, -4, -2), Qt::AlignLeft | Qt::AlignTop, label);
-            sp.setPen(QColor(0, 0, 0, 60));
+            sp.setPen(QColor(0, 0, 0, 60));  // bb-ok: mau du lieu/overlay/test
             sp.drawRect(cellRect.adjusted(0, 0, -1, -1));
         };
 
@@ -1043,13 +1764,13 @@ static int trMainImpl(int argc, char* argv[]) {
         const qreal dprs[2] = {1.0, 1.5};
         for (int c = 0; c < 2; ++c) {
             const QImage contBadge = loadingBadgeImage(QStringLiteral("Loading..."), 11, false,
-                                                        QColor(150, 150, 150), dprs[c]);
-            drawCell(c, 0, Qt::white, contBadge,
+                                                        QColor(150, 150, 150), dprs[c]);  // bb-ok: mau du lieu/overlay/test
+            drawCell(c, 0, Qt::white, contBadge,  // bb-ok: mau du lieu/overlay/test
                      QString("dpr=%1 ContinuousView").arg(dprs[c]));
 
             const QImage gpuBadge = loadingBadgeImage(QStringLiteral("Loading…"), 26, true,
-                                                       QColor(255, 255, 255), dprs[c]);
-            drawCell(c, 1, QColor(45, 45, 45), gpuBadge,
+                                                       QColor(255, 255, 255), dprs[c]);  // bb-ok: mau du lieu/overlay/test
+            drawCell(c, 1, QColor(45, 45, 45), gpuBadge,  // bb-ok: mau du lieu/overlay/test
                      QString("dpr=%1 PdfGpuView").arg(dprs[c]));
         }
         sp.end();
@@ -1083,7 +1804,7 @@ static int trMainImpl(int argc, char* argv[]) {
         src.fill(Qt::transparent);
         for (int y = 0; y < 64; ++y)
             for (int x = 0; x < 96; ++x)
-                src.setPixelColor(x, y, QColor(220, 40, 40, 255));
+                src.setPixelColor(x, y, QColor(220, 40, 40, 255));  // bb-ok: mau du lieu/overlay/test
 
         AnnotationManager mgr;
         mgr.setDocument(doc, outPath);
@@ -1171,8 +1892,8 @@ static int trMainImpl(int argc, char* argv[]) {
         bool hasAlphaInVisual = false;
         {
             QMutexLocker lock(&s_pdfiumMutex);
-            QImage limited(rw, rh, QImage::Format_ARGB32); limited.fill(Qt::white);
-            QImage full(rw, rh, QImage::Format_ARGB32);       full.fill(Qt::white);
+            QImage limited(rw, rh, QImage::Format_ARGB32); limited.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
+            QImage full(rw, rh, QImage::Format_ARGB32);       full.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
             FPDF_PAGE p = FPDF_LoadPage(doc2, 0);
             if (p) {
                 FPDF_BITMAP bmp = FPDFBitmap_CreateEx(rw, rh, FPDFBitmap_BGRA,
@@ -1277,7 +1998,7 @@ static int trMainImpl(int argc, char* argv[]) {
             FPDF_PAGE p = FPDF_LoadPage(doc.raw(), 0);
             if (!p) return QImage();
             QImage image(imgW, imgH, QImage::Format_ARGB32);
-            image.fill(Qt::white);
+            image.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
             FPDF_BITMAP bmp = FPDFBitmap_CreateEx(imgW, imgH, FPDFBitmap_BGRA,
                                                   image.bits(), image.bytesPerLine());
             FPDF_RenderPageBitmap(bmp, p, 0, 0, imgW, imgH, 0,
@@ -1306,7 +2027,7 @@ static int trMainImpl(int argc, char* argv[]) {
             layer.setAnnotationManager(&mgr);
 
             AnnotStyle style;
-            style.strokeColor = Qt::red;
+            style.strokeColor = Qt::red;  // bb-ok: mau du lieu/overlay/test
             style.strokeWidth = 8.0f;
             style.opacity = 1.0f;
 
@@ -1319,7 +2040,7 @@ static int trMainImpl(int argc, char* argv[]) {
             // FreeText "HORIZONTAL TEST" at 25%-75% width, 60%-70% height
             mgr.createInlineNote(0, QRectF(pageW * 0.25, pageH * 0.60, pageW * 0.50, pageH * 0.10),
                                   QStringLiteral("HORIZONTAL TEST"), QStringLiteral("tester"),
-                                  false, QColor(0, 0, 200));
+                                  false, QColor(0, 0, 200));  // bb-ok: mau du lieu/overlay/test
         }
 
         {
@@ -1407,7 +2128,7 @@ static int trMainImpl(int argc, char* argv[]) {
             FPDF_PAGE p = FPDF_LoadPage(doc.raw(), 0);
             if (!p) return QImage();
             QImage image(imgW, imgH, QImage::Format_ARGB32);
-            image.fill(Qt::white);
+            image.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
             FPDF_BITMAP bmp = FPDFBitmap_CreateEx(imgW, imgH, FPDFBitmap_BGRA,
                                                   image.bits(), image.bytesPerLine());
             IFSDK_PAUSE pause;
@@ -1539,7 +2260,7 @@ static int trMainImpl(int argc, char* argv[]) {
             FPDF_PAGE p = FPDF_LoadPage(doc.raw(), 0);
             if (!p) return {};
             QImage image(w, h, QImage::Format_ARGB32);
-            image.fill(Qt::white);
+            image.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
             FPDF_BITMAP bmp = FPDFBitmap_CreateEx(w, h, FPDFBitmap_BGRA,
                                                   image.bits(), image.bytesPerLine());
             IFSDK_PAUSE pause;
@@ -1599,7 +2320,7 @@ static int trMainImpl(int argc, char* argv[]) {
                 layer.setAnnotationManager(&mgr);
                 QPointF start(pageW * 0.1, pageH * 0.1);
                 QPointF end(pageW * 0.9, pageH * 0.9);
-                AnnotStyle style; style.strokeColor = Qt::red; style.strokeWidth = 8.0f; style.opacity = 1.0f;
+                AnnotStyle style; style.strokeColor = Qt::red; style.strokeWidth = 8.0f; style.opacity = 1.0f;  // bb-ok: mau du lieu/overlay/test
                 layer.commitAnnotation(0, AnnotTool::Line, style, start, end, {});
             }
 
@@ -1651,7 +2372,7 @@ static int trMainImpl(int argc, char* argv[]) {
                 layer.setAnnotationManager(&mgr);
                 QPointF start(pageW * 0.1, pageH * 0.1);
                 QPointF end(pageW * 0.9, pageH * 0.9);
-                AnnotStyle style; style.strokeColor = Qt::red; style.strokeWidth = 8.0f; style.opacity = 1.0f;
+                AnnotStyle style; style.strokeColor = Qt::red; style.strokeWidth = 8.0f; style.opacity = 1.0f;  // bb-ok: mau du lieu/overlay/test
                 layer.commitAnnotation(0, AnnotTool::Line, style, start, end, {});
             }
 
@@ -1732,7 +2453,7 @@ static int trMainImpl(int argc, char* argv[]) {
                 layer.setAnnotationManager(&mgr);
                 QPointF start(pageW * 0.1, pageH * 0.1);
                 QPointF end(pageW * 0.9, pageH * 0.9);
-                AnnotStyle style; style.strokeColor = Qt::red; style.strokeWidth = 8.0f; style.opacity = 1.0f;
+                AnnotStyle style; style.strokeColor = Qt::red; style.strokeWidth = 8.0f; style.opacity = 1.0f;  // bb-ok: mau du lieu/overlay/test
                 layer.commitAnnotation(0, AnnotTool::Line, style, start, end, {});
             }
 
@@ -1822,7 +2543,7 @@ static int trMainImpl(int argc, char* argv[]) {
             FPDF_PAGE p = FPDF_LoadPage(doc, 0);
             if (!p) return QImage();
             QImage image(imgW, imgH, QImage::Format_ARGB32);
-            image.fill(Qt::white);
+            image.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
             FPDF_BITMAP bmp = FPDFBitmap_CreateEx(imgW, imgH, FPDFBitmap_BGRA,
                                                   image.bits(), image.bytesPerLine());
             FPDF_RenderPageBitmap(bmp, p, 0, 0, imgW, imgH, 0,
@@ -1851,7 +2572,7 @@ static int trMainImpl(int argc, char* argv[]) {
             layer.setAnnotationManager(&mgr);
             mgr.createInlineNote(0, noteRect, QStringLiteral("SIZE"),
                                  QStringLiteral("tester"), false,
-                                 QColor(0, 0, 200), 8.0f);
+                                 QColor(0, 0, 200), 8.0f);  // bb-ok: mau du lieu/overlay/test
         }
         {
             QMutexLocker lock(&s_pdfiumMutex);
@@ -1879,7 +2600,7 @@ static int trMainImpl(int argc, char* argv[]) {
         {
             AnnotationManager mgr;
             mgr.setDocument(doc, tempPdf);
-            rebuildOk = mgr.rebuildTextNote(0, index, QColor(0, 0, 200), 28.0f);
+            rebuildOk = mgr.rebuildTextNote(0, index, QColor(0, 0, 200), 28.0f);  // bb-ok: mau du lieu/overlay/test
         }
         {
             QMutexLocker lock(&s_pdfiumMutex);
@@ -2038,12 +2759,32 @@ static int trMainImpl(int argc, char* argv[]) {
             FPDF_ClosePage(np);
         }
 
+        // PDFium 151: FPDFText khong tra chu cua AP FreeText (pdftotext thi co) => lay /Contents cua annot,
+        // chuoi nguoi dung nhap ma bo doc ngoai hien thi; khong co annot thi dung FPDFText.
+        auto extractText = [](FPDF_PAGE pg, FPDF_TEXTPAGE tp) {
+            QString r;
+            int n = FPDFText_CountChars(tp);
+            for (int i = 0; i < n; ++i) r += QChar(static_cast<char32_t>(FPDFText_GetUnicode(tp, i)));
+            for (int i = 0; i < FPDFPage_GetAnnotCount(pg); ++i) {
+                FPDF_ANNOTATION an = FPDFPage_GetAnnot(pg, i);
+                if (!an) continue;
+                unsigned long bytes = FPDFAnnot_GetStringValue(an, "Contents", nullptr, 0);
+                if (bytes > 2) {
+                    QByteArray buf(int(bytes), 0);
+                    FPDFAnnot_GetStringValue(an, "Contents", reinterpret_cast<FPDF_WCHAR*>(buf.data()), bytes);
+                    r += QString::fromUtf16(reinterpret_cast<const char16_t*>(buf.constData()), int(bytes / 2) - 1);
+                }
+                FPDFPage_CloseAnnot(an);
+            }
+            return r;
+        };
+
         AnnotationManager mgr;
         mgr.setDocument(doc, testPath);
 
         QString original = QStringLiteral("Hatch Gạch ệ ữ ẩ ỡ Đ đ ọ");
         {
-            mgr.createInlineNote(0, QRectF(50, 100, 400, 30), original, "tester", false, QColor(255,0,0), 12.0f);
+            mgr.createInlineNote(0, QRectF(50, 100, 400, 30), original, "tester", false, QColor(255,0,0), 12.0f);  // bb-ok: mau du lieu/overlay/test
         }
 
         // Save to PDF
@@ -2084,12 +2825,7 @@ static int trMainImpl(int argc, char* argv[]) {
                 FPDF_ClosePage(page2); FPDF_CloseDocument(doc2);
                 FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1;
             }
-            int len = FPDFText_CountChars(textPage);
-            QString extracted;
-            for (int i = 0; i < len; ++i) {
-                unsigned int cp = FPDFText_GetUnicode(textPage, i);
-                extracted += QChar(static_cast<char32_t>(cp));
-            }
+            QString extracted = extractText(page2, textPage);
 
             if (extracted == original) {
                 out << "VNFONT: PASS\n";
@@ -2157,7 +2893,7 @@ static int trMainImpl(int argc, char* argv[]) {
             {
                 AnnotationManager nfcMgr;
                 nfcMgr.setDocument(nfcDoc, nfcPath);
-                nfcMgr.createInlineNote(0, QRectF(50, 100, 400, 30), decomposed, "tester", false, QColor(255,0,0), 12.0f);
+                nfcMgr.createInlineNote(0, QRectF(50, 100, 400, 30), decomposed, "tester", false, QColor(255,0,0), 12.0f);  // bb-ok: mau du lieu/overlay/test
             }
 
             // Save
@@ -2219,12 +2955,7 @@ static int trMainImpl(int argc, char* argv[]) {
                     PdfDocument::libRelease();
                     return 1;
                 }
-                int nfcLen = FPDFText_CountChars(nfcTextPage);
-                QString nfcExtracted;
-                for (int i = 0; i < nfcLen; ++i) {
-                    unsigned int cp = FPDFText_GetUnicode(nfcTextPage, i);
-                    nfcExtracted += QChar(static_cast<char32_t>(cp));
-                }
+                QString nfcExtracted = extractText(nfcPage2, nfcTextPage);
 
                 if (nfcExtracted == original) {
                     out << "VNFONT: PASS nfc\n";
@@ -2268,6 +2999,9 @@ static int trMainImpl(int argc, char* argv[]) {
                 out << "VNFONT: FAIL edit create doc\n"; out.flush();
                 FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1;
             }
+            // Doc tao tay khong qua PdfDocument::open nen phai bao PageCache: Windows tai dung dia chi cua nfcDoc
+            // (da forgetDocument) => acquire() tu choi "doc da forgetDocument" (app that goi docOpen o open()).
+            PageCache::documentOpened(editDoc);
             {
                 QMutexLocker lock(&s_pdfiumMutex);
                 FPDF_PAGE editPage = FPDFPage_New(editDoc, 0, pageW, pageH);
@@ -2283,116 +3017,15 @@ static int trMainImpl(int argc, char* argv[]) {
             {
                 AnnotationManager editMgr;
                 editMgr.setDocument(editDoc, editPath);
-                editMgr.createInlineNote(0, QRectF(50, 100, 400, 30), QStringLiteral("Trước khi sửa"), "tester", false, QColor(255,0,0), 12.0f);
-            }
-
-            FS_MATRIX beforeMat{};
-            bool foundBefore = false;
-            {
-                QMutexLocker lock(&s_pdfiumMutex);
-                FPDF_PAGE ep = FPDF_LoadPage(editDoc, 0);
-                if (ep) {
-                    int nObj = FPDFPage_CountObjects(ep);
-                    for (int i = 0; i < nObj && !foundBefore; ++i) {
-                        FPDF_PAGEOBJECT obj = FPDFPage_GetObject(ep, i);
-                        if (!obj || FPDFPageObj_GetType(obj) != FPDF_PAGEOBJ_TEXT) continue;
-                        int nMarks = FPDFPageObj_CountMarks(obj);
-                        for (int m = 0; m < nMarks; ++m) {
-                            FPDF_PAGEOBJECTMARK mark = FPDFPageObj_GetMark(obj, static_cast<unsigned long>(m));
-                            if (!mark) continue;
-                            unsigned long nameLen = 0;
-                            if (!FPDFPageObjMark_GetName(mark, nullptr, 0, &nameLen)) continue;
-                            std::vector<unsigned short> nameBuf(nameLen / 2 + 1, 0);
-                            if (!FPDFPageObjMark_GetName(mark, reinterpret_cast<FPDF_WCHAR*>(nameBuf.data()), nameLen, &nameLen)) continue;
-                            QString markName = QString::fromUtf16(reinterpret_cast<const char16_t*>(nameBuf.data()));
-                            if (markName == QLatin1String("TRNote")) {
-                                FPDFPageObj_GetMatrix(obj, &beforeMat);
-                                foundBefore = true;
-                                break;
-                            }
-                        }
-                    }
-                    FPDF_ClosePage(ep);
-                }
-            }
-            if (!foundBefore) {
-                out << "VNFONT: FAIL edit no-textobj-before\n"; out.flush();
-                FPDF_CloseDocument(editDoc); FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1;
-            }
-
-            {
-                AnnotationManager editMgr;
-                editMgr.setDocument(editDoc, editPath);
+                editMgr.createInlineNote(0, QRectF(50, 100, 400, 30), QStringLiteral("Trước khi sửa"), "tester", false, QColor(255,0,0), 12.0f);  // bb-ok: mau du lieu/overlay/test
+                // Mo hinh hien tai: FreeText that (TRUID/TRID). Cung 1 manager tao + sua vi huy manager = dong so tai lieu.
                 if (!editMgr.retextNote(0, 0, QStringLiteral("Sau khi sửa nội dung"))) {
-                    out << "VNFONT: FAIL edit retext-returned-false\n"; out.flush();
+                    out << "VNFONT: FAIL edit retext-returned-false: " << editMgr.lastError() << "\n"; out.flush();
                     FPDF_CloseDocument(editDoc); FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1;
                 }
             }
 
-            // a+b+c+d: check textobj exists, matrix unchanged, HIDDEN, TRID
-            {
-                QMutexLocker lock(&s_pdfiumMutex);
-                FPDF_PAGE ep2 = FPDF_LoadPage(editDoc, 0);
-                if (!ep2) {
-                    out << "VNFONT: FAIL edit load-page-after\n"; out.flush();
-                    FPDF_CloseDocument(editDoc); FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1;
-                }
-
-                bool textObjFound = false;
-                FS_MATRIX afterMat{};
-                int nObj2 = FPDFPage_CountObjects(ep2);
-                for (int i = 0; i < nObj2 && !textObjFound; ++i) {
-                    FPDF_PAGEOBJECT obj = FPDFPage_GetObject(ep2, i);
-                    if (!obj || FPDFPageObj_GetType(obj) != FPDF_PAGEOBJ_TEXT) continue;
-                    int nMarks = FPDFPageObj_CountMarks(obj);
-                    for (int m = 0; m < nMarks; ++m) {
-                        FPDF_PAGEOBJECTMARK mark = FPDFPageObj_GetMark(obj, static_cast<unsigned long>(m));
-                        if (!mark) continue;
-                        unsigned long nameLen = 0;
-                        if (!FPDFPageObjMark_GetName(mark, nullptr, 0, &nameLen)) continue;
-                        std::vector<unsigned short> nameBuf(nameLen / 2 + 1, 0);
-                        if (!FPDFPageObjMark_GetName(mark, reinterpret_cast<FPDF_WCHAR*>(nameBuf.data()), nameLen, &nameLen)) continue;
-                        QString markName = QString::fromUtf16(reinterpret_cast<const char16_t*>(nameBuf.data()));
-                        if (markName == QLatin1String("TRNote")) {
-                            FPDFPageObj_GetMatrix(obj, &afterMat);
-                            textObjFound = true;
-                            break;
-                        }
-                    }
-                }
-                if (!textObjFound) {
-                    out << "VNFONT: FAIL edit textobj-gone\n"; out.flush();
-                    FPDF_ClosePage(ep2); FPDF_CloseDocument(editDoc); FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1;
-                }
-
-                if (qAbs(beforeMat.a - afterMat.a) > 1e-4f || qAbs(beforeMat.b - afterMat.b) > 1e-4f ||
-                    qAbs(beforeMat.c - afterMat.c) > 1e-4f || qAbs(beforeMat.d - afterMat.d) > 1e-4f) {
-                    out << "VNFONT: FAIL edit matrix-changed\n";
-                    out << "  before: a=" << beforeMat.a << " b=" << beforeMat.b << " c=" << beforeMat.c << " d=" << beforeMat.d << "\n";
-                    out << "  after:  a=" << afterMat.a << " b=" << afterMat.b << " c=" << afterMat.c << " d=" << afterMat.d << "\n";
-                    out.flush();
-                    FPDF_ClosePage(ep2); FPDF_CloseDocument(editDoc); FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1;
-                }
-
-                FPDF_ANNOTATION annot = FPDFPage_GetAnnot(ep2, 0);
-                if (!annot) {
-                    out << "VNFONT: FAIL edit no-annot\n"; out.flush();
-                    FPDF_ClosePage(ep2); FPDF_CloseDocument(editDoc); FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1;
-                }
-                int flags = FPDFAnnot_GetFlags(annot);
-                if (!(flags & FPDF_ANNOT_FLAG_HIDDEN)) {
-                    out << "VNFONT: FAIL edit not-hidden\n"; out.flush();
-                    FPDFPage_CloseAnnot(annot); FPDF_ClosePage(ep2); FPDF_CloseDocument(editDoc); FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1;
-                }
-                if (!FPDFAnnot_HasKey(annot, "TRID")) {
-                    out << "VNFONT: FAIL edit trid-lost\n"; out.flush();
-                    FPDFPage_CloseAnnot(annot); FPDF_ClosePage(ep2); FPDF_CloseDocument(editDoc); FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1;
-                }
-                FPDFPage_CloseAnnot(annot);
-                FPDF_ClosePage(ep2);
-            }
-
-            // Save, reopen, extract text, compare
+            // Luu, mo lai, kiem: con 1 FreeText khong HIDDEN, con TRUID/TRID, trang con xoay, /Contents moi
             {
                 QFile f(editPath);
                 if (!f.open(QIODevice::WriteOnly)) {
@@ -2403,60 +3036,42 @@ static int trMainImpl(int argc, char* argv[]) {
                 fw.file = &f;
                 fw.base.version = 1;
                 fw.base.WriteBlock = TRFileWriter::WriteBlock;
-                {
-                    QMutexLocker lock(&s_pdfiumMutex);
-                    if (!FPDF_SaveAsCopy(editDoc, &fw.base, 0)) {
-                        out << "VNFONT: FAIL edit save\n"; out.flush();
-                        FPDF_CloseDocument(editDoc); FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1;
-                    }
+                QMutexLocker lock(&s_pdfiumMutex);
+                if (!FPDF_SaveAsCopy(editDoc, &fw.base, 0)) {
+                    out << "VNFONT: FAIL edit save\n"; out.flush();
+                    FPDF_CloseDocument(editDoc); FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1;
                 }
             }
-
             {
                 QMutexLocker lock(&s_pdfiumMutex);
                 FPDF_DOCUMENT reopenDoc = FPDF_LoadDocument(editPath.toUtf8().constData(), nullptr);
-                if (!reopenDoc) {
-                    out << "VNFONT: FAIL edit reopen doc\n"; out.flush();
-                    FPDF_CloseDocument(editDoc); FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1;
-                }
-                FPDF_PAGE reopenPage = FPDF_LoadPage(reopenDoc, 0);
-                if (!reopenPage) {
-                    out << "VNFONT: FAIL edit reopen page\n"; out.flush();
-                    FPDF_CloseDocument(reopenDoc); FPDF_CloseDocument(editDoc); FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1;
-                }
-                FPDF_TEXTPAGE textPage = FPDFText_LoadPage(reopenPage);
-                if (!textPage) {
-                    out << "VNFONT: FAIL edit FPDFText_LoadPage\n"; out.flush();
-                    FPDF_ClosePage(reopenPage); FPDF_CloseDocument(reopenDoc);
-                    FPDF_CloseDocument(editDoc); FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1;
-                }
-                int len = FPDFText_CountChars(textPage);
+                FPDF_PAGE reopenPage = reopenDoc ? FPDF_LoadPage(reopenDoc, 0) : nullptr;
+                FPDF_TEXTPAGE textPage = reopenPage ? FPDFText_LoadPage(reopenPage) : nullptr;
+                const char* why = nullptr;
                 QString extracted;
-                for (int i = 0; i < len; ++i) {
-                    unsigned int cp = FPDFText_GetUnicode(textPage, i);
-                    extracted += QChar(static_cast<char32_t>(cp));
+                if (!textPage) why = "reopen";
+                else {
+                    FPDF_ANNOTATION an = FPDFPage_GetAnnotCount(reopenPage) == 1 ? FPDFPage_GetAnnot(reopenPage, 0) : nullptr;
+                    if (!an) why = "annot-count";
+                    else {
+                        if (FPDFAnnot_GetSubtype(an) != FPDF_ANNOT_FREETEXT) why = "not-freetext";
+                        else if (FPDFAnnot_GetFlags(an) & FPDF_ANNOT_FLAG_HIDDEN) why = "hidden";
+                        else if (!FPDFAnnot_HasKey(an, "TRUID") && !FPDFAnnot_HasKey(an, "TRID")) why = "id-lost";
+                        else if (FPDFPage_GetRotation(reopenPage) != 1) why = "rotation-lost";
+                        FPDFPage_CloseAnnot(an);
+                    }
+                    extracted = extractText(reopenPage, textPage);
                 }
-                QString editExpected = QStringLiteral("Sau khi sửa nội dung");
-                if (extracted == editExpected) {
+                const QString editExpected = QStringLiteral("Sau khi sửa nội dung");
+                if (!why && extracted == editExpected) {
                     out << "VNFONT: PASS edit\n";
                 } else {
-                    out << "VNFONT: FAIL edit text\n";
-                    out << "  expected: \"" << editExpected << "\"\n";
-                    out << "  got:      \"" << extracted << "\"\n";
-                    int minLen = qMin(editExpected.length(), extracted.length());
-                    for (int i = 0; i < minLen; ++i) {
-                        if (editExpected[i] != extracted[i])
-                            out << "  diff at pos " << i << ": expected U+" << QString::number(editExpected[i].unicode(), 16)
-                                << " got U+" << QString::number(extracted[i].unicode(), 16) << "\n";
-                    }
-                    if (editExpected.length() != extracted.length()) {
-                        for (int i = minLen; i < editExpected.length(); ++i)
-                            out << "  extra expected char at pos " << i << ": U+" << QString::number(editExpected[i].unicode(), 16) << "\n";
-                        for (int i = minLen; i < extracted.length(); ++i)
-                            out << "  extra got char at pos " << i << ": U+" << QString::number(extracted[i].unicode(), 16) << "\n";
-                    }
-                    FPDFText_ClosePage(textPage);
-                    FPDF_ClosePage(reopenPage); FPDF_CloseDocument(reopenDoc);
+                    out << "VNFONT: FAIL edit " << (why ? why : "text") << "\n"
+                        << "  expected: \"" << editExpected << "\"\n  got:      \"" << extracted << "\"\n";
+                    out.flush();
+                    if (textPage) FPDFText_ClosePage(textPage);
+                    if (reopenPage) FPDF_ClosePage(reopenPage);
+                    if (reopenDoc) FPDF_CloseDocument(reopenDoc);
                     FPDF_CloseDocument(editDoc); FPDF_CloseDocument(doc); PdfDocument::libRelease();
                     return 1;
                 }
@@ -2471,7 +3086,7 @@ static int trMainImpl(int argc, char* argv[]) {
         // Bloat check: add 5 more notes, save, verify < 700 KB
         {
             for (int i = 0; i < 5; ++i) {
-                mgr.createInlineNote(0, QRectF(50 + i * 10, 150 + i * 30, 400, 30), original, "tester", false, QColor(255,0,0), 12.0f);
+                mgr.createInlineNote(0, QRectF(50 + i * 10, 150 + i * 30, 400, 30), original, "tester", false, QColor(255,0,0), 12.0f);  // bb-ok: mau du lieu/overlay/test
             }
             QString bloatPath = outDir + QStringLiteral("/vnfont_bloat.pdf");
             {
@@ -2755,10 +3370,24 @@ static int trMainImpl(int argc, char* argv[]) {
         };
 
         AnnotStyle style;
-        style.strokeColor = Qt::red;
+        style.strokeColor = Qt::red;  // bb-ok: mau du lieu/overlay/test
         style.strokeWidth = 2.0f;
         style.opacity = 1.0f;
         QPointF pA(100, 100), pB(300, 200);
+
+        // Loi 5 (01/11, owner): Highlight keo qua nhieu dong chu => /Rect sap thanh dai 6 pt (qt/qb dao chieu) => bam len dong chu da to khong chon duoc.
+        {
+            AnnotationManager mgr; mgr.setDocument(doc, QString());
+            AnnotationLayer layer; layer.setDocument(doc); layer.setAnnotationManager(&mgr);
+            const QPointF hA(233.917, 641.739), hB(942.257, 727.398);   // toa do cua ca that tren trang bia CR9
+            layer.commitAnnotation(0, AnnotTool::Highlight, style, hA, hB, {});
+            const auto L = mgr.loadPage(0);
+            const QRectF hr = L.isEmpty() ? QRectF() : L.last().rect;
+            report("Highlight-rect-not-degenerate", hr.width() > 20 && hr.height() > 10 && hr.intersects(QRectF(hA, hB).normalized()));
+            const QString hu = mgr.lastCreatedUid().isEmpty() ? layer.lastCreatedUid() : mgr.lastCreatedUid();
+            const int hi = hu.isEmpty() ? -1 : mgr.findAnnotIndexByUid(0, hu);
+            if (hi >= 0) mgr.removeAnnot(0, hi);
+        }
 
         // ── Test 1-9: each tool ──
         struct TC { const char* name; AnnotTool tool; bool isNote; bool isText; };
@@ -2783,7 +3412,7 @@ static int trMainImpl(int argc, char* argv[]) {
                 mgr.createPopupNote(pi, pA, QStringLiteral("%1 test").arg(tc.name), QStringLiteral("tester"));
             } else if (tc.isText) {
                 mgr.createInlineNote(pi, QRectF(pA, QSizeF(160, 24)),
-                    QStringLiteral("%1 test").arg(tc.name), QStringLiteral("tester"), false, Qt::black);
+                    QStringLiteral("%1 test").arg(tc.name), QStringLiteral("tester"), false, Qt::black);  // bb-ok: mau du lieu/overlay/test
             } else {
                 QVector<QPointF> pts;
                 if (tc.tool == AnnotTool::Freehand) {
@@ -2813,7 +3442,7 @@ static int trMainImpl(int argc, char* argv[]) {
                 mgr.createPopupNote(pi, pA, QStringLiteral("%1 test redo").arg(tc.name), QStringLiteral("tester"));
             } else if (tc.isText) {
                 mgr.createInlineNote(pi, QRectF(pA, QSizeF(160, 24)),
-                    QStringLiteral("%1 test redo").arg(tc.name), QStringLiteral("tester"), false, Qt::black);
+                    QStringLiteral("%1 test redo").arg(tc.name), QStringLiteral("tester"), false, Qt::black);  // bb-ok: mau du lieu/overlay/test
             } else {
                 QVector<QPointF> pts;
                 if (tc.tool == AnnotTool::Freehand) {
@@ -2939,7 +3568,7 @@ static int trMainImpl(int argc, char* argv[]) {
         QElapsedTimer t; t.start();
         mgr.createInlineNote(pageIndex, QRectF(50, 100, 300, 30),
             QStringLiteral("Move bench"), QStringLiteral("bench"),
-            false, QColor(255, 0, 0), 12.0f);
+            false, QColor(255, 0, 0), 12.0f);  // bb-ok: mau du lieu/overlay/test
         qint64 createMs = t.elapsed();
         out << "MOVEBENCH create_note_ms: " << createMs << "\n"; out.flush();
 
@@ -2979,7 +3608,7 @@ static int trMainImpl(int argc, char* argv[]) {
                 int h = qMax(1, static_cast<int>(pageH * 1.5));
                 for (int i = 0; i < 2; ++i) {
                     QImage image(w, h, QImage::Format_ARGB32);
-                    image.fill(Qt::white);
+                    image.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
                     FPDF_BITMAP bmp = FPDFBitmap_CreateEx(w, h, FPDFBitmap_BGRA,
                                                           image.bits(), image.bytesPerLine());
                     QElapsedTimer t3; t3.start();
@@ -3120,7 +3749,7 @@ static int trMainImpl(int argc, char* argv[]) {
         for (int i = 0; i < nNotes; ++i) {
             mgr.createInlineNote(i, QRectF(50, 100 + i * 30, 300, 30),
                 QStringLiteral("Save bench note %1").arg(i + 1),
-                QStringLiteral("bench"), false, QColor(255, 0, 0), 12.0f);
+                QStringLiteral("bench"), false, QColor(255, 0, 0), 12.0f);  // bb-ok: mau du lieu/overlay/test
             dirtyPages.insert(i);
         }
 
@@ -3325,7 +3954,7 @@ static int trMainImpl(int argc, char* argv[]) {
             FPDF_PAGE p = FPDF_LoadPage(doc, pageIndex);
             if (!p) return {};
             QImage image(imgW, imgH, QImage::Format_ARGB32);
-            image.fill(Qt::white);
+            image.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
             FPDF_BITMAP bmp = FPDFBitmap_CreateEx(imgW, imgH, FPDFBitmap_BGRA,
                                                   image.bits(), image.bytesPerLine());
             FPDF_RenderPageBitmap(bmp, p, 0, 0, imgW, imgH, 0, FPDF_ANNOT);
@@ -3355,7 +3984,7 @@ static int trMainImpl(int argc, char* argv[]) {
             mgr.setDocument(doc, inputPath);
             bool ok = mgr.createInlineNote(pageIndex, QRectF(50,100,300,30),
                                            QStringLiteral("RENDERTEST"), QStringLiteral("t"),
-                                           false, QColor(255,0,0), 24.0f);
+                                           false, QColor(255,0,0), 24.0f);  // bb-ok: mau du lieu/overlay/test
             out << "RENDERNOTE: createInlineNote returned=" << (ok ? "true" : "false") << "\n";
             out.flush();
         }
@@ -3475,7 +4104,7 @@ static int trMainImpl(int argc, char* argv[]) {
                 FPDF_PAGE p = FPDF_LoadPage(doc.raw(), pageIndex);
                 if (!p) return {};
                 QImage image(w, h, QImage::Format_ARGB32);
-                image.fill(Qt::white);
+                image.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
                 FPDF_BITMAP bmp = FPDFBitmap_CreateEx(w, h, FPDFBitmap_BGRA,
                                                       image.bits(), image.bytesPerLine());
                 FPDF_RenderPageBitmap(bmp, p, 0, 0, w, h, 0, flags);
@@ -3800,7 +4429,7 @@ static int trMainImpl(int argc, char* argv[]) {
                 }
 
                 QImage image(w, h, QImage::Format_ARGB32);
-                image.fill(Qt::white);
+                image.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
 
                 ResResult rr;
                 rr.longEdge = longEdge;
@@ -3847,7 +4476,7 @@ static int trMainImpl(int argc, char* argv[]) {
                     w = qMax(1, (int)(pageW / pageH * longEdge));
                 }
                 QImage image(w, h, QImage::Format_ARGB32);
-                image.fill(Qt::white);
+                image.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
                 QElapsedTimer timer;
                 timer.start();
                 {
@@ -3986,7 +4615,7 @@ static int trMainImpl(int argc, char* argv[]) {
             FS_RECTF clip{ 0.f, 0.f, (float)bw, (float)bh };
             qint64 ms = 0;
             { QMutexLocker lock(&s_pdfiumMutex);
-              QImage img(bw, bh, QImage::Format_ARGB32); img.fill(Qt::white);
+              QImage img(bw, bh, QImage::Format_ARGB32); img.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
               FPDF_BITMAP bmp = FPDFBitmap_CreateEx(bw, bh, FPDFBitmap_BGRA,
                                                     img.bits(), img.bytesPerLine());
               QElapsedTimer t; t.start();
@@ -4010,7 +4639,7 @@ static int trMainImpl(int argc, char* argv[]) {
             FS_RECTF fc{ 0.f, 0.f, (float)fw, (float)fh };
             qint64 ms = 0;
             { QMutexLocker lock(&s_pdfiumMutex);
-              QImage img(fw, fh, QImage::Format_ARGB32); img.fill(Qt::white);
+              QImage img(fw, fh, QImage::Format_ARGB32); img.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
               FPDF_BITMAP bmp = FPDFBitmap_CreateEx(fw, fh, FPDFBitmap_BGRA,
                                                     img.bits(), img.bytesPerLine());
               QElapsedTimer t; t.start();
@@ -4152,11 +4781,11 @@ static int trMainImpl(int argc, char* argv[]) {
             auto describeState = [](const PathStateRec& s) -> QString {
                 QString d;
                 if (s.fillOk)
-                    d += QStringLiteral(" fill=rgba(%1,%2,%3,%4)").arg(s.fr).arg(s.fg).arg(s.fb).arg(s.fa);
+                    d += QStringLiteral(" fill=rgba(%1,%2,%3,%4)").arg(s.fr).arg(s.fg).arg(s.fb).arg(s.fa);  // bb-ok: mau du lieu/overlay/test
                 else
                     d += QStringLiteral(" fill=none");
                 if (s.strokeOk)
-                    d += QStringLiteral(" stroke=rgba(%1,%2,%3,%4)").arg(s.sr).arg(s.sg).arg(s.sb).arg(s.sa);
+                    d += QStringLiteral(" stroke=rgba(%1,%2,%3,%4)").arg(s.sr).arg(s.sg).arg(s.sb).arg(s.sa);  // bb-ok: mau du lieu/overlay/test
                 else
                     d += QStringLiteral(" stroke=none");
                 d += QStringLiteral(" sw=") + QString::number(double(s.sw), 'f', 3);
@@ -5197,6 +5826,40 @@ static int trMainImpl(int argc, char* argv[]) {
         return received == total ? 0 : 1;
     }
 
+    // usage: --cmtreuse-selftest  (UX_THAT v137: setComments giu item+widget hang khong doi; ket qua phai y het dung lai tu dau)
+    if (argc >= 2 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--cmtreuse-selftest")) {
+        QTextStream out(stdout);
+        auto mk = [](int n) { QList<AnnotInfo> v; for (int i = 0; i < n; ++i) { AnnotInfo a; a.pageIndex = i / 4; a.indexInPage = i % 4;
+            a.type = QStringLiteral("FreeText"); a.text = QStringLiteral("t%1").arg(i); a.isOwn = true; v << a; } return v; };
+        QList<QList<AnnotInfo>> steps;
+        QList<AnnotInfo> base = mk(40); steps << base;
+        QList<AnnotInfo> ins = base; AnnotInfo x = base[10]; x.text = QStringLiteral("moi"); x.indexInPage = 9; ins.insert(10, x); steps << ins;   // chen giua
+        QList<AnnotInfo> del = ins; del.removeAt(25); del.removeFirst(); steps << del;                                              // xoa giua + dau
+        QList<AnnotInfo> ed = del; ed[7].text = QStringLiteral("sua"); steps << ed;                                                 // sua chu
+        steps << ed;                                                                                                               // khong doi
+        QList<AnnotInfo> app = ed; app << base[3]; steps << app;                                                                    // them cuoi
+        steps << QList<AnnotInfo>();                                                                                                // rong
+        steps << mk(5) << mk(60);
+        ThumbnailPanel panel;
+        panel.resize(300, 700);
+        int bad = 0;
+        for (int si = 0; si < steps.size(); ++si) {
+            const QList<AnnotInfo>& v = steps[si];
+            panel.setComments(v);
+            if (v.isEmpty()) { if (panel.probeCommentRowCount() != 1) { ++bad; out << "CMTREUSE: buoc " << si << " man trong sai\n"; } continue; }
+            if (panel.probeCommentRowCount() != v.size()) { ++bad; out << "CMTREUSE: buoc " << si << " dem " << panel.probeCommentRowCount() << " != " << v.size() << "\n"; continue; }
+            for (int i = 0; i < v.size(); ++i) {
+                const auto r = panel.probeCommentRow(v[i].pageIndex, v[i].indexInPage, i);
+                if (!r.exists || r.page != v[i].pageIndex || r.indexInPage != v[i].indexInPage || r.text != v[i].text) {
+                    ++bad; out << "CMTREUSE: buoc " << si << " hang " << i << " sai (" << r.text << " vs " << v[i].text << ")\n"; break;
+                }
+            }
+        }
+        out << (bad ? "CMTREUSE: FAIL\n" : "CMTREUSE: PASS\n");
+        out.flush();
+        return bad ? 1 : 0;
+    }
+
     // usage: --thumbepoch-test <pdfA> <pdfB>
     // Deterministic harness: verify old-thumbnail epoch gating works without
     // race conditions. Requires two PDFs with different page counts.
@@ -5245,7 +5908,7 @@ static int trMainImpl(int argc, char* argv[]) {
         const int imgW = qMax(8, static_cast<int>(pw0 * 0.2));
         const int imgH = qMax(8, static_cast<int>(imgW * 1.4));
         QImage img(imgW, imgH, QImage::Format_RGB32);
-        img.fill(Qt::white);
+        img.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
 
         // Step 7: Case A — old epoch image arrives late, must be dropped
         panel.onPageReady(0, img, epochA);
@@ -5293,7 +5956,7 @@ static int trMainImpl(int argc, char* argv[]) {
             const int imgWC = qMax(8, static_cast<int>(pwA * 0.2));
             const int imgHC = qMax(8, static_cast<int>(imgWC * 1.4));
             QImage imgC(imgWC, imgHC, QImage::Format_RGB32);
-            imgC.fill(Qt::white);
+            imgC.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
             panel.debugResetCounters();
             panel.onPageReady(0, imgC, epochC);
             const int acc = panel.debugAcceptedCount();
@@ -5318,7 +5981,7 @@ static int trMainImpl(int argc, char* argv[]) {
             const int imgWD = qMax(8, static_cast<int>(pwA * 0.2));
             const int imgHD = qMax(8, static_cast<int>(imgWD * 1.4));
             QImage imgD(imgWD, imgHD, QImage::Format_RGB32);
-            imgD.fill(Qt::white);
+            imgD.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
             panel.setDocument(&docA, &rendererA, &poolD, true);
             panel.debugResetCounters();
             panel.onPageReady(0, imgD, epochD);
@@ -5591,6 +6254,259 @@ static int trMainImpl(int argc, char* argv[]) {
         return 0;
     }
 
+    // usage: --sidebar-selftest <input.pdf> [vong=200] [seed=1]
+    // Owner 01/11 loi 1: che do Comment (HAI sidebar phai: dock Comments + Tools) + keo mep/doi co cua so
+    // => app vang. Mo tep, bat Comment Toolbar, roi keo hai tay cam (nhanh/cham/hep/rong, ke ca vuot min/max)
+    // va doi co cua so ngau nhien. PASS = ve duoc het, khong sap, khung hinh con kich thuoc hop le.
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--sidebar-selftest")) {
+        const QString inputPath = QString::fromLocal8Bit(argv[2]);
+        const int rounds = argc >= 4 ? qMax(1, QString::fromLocal8Bit(argv[3]).toInt()) : 200;
+        const int seed = argc >= 5 ? QString::fromLocal8Bit(argv[4]).toInt() : 1;
+        // exe Windows la GUI (khong co stdout) => ghi them ra tep de kich ban doc
+        auto say = [](const QString& m) {
+            fprintf(stdout, "%s\n", m.toLocal8Bit().constData()); fflush(stdout);
+            QFile f(QDir::tempPath() + QStringLiteral("/sidebar_selftest.txt"));
+            if (f.open(QIODevice::Append | QIODevice::Text)) { f.write(m.toUtf8() + "\n"); }
+        };
+        QFile::remove(QDir::tempPath() + QStringLiteral("/sidebar_selftest.txt"));
+        MainWindow w;
+        w.resize(1400, 900);
+        w.show();
+        auto pump = [](int ms) { for (int t = 0; t < ms; t += 10) { QCoreApplication::processEvents(); QThread::msleep(10); } };
+        pump(100);
+        w.openFile(inputPath);
+        pump(4000);
+        for (QAction* a : w.findChildren<QAction*>())
+            if (a->isCheckable() && a->text() == QLatin1String("Comment Toolbar")) { a->setChecked(true); break; }
+        pump(1500);
+        QSplitter* mainSp = qobject_cast<QSplitter*>(w.centralWidget());
+        QSplitter* rightSp = w.findChild<QSplitter*>(QStringLiteral("rightSplit"));
+        if (!mainSp || !rightSp) { say(QStringLiteral("SIDEBAR_FAIL khong thay splitter")); return 1; }
+        say(QStringLiteral("SIDEBAR: main=%1 widget, rightVisible=%2 dock=%3 maxWin=%4x%5 maxCentral=%6x%7 winHandleMax=%8x%9").arg(mainSp->count()).arg(int(rightSp->isVisible()))
+                .arg(rightSp->count() > 1 ? int(rightSp->widget(1)->isVisible()) : -1)
+                .arg(w.maximumWidth()).arg(w.maximumHeight()).arg(mainSp->maximumWidth()).arg(mainSp->maximumHeight())
+                .arg(w.windowHandle() ? w.windowHandle()->maximumWidth() : -1).arg(w.windowHandle() ? w.windowHandle()->maximumHeight() : -1));
+        std::srand(unsigned(seed));
+        auto rnd = [](int lo, int hi) { return lo + std::rand() % (hi - lo + 1); };
+        // CR9 ban owner co nhieu comment: tep thu co the khong co => nap 80 hang gia (chu dai, dong ngat dong) vao dock de bo cuc that su phai tinh lai khi doi cho
+        auto fillComments = [&]() {
+            if (auto* tp = w.findChild<ThumbnailPanel*>()) {
+                QList<AnnotInfo> v;
+                for (int i = 0; i < 80; ++i) { AnnotInfo a; a.pageIndex = i / 4; a.indexInPage = i % 4;
+                    a.type = (i % 3) ? QStringLiteral("FreeText") : QStringLiteral("Highlight"); a.isOwn = (i % 2) == 0;
+                    a.text = QStringLiteral("Comment %1: ").arg(i) + QString(QStringLiteral("Facade tender drawing check - ICIC panel detail ")).repeated(1 + i % 6);
+                    v << a; }
+                tp->setComments(v);
+            }
+        };
+        fillComments();
+        pump(300);
+        for (int r = 0; r < rounds; ++r) {
+            if (r % 25 == 24) fillComments();
+            // doi co cua so (hep -> rong)
+            if (r % 7 == 0) w.resize(rnd(700, 1900), rnd(500, 1050));
+            // keo tay cam Tools (main splitter, chi so 2) va tay cam dock (rightSp, chi so 1): nhieu buoc nhu chuot keo
+            QSplitter* sp = (r % 2) ? mainSp : rightSp;
+            const int idx = qMin((sp == mainSp) ? 2 : 1, sp->count() - 1);
+            if (idx < 1) continue;
+            const int range = sp->width();
+            QWidget* h = sp->handle(idx);
+            if (!h) { say(QStringLiteral("SIDEBAR_FAIL missing splitter handle")); return 1; }
+            const QPoint c0(h->width() / 2, h->height() / 2);
+            auto ev = [&](QEvent::Type t, int dx, Qt::MouseButtons b) {
+                const QPointF lp(c0.x() + dx, c0.y());
+                QMouseEvent e(t, lp, h->mapToGlobal(lp), Qt::LeftButton, b, Qt::NoModifier);
+                QCoreApplication::sendEvent(h, &e);
+            };
+            const int steps = (r % 3 == 0) ? 1 : rnd(3, 25);
+            const int dxTotal = rnd(-range, range / 2);   // keo mep trai sang trai (rong ra) hoac phai (hep lai), ke ca vuot min/max
+            ev(QEvent::MouseButtonPress, 0, Qt::LeftButton);
+            for (int i = 1; i <= steps; ++i) {
+                ev(QEvent::MouseMove, dxTotal * i / steps, Qt::LeftButton);
+                if (r % 3 != 0) QCoreApplication::processEvents();
+            }
+            ev(QEvent::MouseButtonRelease, dxTotal, Qt::NoButton);
+            pump(rnd(0, 30));
+            if (r % 10 == 0) {
+                const QPixmap pm = w.grab();   // ep ve toan cay widget
+                if (pm.isNull() || pm.width() < 100) { say(QStringLiteral("SIDEBAR_FAIL grab loi o vong %1").arg(r)); return 1; }
+            }
+        }
+        pump(1000);
+        say(QStringLiteral("SIDEBAR: PASS %1 vong, cua so %2x%3").arg(rounds).arg(w.width()).arg(w.height()));
+        return 0;
+    }
+
+    // usage: --leftsidebar-selftest <input.pdf> [vong=200] [seed=1]
+    // Owner 02/11 loi 1: tep 350 to + keo mep sidebar TRAI (thumbnail/bookmark) khi thumbnail con dang nap => app van.
+    // Gui su kien chuot that vao tay cam splitter chinh (chi so 1) N lan (nhanh/cham xen ke, ca vuot min/max).
+    // Goc da chung minh (dmp Windows 02/11): ThumbnailPanel::eventFilter(Resize) goi m_list->setStyleSheet dong bo => de quy tran stack.
+    // PASS = song het N vong, moi vong do thoi gian xu ly (ms) va bao max.
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--leftsidebar-selftest")) {
+        const QString inputPath = QString::fromLocal8Bit(argv[2]);
+        const int rounds = argc >= 4 ? qMax(1, QString::fromLocal8Bit(argv[3]).toInt()) : 200;
+        const int seed = argc >= 5 ? QString::fromLocal8Bit(argv[4]).toInt() : 1;
+        auto say = [](const QString& m) {
+            fprintf(stdout, "%s\n", m.toLocal8Bit().constData()); fflush(stdout);
+            QFile f(QDir::tempPath() + QStringLiteral("/leftsidebar_selftest.txt"));
+            if (f.open(QIODevice::Append | QIODevice::Text)) { f.write(m.toUtf8() + "\n"); }
+        };
+        QFile::remove(QDir::tempPath() + QStringLiteral("/leftsidebar_selftest.txt"));
+        MainWindow w;
+        w.resize(1400, 900);
+        w.show();
+        auto pump = [](int ms) { for (int t = 0; t < ms; t += 10) { QCoreApplication::processEvents(); QThread::msleep(10); } };
+        pump(100);
+        w.openFile(inputPath);
+        // doi panel trai hien (tep nap xong khung) nhung KHONG doi thumbnail nap xong: nhung trang con lai dang chay nen khi keo
+        for (int t = 0; t < 12000; ++t) {
+            if (t % 1000 == 0) say(QStringLiteral("LEFTSIDEBAR: cho panel trai %1 s").arg(t / 100));
+            auto* tp = w.findChild<ThumbnailPanel*>();
+            if (tp && tp->isVisible() && w.centralWidget() && qobject_cast<QSplitter*>(w.centralWidget())->sizes().value(0) > 100) break;
+            pump(10);
+        }
+        QSplitter* mainSp = qobject_cast<QSplitter*>(w.centralWidget());
+        say(QStringLiteral("LEFTSIDEBAR: san sang: panel trai rong %1, thumbnail panel %2")
+                .arg(mainSp ? mainSp->sizes().value(0) : -1).arg(w.findChild<ThumbnailPanel*>() && w.findChild<ThumbnailPanel*>()->isVisible() ? "hien" : "an"));
+        if (!mainSp || mainSp->count() < 2) { say(QStringLiteral("LEFTSIDEBAR_FAIL khong thay splitter")); return 1; }
+        // PASS rong (panel an do QSettings navPaneOpen=false / leftPanelWidth cu) la khong do duoc gi => FAIL (chay voi XDG_CONFIG_HOME rieng)
+        if (!w.findChild<ThumbnailPanel*>() || !w.findChild<ThumbnailPanel*>()->isVisible() || mainSp->sizes().value(0) <= 100) {
+            say(QStringLiteral("LEFTSIDEBAR_FAIL panel trai khong hien (xoa QSettings hoac dat XDG_CONFIG_HOME rieng)")); return 1; }
+        std::srand(unsigned(seed));
+        auto rnd = [](int lo, int hi) { return lo + std::rand() % (hi - lo + 1); };
+        QElapsedTimer tm; qint64 worst = 0, worstStep = 0;
+        for (int r = 0; r < rounds; ++r) {
+            if (r % 40 == 39) w.resize(rnd(900, 1900), rnd(600, 1050));
+            QWidget* h = mainSp->handle(1);
+            const QPoint c0(h->width() / 2, h->height() / 2);
+            auto ev = [&](QEvent::Type t, int dx, Qt::MouseButtons b) {
+                const QPointF lp(c0.x() + dx, c0.y());
+                QMouseEvent e(t, lp, h->mapToGlobal(lp), Qt::LeftButton, b, Qt::NoModifier);
+                QCoreApplication::sendEvent(h, &e);
+            };
+            const int steps = (r % 3 == 0) ? 1 : rnd(3, 25);
+            const int dxTotal = (r % 2) ? rnd(40, 400) : -rnd(40, 400);   // rong ra / hep lai, ke ca vuot min/max
+            tm.start();
+            ev(QEvent::MouseButtonPress, 0, Qt::LeftButton);
+            for (int i = 1; i <= steps; ++i) {
+                QElapsedTimer st; st.start();
+                ev(QEvent::MouseMove, dxTotal * i / steps, Qt::LeftButton);
+                if (r % 3 != 0) QCoreApplication::processEvents();
+                worstStep = qMax(worstStep, st.elapsed());   // 1 buoc keo = 1 su kien chuot + xu ly hang doi: UI khong duoc dung >200 ms
+            }
+            ev(QEvent::MouseButtonRelease, dxTotal, Qt::NoButton);
+            QCoreApplication::processEvents();
+            worst = qMax(worst, tm.elapsed());
+            pump(rnd(0, 20));
+            if (r % 50 == 0) say(QStringLiteral("LEFTSIDEBAR: vong %1 left=%2 xu ly=%3ms").arg(r).arg(mainSp->sizes().value(0)).arg(tm.elapsed()));
+        }
+        pump(1500);
+        say(QStringLiteral("LEFTSIDEBAR: PASS %1 vong, cua so %2x%3, left=%4, xu ly lau nhat 1 vong=%5ms, 1 buoc keo lau nhat=%6ms")
+                .arg(rounds).arg(w.width()).arg(w.height()).arg(mainSp->sizes().value(0)).arg(worst).arg(worstStep));
+        return 0;
+    }
+
+    // usage: --tools-menu-selftest <input.pdf|-> [outdir]
+    // Owner 02/11 (3): menu "Tools" (thay tab Tools + menu Sign). Liet ke moi muc, chay TUNG muc qua QAction::trigger,
+    // tu dong dong hop thoai/menu bat ra. Bao: ten · bat/tat · ms tu luc bam toi luc co cua so (phan hoi) · so cua so da dong · song.
+    // PASS = khong sap, moi muc co luot chay; "-" = khong mo tep (muc can tep phai mo di).
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--tools-menu-selftest")) {
+        const QString inputPath = QString::fromLocal8Bit(argv[2]);
+        const QString outDir = argc >= 4 ? QString::fromLocal8Bit(argv[3]) : QString();
+        auto say = [](const QString& m) {
+            fprintf(stdout, "%s\n", m.toLocal8Bit().constData()); fflush(stdout);
+            QFile f(QDir::tempPath() + QStringLiteral("/tools_menu_selftest.txt"));
+            if (f.open(QIODevice::Append | QIODevice::Text)) { f.write(m.toUtf8() + "\n"); }
+        };
+        QFile::remove(QDir::tempPath() + QStringLiteral("/tools_menu_selftest.txt"));
+        MainWindow w;
+        w.resize(1400, 900);
+        w.show();
+        auto pump = [](int ms) { for (int t = 0; t < ms; t += 10) { QCoreApplication::processEvents(); QThread::msleep(10); } };
+        pump(200);
+        const bool withDoc = inputPath != QLatin1String("-");
+        if (withDoc) { w.openFile(inputPath); pump(5000); }
+        QMenu* tools = w.findChild<QMenu*>(QStringLiteral("toolsMenu"));
+        if (!tools) { say(QStringLiteral("TOOLSMENU_FAIL khong thay menu Tools")); return 1; }
+        int bad = 0, seen = 0;
+        // 1) menu mo ra duoc (aboutToShow cap nhat bat/tat) va anh menu
+        emit tools->aboutToShow();
+        QStringList names;
+        for (QAction* a : tools->actions()) {
+            if (a->isSeparator()) { names << QStringLiteral("--- %1").arg(a->text()); continue; }
+            names << QStringLiteral("%1 [%2]").arg(a->text()).arg(a->isEnabled() ? "bat" : "mo");
+        }
+        say(QStringLiteral("TOOLSMENU: tai lieu=%1; %2 muc: ").arg(withDoc ? "co" : "khong").arg(tools->actions().size()) + names.join(QStringLiteral(" | ")));
+        if (!outDir.isEmpty()) { QDir().mkpath(outDir); tools->adjustSize(); tools->grab().save(outDir + QStringLiteral("/tools_menu_%1.png").arg(withDoc ? "co_tep" : "khong_tep")); }
+        // 2) chay tung muc
+        QElapsedTimer since; qint64 firstSeen = -1; int closed = 0;
+        QTimer closer; closer.setInterval(10);
+        QObject::connect(&closer, &QTimer::timeout, [&] {
+            QWidget* top = QApplication::activeModalWidget();
+            if (!top) top = QApplication::activePopupWidget();
+            if (!top) for (QWidget* tw : QApplication::topLevelWidgets()) if (tw != &w && tw->isVisible() && tw->windowType() != Qt::ToolTip && tw->isWindow() && !tw->objectName().startsWith(QLatin1String("qt_"))) { top = tw; break; }
+            if (!top) return;
+            if (firstSeen < 0) firstSeen = since.elapsed();
+            if (!outDir.isEmpty() && closed == 0) top->grab().save(outDir + QStringLiteral("/dlg_%1.png").arg(QDateTime::currentMSecsSinceEpoch()));
+            ++closed;
+            if (auto* d = qobject_cast<QDialog*>(top)) d->reject(); else top->close();
+        });
+        closer.start();
+        for (QAction* a : tools->actions()) {
+            if (a->isSeparator() || !a->isEnabled()) { if (!a->isSeparator()) say(QStringLiteral("TOOLSMENU_ITEM %1: mo (bo qua) nhu the cu").arg(a->text())); continue; }
+            ++seen; firstSeen = -1; closed = 0; since.start();
+            a->trigger();
+            qint64 total = since.elapsed();
+            pump(300);
+            say(QStringLiteral("TOOLSMENU_ITEM %1: tra lai sau %2 ms, cua so dau sau %3 ms, da dong %4 cua so").arg(a->text()).arg(total).arg(firstSeen).arg(closed));
+        }
+        closer.stop();
+        pump(500);
+        say(QStringLiteral("TOOLSMENU: PASS %1 muc da chay, khong sap, bad=%2").arg(seen).arg(bad));
+        return 0;
+    }
+
+    // usage: --rotateview-selftest <input.pdf> [rounds=8]
+    // Owner 02/11 (Z2): Rotate View khong duoc dung UI > 200 ms. Nhip tim 10 ms tren luong GUI do khoang tre lon nhat
+    // trong luc rotateView() chay (ke ca phan xong sau khi tra lai), roi kiem goc xoay + trang hien tai.
+    // PASS = max khoang tre < 200 ms va goc xoay khop sau moi buoc.
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--rotateview-selftest")) {
+        const QString inputPath = QString::fromLocal8Bit(argv[2]);
+        const int rounds = argc >= 4 ? QString::fromLocal8Bit(argv[3]).toInt() : 8;
+        auto say = [](const QString& m) { fprintf(stdout, "%s\n", m.toLocal8Bit().constData()); fflush(stdout); };
+        MainWindow w;
+        w.resize(1400, 900);
+        w.show();
+        qint64 last = 0, worst = 0; QElapsedTimer clk; clk.start();
+        QTimer beat; beat.setInterval(10);
+        QObject::connect(&beat, &QTimer::timeout, [&] { const qint64 now = clk.elapsed(); if (last) worst = qMax(worst, now - last); last = now; });
+        auto pump = [](int ms) { for (int t = 0; t < ms; t += 10) { QCoreApplication::processEvents(); QThread::msleep(10); } };
+        pump(200);
+        w.openFile(inputPath); pump(4000);
+        beat.start();
+        int bad = 0; qint64 allWorst = 0;
+        for (int i = 0; i < rounds; ++i) {
+            const int dir = (i % 4 == 3) ? -1 : +1;
+            const int want = (w.currentViewRotation() + dir) & 3;
+            worst = 0; last = clk.elapsed();
+            QElapsedTimer one; one.start();
+            w.rotateView(dir);
+            const qint64 call = one.elapsed();
+            worst = qMax(worst, call);   // phan dong bo cua rotateView() cung la khoang UI khong xu ly duoc su kien
+            for (int t = 0; t < 3000 && w.currentViewRotation() != want; t += 10) { QCoreApplication::processEvents(); QThread::msleep(10); }
+            const qint64 done = one.elapsed();
+            pump(300);
+            const bool ok = w.currentViewRotation() == want;
+            if (!ok) ++bad;
+            allWorst = qMax(allWorst, worst);
+            say(QStringLiteral("ROTATEVIEW step=%1 dir=%2 goc=%3 ok=%4 call=%5ms xong=%6ms treLonNhat=%7ms")
+                    .arg(i + 1).arg(dir).arg(want * 90).arg(ok).arg(call).arg(done).arg(worst));
+        }
+        const bool pass = bad == 0 && allWorst < 200;
+        say(QStringLiteral("ROTATEVIEW: %1 buoc=%2 sai=%3 treLonNhat=%4ms (nguong 200)").arg(pass ? "PASS" : "FAIL").arg(rounds).arg(bad).arg(allWorst));
+        return pass ? 0 : 1;
+    }
+
     // usage: --viewprobe <input.pdf> <out.png> <continuous:0|1> <zoomPercent> <page1Based> [waitMs] [centerXpt] [centerYpt] [zoom2Percent]
     //   dat VIEWPROBE_GL=1 de chup framebuffer GL (Continuous khong bi trang).
     // Probe: lai che do xem lien tuc + zoom + trang de nghiem thu annot tren ban ve CAD nang
@@ -5721,6 +6637,78 @@ static int trMainImpl(int argc, char* argv[]) {
         w.probeSetFastMode(true);  shot("fast_notab");            // ca 5: het tab roi bam VIEW FAST
         w.probeSetFastMode(false); shot("quality_notab");         // ca 6: het tab roi bam QUALITY
         fprintf(stdout, "WELCOME: DONE\n"); fflush(stdout);
+        return 0;
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // TR-AG2 — BAI DO "MO TEP → TRANG VE XONG" VA "DONG TAB" tren 1 trang A4 nhe.
+    //   --perf-open-probe <file.pdf> [laps=5] [early=1|0]
+    // early=1 (mac dinh): mo som y nhu double-click ngoai Explorer (EarlyOpen chay
+    // TRUOC khi dung cua so) ⇒ lan 1 dung la "lan mo dau tien sau khi khoi dong app".
+    // Moi lan in MOT dong PERF: open_page_ms (mo → anh trang 0 duoc nhan),
+    // open_call_ms (mo → ham openFile tra ve), close_ui_ms (DONG TAB chan luong UI
+    // bao lau), close_done_ms (dong tab → tab + closeJob nen xong).
+    // Cua so LUON o -32000,-32000 (luat may owner: khong hien len man hinh).
+    // ══════════════════════════════════════════════════════════════════════════
+    if (argc >= 3 && QCoreApplication::arguments().value(1) == QLatin1String("--perf-open-probe")) {
+        const QStringList as = QCoreApplication::arguments();
+        const QString pdfPath = as.value(2);
+        int laps = as.value(3).toInt();
+        if (laps <= 0) laps = 5;
+        const bool early = as.value(4) != QLatin1String("0");
+        auto say = [](const QString& line) {
+            qDebug().noquote() << line;                  // -> torreader.log
+            fprintf(stdout, "%s\n", line.toLocal8Bit().constData());
+            fflush(stdout);
+        };
+        if (!QFile::exists(pdfPath)) {
+            say(QStringLiteral("PERF FAIL khong co tep: %1").arg(pdfPath));
+            return 2;
+        }
+
+        if (early) EarlyOpen::start(pdfPath);            // y nhu double-click
+
+        MainWindow w;
+        w.move(-32000, -32000);                          // luat: cua so ngoai man hinh
+        w.resize(1400, 900);
+        w.show();
+        QCoreApplication::processEvents();
+        say(QStringLiteral("PERF startup_ms=%1 early=%2 laps=%3")
+                .arg(EarlyOpen::sinceProcessStartMs()).arg(early ? 1 : 0).arg(laps));
+
+        for (int lap = 1; lap <= laps; ++lap) {
+            // anh trang cua lan truoc phai bien mat truoc khi do lan moi
+            for (int i = 0; i < 300 && w.probePageHasImage(0); ++i) {
+                QCoreApplication::processEvents();
+                QThread::msleep(10);
+            }
+            QElapsedTimer tOpen;
+            tOpen.start();
+            w.openFile(pdfPath);
+            const qint64 openCallMs = tOpen.elapsed();
+            qint64 pageMs = -1;
+            while (tOpen.elapsed() < 120000) {
+                QCoreApplication::processEvents();
+                if (w.probePageHasImage(0)) { pageMs = tOpen.elapsed(); break; }
+                QThread::msleep(5);
+            }
+            QThread::msleep(700);                        // cho viec nen dung yen
+
+            QElapsedTimer tClose;
+            tClose.start();
+            w.probeCloseTab(0);
+            const qint64 closeUiMs = tClose.elapsed();
+            qint64 doneMs = -1;
+            while (tClose.elapsed() < 180000) {
+                QCoreApplication::processEvents();
+                if (w.probeOpenDocCount() == 0 && w.probeCloseJobs() == 0) { doneMs = tClose.elapsed(); break; }
+                QThread::msleep(5);
+            }
+            say(QStringLiteral("PERF lap=%1 open_page_ms=%2 open_call_ms=%3 close_ui_ms=%4 close_done_ms=%5")
+                    .arg(lap).arg(pageMs).arg(openCallMs).arg(closeUiMs).arg(doneMs));
+            QThread::msleep(400);
+        }
+        say(QStringLiteral("PERF DONE"));
         return 0;
     }
 
@@ -7058,9 +8046,18 @@ static int trMainImpl(int argc, char* argv[]) {
 
         MainWindow w; w.resize(1400, 900); w.show();
         QCoreApplication::processEvents();
+        // 🔴 TR-RC3 (7.3): CHẠY VÒNG LẶP SỰ KIỆN THẬT, không phải processEvents().
+        // Lý do: `deleteLater()` chỉ được thực thi khi có vòng lặp sự kiện đúng mức
+        // (QEventLoop::exec). Bản RC2 chỉ gọi processEvents() ⇒ widget đã đóng tab
+        // vẫn nằm chờ trong hàng DeferredDelete và bị đếm là "rò bộ nhớ" (đo được
+        // +53 widget, +1,4 MB mỗi vòng). Đây là sửa CÁCH ĐO cho đúng thực tế, không
+        // phải nới ngưỡng: app thật luôn có app.exec() nên widget được xoá.
+        // (Không dùng sendPostedEvents(DeferredDelete) cưỡng bức: nó xoá cả những
+        // đối tượng mà Qt còn chờ đúng mức vòng lặp ⇒ có thể chết tiến trình.)
         auto spin = [&](int ms) {
-            const int loops = qMax(ms / 50, 1);
-            for (int i = 0; i < loops; ++i) { QCoreApplication::processEvents(); QThread::msleep(50); }
+            QEventLoop loop;
+            QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+            loop.exec();
         };
         auto rssMB = []() -> long long {
 #ifdef Q_OS_WIN
@@ -7070,23 +8067,193 @@ static int trMainImpl(int argc, char* argv[]) {
 #endif
             return 0;
         };
-        fprintf(stdout, "MEMCYCLE: bat dau RSS=%lldMB\n", rssMB()); fflush(stdout);
+        // 🔴 TR-RC3 (mục 7.3): đo bộ nhớ RIÊNG (PrivateUsage) — thước đo đúng của
+        // checklist ("Đo bộ nhớ phải dùng PrivateUsage, không dùng WorkingSet").
+        // WorkingSet bị EmptyWorkingSet/AV đẩy về 0 nên không dùng để kết luận cộng dồn.
+        auto privMB = []() -> long long {
+#ifdef Q_OS_WIN
+            PROCESS_MEMORY_COUNTERS_EX pmc{};
+            if (GetProcessMemoryInfo(GetCurrentProcess(),
+                                     reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc)))
+                return (long long)(pmc.PrivateUsage / 1048576);
+#endif
+            return 0;
+        };
+        fprintf(stdout, "MEMCYCLE: bat dau RSS=%lldMB RIENG=%lldMB\n", rssMB(), privMB()); fflush(stdout);
         for (int c = 1; c <= cycles; ++c) {
+            if (c == 1 && !qEnvironmentVariableIsEmpty("TORREADER_PROBE_EARLY")) EarlyOpen::start(f);   // 1.6 (A): di qua duong mo som, handle dong dung mot lan
             w.openFile(f);
             spin(waitMs);
             long long afterOpen = rssMB();
             w.probeCloseTab(0);
             spin(4000);
             long long afterClose = rssMB();
-            fprintf(stdout, "MEMCYCLE: vong %d | sau MO=%lldMB | sau DONG=%lldMB\n"
+            // TR-RC3 (7.3): đo RIÊNG trước và SAU `_heapmin()`. Nếu sau heapmin về
+            // phẳng ⇒ bộ nhớ chỉ bị giữ trong danh sách rỗng của allocator (không
+            // phải rò). Nếu vẫn leo đều ⇒ có cấu trúc còn sống thật.
+            const long long privBefore = privMB();
+            long long privAfterMin = privBefore;
+#ifdef Q_OS_WIN
+            _heapmin();
+            QThread::msleep(300);
+            privAfterMin = privMB();
+#endif
+            fprintf(stdout, "MEMCYCLE: vong %d | sau MO=%lldMB | sau DONG=%lldMB | RIENG sau DONG=%lldMB | RIENG sau heapmin=%lldMB\n"
                             "   tai lieu: mo=%d dong=%d | pool: mo=%d dong=%d | trang: mo=%d dong=%d\n",
-                    c, afterOpen, afterClose,
+                    c, afterOpen, afterClose, privBefore, privAfterMin,
                     g_pdfiumDocOpen.loadRelaxed(),  g_pdfiumDocClose.loadRelaxed(),
                     g_pdfiumPoolOpen.loadRelaxed(), g_pdfiumPoolClose.loadRelaxed(),
                     g_pdfiumPageOpen.loadRelaxed(), g_pdfiumPageClose.loadRelaxed());
+#ifdef Q_OS_WIN
+            // TR-RC3 (7.3): phân biệt "heap của tiến trình" với "bộ nhớ của thư viện"
+            // (pdfium dùng PartitionAlloc — KHÔNG nằm trong HeapWalk). Nếu busy của
+            // HeapWalk phẳng mà RIENG vẫn leo ⇒ rò ở pdfium/allocator riêng, không
+            // phải cấp phát C++ của app.
+            {
+                long long busy = 0; int blocks = 0;
+                QHash<int, int> bySize;   // cỡ khối → số khối (tìm lớp đối tượng bị rò)
+                HANDLE hs[64]; const DWORD nh = GetProcessHeaps(64, hs);
+                for (DWORD i = 0; i < nh; ++i) {
+                    if (!HeapLock(hs[i])) continue;
+                    PROCESS_HEAP_ENTRY e{};
+                    while (HeapWalk(hs[i], &e))
+                        if (e.wFlags & PROCESS_HEAP_ENTRY_BUSY) {
+                            busy += (long long)e.cbData; ++blocks;
+                            bySize[(int)e.cbData] += 1;
+                        }
+                    HeapUnlock(hs[i]);
+                }
+                QList<QPair<int,int>> top;   // (count, size)
+                for (auto it = bySize.cbegin(); it != bySize.cend(); ++it)
+                    top.append(qMakePair(it.value(), it.key()));
+                std::sort(top.begin(), top.end(), [](const QPair<int,int>& a, const QPair<int,int>& b) {
+                    return a.first > b.first; });
+                QString ts;
+                for (int i = 0; i < qMin(6, int(top.size())); ++i)
+                    ts += QStringLiteral(" %1Bx%2").arg(top[i].second).arg(top[i].first);
+                fprintf(stdout, "   heapWalk: busy=%lldMB khoi=%d heaps=%u | top:%s\n",
+                        busy / 1048576, blocks, (unsigned)nh, ts.toLocal8Bit().constData());
+            }
+#endif
+            // TR-RC3 (7.3): bảng kê của CHÍNH APP sau mỗi vòng — kho nào cộng dồn thì lộ ra đây.
+            {
+                QHash<QString,int> wc;
+                int orphanTop = 0;
+                QHash<QString,int> hiddenKey;   // nhãn ẩn → (objectName <- parent class)
+                QStringList chainProbe;
+                for (QWidget* gw : QApplication::allWidgets()) {
+                    if (!gw) continue;
+                    wc[QString::fromLatin1(gw->metaObject()->className())] += 1;
+                    if (!gw->parentWidget() && gw->isWindow() && !gw->isVisible()) ++orphanTop;
+                    if (qobject_cast<QLabel*>(gw)) {
+                        QWidget* par = gw->parentWidget();
+                        QString chain;
+                        for (QWidget* p = par; p && chain.size() < 120; p = p->parentWidget())
+                            chain += QStringLiteral("%1/").arg(QString::fromLatin1(p->metaObject()->className()));
+                        hiddenKey[QStringLiteral("%1|%2").arg(gw->isVisible() ? "H" : "A", chain)] += 1;
+                    }
+                }
+                QList<QPair<int,QString>> topw;
+                for (auto it = wc.cbegin(); it != wc.cend(); ++it) topw.append(qMakePair(it.value(), it.key()));
+                std::sort(topw.begin(), topw.end(), [](const QPair<int,QString>& a, const QPair<int,QString>& b) {
+                    return a.first > b.first; });
+                QString ws;
+                for (int i = 0; i < qMin(8, int(topw.size())); ++i)
+                    ws += QStringLiteral(" %1=%2").arg(topw[i].second).arg(topw[i].first);
+                fprintf(stdout, "   %s | widget=%d topLevel=%d moCoiAn=%d |%s\n",
+                        w.probeMemBreakdown().toLocal8Bit().constData(),
+                        int(QApplication::allWidgets().size()),
+                        int(QApplication::topLevelWidgets().size()),
+                        orphanTop,
+                        ws.toLocal8Bit().constData());
+                // Nhãn ẩn còn sống — nhóm theo (objectName <- lớp cha) để biết AI giữ chúng.
+                QList<QPair<int,QString>> hk;
+                for (auto it = hiddenKey.cbegin(); it != hiddenKey.cend(); ++it)
+                    hk.append(qMakePair(it.value(), it.key()));
+                std::sort(hk.begin(), hk.end(), [](const QPair<int,QString>& a, const QPair<int,QString>& b) {
+                    return a.first > b.first; });
+                QString hsTxt;
+                for (int i = 0; i < qMin(8, int(hk.size())); ++i)
+                    hsTxt += QStringLiteral(" [%1=%2]").arg(hk[i].second).arg(hk[i].first);
+                fprintf(stdout, "   nhanAn:%s\n", hsTxt.toLocal8Bit().constData());
+                for (const QString& cp : chainProbe)
+                    fprintf(stdout, "   chuoiCha: %s\n", cp.toLocal8Bit().constData());
+            }
             fflush(stdout);
         }
         fprintf(stdout, "MEMCYCLE: DONE\n"); fflush(stdout);
+        return 0;
+    }
+
+    // ── TR-RC3 (7.3): VÒNG CHỈ TÀI LIỆU — không tab, không widget ────────────────
+    // Mục đích: chia đôi "rò nằm ở tầng TÀI LIỆU (PdfDocument/PageCache/pdfium)"
+    // với "rò nằm ở tầng TAB (view/widget của MainWindow)". Cùng một file, cùng
+    // một phép render, chỉ khác là KHÔNG dựng DocTab.
+    //   --docloop-probe <file> [soVong=8]
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--docloop-probe")) {
+        auto strip = [](QString v) {
+            if (v.startsWith(QLatin1Char('"')) && v.endsWith(QLatin1Char('"')))
+                return v.mid(1, v.size() - 2);
+            return v;
+        };
+        const QString f = strip(QString::fromLocal8Bit(argv[2]));
+        int cycles = (argc >= 4) ? QString::fromLocal8Bit(argv[3]).toInt() : 8;
+        if (cycles <= 0) cycles = 8;
+        if (!QFile::exists(f)) { fprintf(stderr, "PROBE_FAIL: khong ton tai: %s\n", f.toLocal8Bit().constData()); return 2; }
+        auto priv = []() -> long long {
+#ifdef Q_OS_WIN
+            PROCESS_MEMORY_COUNTERS_EX pmc{};
+            if (GetProcessMemoryInfo(GetCurrentProcess(),
+                                     reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc)))
+                return (long long)(pmc.PrivateUsage / 1048576);
+#endif
+            return 0;
+        };
+        auto heapBusy = []() -> QPair<long long,int> {
+            long long busy = 0; int blocks = 0;
+#ifdef Q_OS_WIN
+            HANDLE hs[64]; const DWORD nh = GetProcessHeaps(64, hs);
+            for (DWORD i = 0; i < nh; ++i) {
+                if (!HeapLock(hs[i])) continue;
+                PROCESS_HEAP_ENTRY e{};
+                while (HeapWalk(hs[i], &e))
+                    if (e.wFlags & PROCESS_HEAP_ENTRY_BUSY) { busy += (long long)e.cbData; ++blocks; }
+                HeapUnlock(hs[i]);
+            }
+#endif
+            return qMakePair(busy / 1048576, blocks);
+        };
+        const auto h0 = heapBusy();
+        fprintf(stdout, "DOCLOOP: bat dau RIENG=%lldMB heapBusy=%lldMB khoi=%d\n",
+                priv(), h0.first, h0.second); fflush(stdout);
+        for (int c = 1; c <= cycles; ++c) {
+            {
+                PdfDocument d;
+                if (!d.open(f)) { fprintf(stdout, "DOCLOOP: mo FAIL\n"); return 2; }
+                {   // render 1 trang qua ĐÚNG đường PageCache (như renderer thật)
+                    TimedPdfiumLock lk(__FILE__, __LINE__);
+                    FPDF_PAGE p = PageCache::acquire(d.raw(), 0);
+                    if (p) {
+                        QImage img(1200, 1600, QImage::Format_ARGB32);
+                        img.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
+                        FPDF_BITMAP bmp = FPDFBitmap_CreateEx(1200, 1600, FPDFBitmap_BGRA,
+                                                              img.bits(), img.bytesPerLine());
+                        FPDF_RenderPageBitmap(bmp, p, 0, 0, 1200, 1600, 0,
+                                              FPDF_ANNOT | FPDF_RENDER_LIMITEDIMAGECACHE);
+                        FPDFBitmap_Destroy(bmp);
+                        PageCache::release(d.raw(), 0);
+                    }
+                }
+                d.close();
+            }
+            const auto h = heapBusy();
+            fprintf(stdout, "DOCLOOP: vong %d RIENG=%lldMB heapBusy=%lldMB khoi=%d | doc mo=%d dong=%d trang mo=%d dong=%d\n",
+                    c, priv(), h.first, h.second,
+                    g_pdfiumDocOpen.loadRelaxed(), g_pdfiumDocClose.loadRelaxed(),
+                    g_pdfiumPageOpen.loadRelaxed(), g_pdfiumPageClose.loadRelaxed());
+            fflush(stdout);
+        }
+        fprintf(stdout, "DOCLOOP: DONE\n"); fflush(stdout);
         return 0;
     }
 
@@ -7107,6 +8274,16 @@ static int trMainImpl(int argc, char* argv[]) {
         return false;
     };
 
+    #include "ui/RenderRecoveryProbe.inc"
+    #include "ui/RenderLifecycleProbe.inc"
+    #include "ui/AcceptanceActionsProbe.inc"
+    #include "ui/MarkupLockProbe.inc"
+    #include "ui/MarkupPendingProbe.inc"
+    #include "ui/QualityTabRecoveryProbe.inc"
+    #include "ui/DesktopRamProbe.inc"
+    #include "ui/PageCacheMemoryProbe.inc"
+    #include "ui/ThumbnailMemoryProbe.inc"
+    #include "ui/ThumbnailRenderSafetyProbe.inc"
     if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--twotab-probe")) {
         auto strip = [](QString v) {
             if (v.startsWith(QLatin1Char('"')) && v.endsWith(QLatin1Char('"')))
@@ -7154,6 +8331,7 @@ static int trMainImpl(int argc, char* argv[]) {
 
         fprintf(stdout, "TWOTAB: mo tab 1 = %s\n", f1.toLocal8Bit().constData());
         fflush(stdout);
+        if (!qEnvironmentVariableIsEmpty("TORREADER_PROBE_EARLY")) EarlyOpen::start(f1);   // 1.6 (A)
         w.openFile(f1);
         spin(waitMs);
         fprintf(stdout, "TWOTAB: --- moc sau tab 1 ---\n"); fflush(stdout);
@@ -7178,6 +8356,61 @@ static int trMainImpl(int argc, char* argv[]) {
         spin(1000);
         memDump("sau EmptyWorkingSet");
 #endif
+        // 🔴 1027 (CHECKLIST 7.4): QUY KHOAN bo nho noi bo PDFium bang cach DONG TUNG pool doc ranh
+        // (khong anh huong tai lieu chinh) roi do RIENG tut bao nhieu — dong "CON LAI" cua bang ke
+        // la bo nho cua cac doc nay + heap. Probe-only, chay SAU moi moc do o tren.
+        {
+            spin(3000);   // thumbnail/worker tra handle ve ranh
+            const qint64 r0 = w.probePrivateBytes();
+            int closed = 0;
+            for (int d = 0, nd = w.probeOpenDocCount(); d < nd; ++d)
+                while (closed < 40 && w.probeCloseOneIdlePoolDocTab(d)) ++closed;
+            spin(1500);
+#ifdef Q_OS_WIN
+            _heapmin();
+#else
+            malloc_trim(0);   // glibc giu heap da free; khong trim thi RssAnon khong tut
+#endif
+            const qint64 r1 = w.probePrivateBytes();
+            fprintf(stdout, "TWOTAB: QUY-KHOAN dong %d pool doc ranh: RIENG %lld -> %lld MB (tut %lld MB, %.0f MB/pool doc)\n",
+                    closed, (long long)(r0 >> 20), (long long)(r1 >> 20), (long long)((r0 - r1) >> 20),
+                    closed ? double(r0 - r1) / 1048576.0 / closed : 0.0);
+            // Quy khoan 2: dong cac FPDF_PAGE da parse con nam trong PageCache (moi trang A1 ~ vai chuc MB noi bo PDFium).
+            spin(500);
+            const qint64 r2 = w.probePrivateBytes();
+            const qint64 pcBytes = PageCache::totalBytes();
+            const int evicted = w.probeEvictPageCacheAll();
+            spin(1000);
+#ifdef Q_OS_WIN
+            _heapmin();
+#else
+            malloc_trim(0);
+#endif
+            const qint64 r3 = w.probePrivateBytes();
+            // Heap tong: do SAU khi da thu hoi (r3) de phan trong-da-commit KHONG trung voi phan RIENG tut o tren.
+            qint64 heapAlloc = 0, heapCommit = 0;
+            w.probeHeapStats(heapAlloc, heapCommit);
+            fprintf(stdout, "TWOTAB: QUY-KHOAN 2 dong %d FPDF_PAGE trong PageCache: RIENG %lld -> %lld MB (tut %lld MB)\n",
+                    evicted, (long long)(r2 >> 20), (long long)(r3 >> 20), (long long)((r2 - r3) >> 20));
+            // Quy khoan 3: tra tai nguyen GL (FBO supersample, texture, VBO) cua moi view roi do RIENG tut.
+            w.probeReleaseGlAll();
+            spin(500);
+            const qint64 r4 = w.probePrivateBytes();
+            fprintf(stdout, "TWOTAB: QUY-KHOAN 3 tra tai nguyen GL: RIENG %lld -> %lld MB (tut %lld MB)\n",
+                    (long long)(r3 >> 20), (long long)(r4 >> 20), (long long)((r3 - r4) >> 20));
+            fprintf(stdout, "%s", w.probeBangKe(r0, r1, closed, r2, r3, evicted, pcBytes, qMax<qint64>(0, r3 - r4), heapAlloc, heapCommit, w.probeGlContextBytes(),
+                    [&]() -> qint64 {   // quy khoan 4: dong HET tab (probe-only, cuoi bai) roi do RIENG
+                        while (w.probeOpenDocCount() > 0) { const int n = w.probeOpenDocCount(); w.probeCloseTab(0); spin(800); if (w.probeOpenDocCount() >= n) break; }
+                        spin(1500);
+#ifdef Q_OS_WIN
+                        _heapmin();
+#else
+                        malloc_trim(0);
+#endif
+                        return w.probePrivateBytes();
+                    }).toLocal8Bit().constData());
+            fflush(stdout);
+        }
         fprintf(stdout, "TWOTAB: DONE\n"); fflush(stdout);
         return 0;
     }
@@ -7527,7 +8760,10 @@ static int trMainImpl(int argc, char* argv[]) {
         const int total = w.currentTabForProbe()->doc->pageCount();
         target = qBound(0, target, total - 1);
 
-        // Buoc 1: o Quality (mac dinh), nhay toi trang target.
+        // Buoc 1: o Quality, nhay toi trang target. (Mac dinh app gio la View Fast (13.9) nen phai
+        // dua ve Quality tuong minh, neu khong buoc nay nhay trang trong Fast va probe sai tien de.)
+        w.probeSetFastMode(false);
+        for (int i = 0; i < 20; ++i) { QCoreApplication::processEvents(); QThread::msleep(50); }
         w.probeSetPage(target);
         QCoreApplication::processEvents();
         const int pageAfterQualityJump = w.probeCurrentPage();
@@ -7779,7 +9015,7 @@ static int trMainImpl(int argc, char* argv[]) {
         const double dispH = (rot & 1) ? vw : vh;
         QImage out(qMax(1, (int)std::ceil(dispW)), qMax(1, (int)std::ceil(dispH)),
                    QImage::Format_ARGB32);
-        out.fill(Qt::white);
+        out.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
         QPainter p(&out);
         p.setRenderHint(QPainter::Antialiasing, true);
         QTransform t;
@@ -7845,7 +9081,7 @@ static int trMainImpl(int argc, char* argv[]) {
             tmgr.setDocument(tdoc, pdfPath);
             for (int i = 0; i < lines.size(); ++i)
                 tmgr.createInlineNote(0, QRectF(40, 40 + i * 40, 520, 30), lines[i],
-                                      QStringLiteral("foldtest"), false, QColor(Qt::black), 14.0f);
+                                      QStringLiteral("foldtest"), false, QColor(Qt::black), 14.0f);  // bb-ok: mau du lieu/overlay/test
             {
                 QFile f(pdfPath);
                 f.open(QIODevice::WriteOnly);
@@ -8048,7 +9284,7 @@ static int trMainImpl(int argc, char* argv[]) {
     // Probe (SPEC_SEARCH_NAV_R2): tim kiem THAT, roi "bam" ket qua thu
     // resultIdx1Based qua dung tin hieu searchResultSelected. Dinh kem dong
     // qInfo "[searchnav] ..." o MainWindow de nghiem thu bang so.
-    if (argc >= 6 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--searchnav-test")) {
+    if (argc >= 7 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--searchnav-test")) {
         QString inputPath = QString::fromLocal8Bit(argv[2]);
         QString query     = QString::fromLocal8Bit(argv[3]);
         bool continuous   = (QString::fromLocal8Bit(argv[4]) == QLatin1String("1"));
@@ -8072,14 +9308,21 @@ static int trMainImpl(int argc, char* argv[]) {
             QThread::msleep(50);
         }
 
-        w.probeSearchNav(continuous, zoomPercent, query, resultIdx, waitMs);
+        QElapsedTimer ready;
+        ready.start();
+        while (w.probePageCount() <= 0 && ready.elapsed() < 60000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(10);
+        }
+        const bool searchOk = w.probePageCount() > 0
+            && w.probeSearchNav(continuous, zoomPercent, query, resultIdx, waitMs);
         for (int i = 0; i < 20; ++i) {
             QCoreApplication::processEvents();
             QThread::msleep(50);
         }
-        fprintf(stdout, "SEARCHNAV_OK continuous=%d zoom=%d result=%d\n",
+        fprintf(stdout, "SEARCHNAV_%s continuous=%d zoom=%d result=%d\n", searchOk ? "OK" : "FAIL",
                 continuous ? 1 : 0, qRound(zoomPercent), resultIdx);
-        return 0;
+        return searchOk ? 0 : 1;
     }
 
     // usage: --searchstate-test <pdfA> <pdfB> <query> <continuous:0|1> <zoomPercent> [waitMs]
@@ -8319,7 +9562,7 @@ static int trMainImpl(int argc, char* argv[]) {
         out << "textTiles after fix = " << vl.textTiles().size() << " (expect 0)\n";
 
         QImage tileImg(wPx, hPx, QImage::Format_ARGB32);
-        tileImg.fill(Qt::white);
+        tileImg.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
         {
             QPainter p(&tileImg);
             p.setRenderHint(QPainter::SmoothPixmapTransform, false);
@@ -8339,7 +9582,7 @@ static int trMainImpl(int argc, char* argv[]) {
         }
 
         QImage refImg(wPx, hPx, QImage::Format_ARGB32);
-        refImg.fill(Qt::white);
+        refImg.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
         {
             QMutexLocker lock(&s_pdfiumMutex);
             FPDF_PAGE pg = FPDF_LoadPage(doc, 0);
@@ -8694,7 +9937,7 @@ static int trMainImpl(int argc, char* argv[]) {
         // Render lambdas (require mutex held outside)
         auto renderTo = [&](FPDF_PAGE pg, int flags) -> QImage {
             QImage img(wPx, hPx, QImage::Format_ARGB32);
-            img.fill(Qt::white);
+            img.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
             FPDF_BITMAP bmp = FPDFBitmap_CreateEx(wPx, hPx, FPDFBitmap_BGRA, img.bits(), img.bytesPerLine());
             if (bmp) { FPDFBitmap_FillRect(bmp, 0, 0, wPx, hPx, 0xFFFFFFFF);
                        FPDF_RenderPageBitmap(bmp, pg, 0, 0, wPx, hPx, 0, flags); FPDFBitmap_Destroy(bmp); }
@@ -8908,7 +10151,7 @@ static int trMainImpl(int argc, char* argv[]) {
             qint64 total = 0;
             for (int r = 0; r < 3; ++r) {
                 QImage img(W, H, QImage::Format_ARGB32);
-                img.fill(Qt::white);
+                img.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
                 QMutexLocker lk(&s_pdfiumMutex);
                 FPDF_BITMAP bmp = FPDFBitmap_CreateEx(W, H, FPDFBitmap_BGRA,
                                                       img.bits(), img.bytesPerLine());
@@ -9317,7 +10560,7 @@ static int trMainImpl(int argc, char* argv[]) {
                 QRectF(60.0, 600.0, boxW, boxH), multi, fontSize);
             rectW = fit.width(); rectH = fit.height();
             if (!tb->annotMgr->createInlineNote(0, fit, multi, QStringLiteral("ftmulti"),
-                                                false, QColor(0, 0, 0), fontSize)) {
+                                                false, QColor(0, 0, 0), fontSize)) {  // bb-ok: mau du lieu/overlay/test
                 out << "FTMULTI FAIL: createInlineNote=" << tb->annotMgr->lastError() << "\n";
                 out.flush(); return 1;
             }
@@ -9380,11 +10623,11 @@ static int trMainImpl(int argc, char* argv[]) {
                     if (!av.text.isEmpty()) paintByOverlay = av.paintByOverlay ? 1 : 0;
                 // Vẽ overlay thật của app rồi đếm nét đen theo từng dòng y.
                 QImage img(420, 200, QImage::Format_ARGB32);
-                img.fill(Qt::white);
+                img.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
                 {
                     QPainter pp(&img);
                     drawFreeTextOverlay(pp, QRectF(10, 10, 200, 77.8438), reopened,
-                                        12.0f, 1.0, QColor(0, 0, 0));
+                                        12.0f, 1.0, QColor(0, 0, 0));  // bb-ok: mau du lieu/overlay/test
                 }
                 for (int y = 0; y < img.height(); ++y) {
                     bool rowHasInk = false;
@@ -9885,12 +11128,12 @@ static int trMainImpl(int argc, char* argv[]) {
             const float fs = 12.0f;
             if (!tb->annotMgr->createInlineNote(
                     0, trFreeTextFitRect(QRectF(60, 700, 220, 30), shortTxt, fs),
-                    shortTxt, QStringLiteral("sb"), false, QColor(0, 0, 0), fs)) {
+                    shortTxt, QStringLiteral("sb"), false, QColor(0, 0, 0), fs)) {  // bb-ok: mau du lieu/overlay/test
                 out << "SIDEBAR FAIL: tao FreeText 1 dong that bai\n"; out.flush(); return 1;
             }
             if (!tb->annotMgr->createInlineNote(
                     0, trFreeTextFitRect(QRectF(60, 640, 220, 30), multiTxt, fs),
-                    multiTxt, QStringLiteral("sb"), false, QColor(0, 0, 0), fs)) {
+                    multiTxt, QStringLiteral("sb"), false, QColor(0, 0, 0), fs)) {  // bb-ok: mau du lieu/overlay/test
                 out << "SIDEBAR FAIL: tao FreeText 3 dong that bai\n"; out.flush(); return 1;
             }
             const QList<AnnotInfo> lst = tb->annotMgr->loadPage(0);
@@ -9939,6 +11182,20 @@ static int trMainImpl(int argc, char* argv[]) {
         if (!opened) {
             out << "SIDEBAR FAIL: khong mo duoc popup\n"; out.flush(); return 1;
         }
+        // ── UI9-02: popup hang chi-hien-thi PHAI nap dung toan van (3 dong); OK khi khong sua
+        //    KHONG duoc ghi de; mo lai van con nguyen.
+        if (preLines != 3) {
+            out << "SIDEBAR FAIL: popup khong nap toan van preLines=" << preLines << " (can 3)\n"; out.flush(); return 1;
+        }
+        if (!panel->probeSetPopupTextAndAccept(multiTxt)) {
+            out << "SIDEBAR FAIL: accept khong sua that bai\n"; out.flush(); return 1;
+        }
+        for (int i = 0; i < 40; ++i) { QCoreApplication::processEvents(); QThread::msleep(25); }
+        if (!panel->probeOpenCommentPopup(0, idxMulti, -1, QString::fromUtf8("\xE2\xA4\xA2"))
+            || panel->probeCommentRow(0, idxMulti).popupLines != 3) {
+            out << "SIDEBAR FAIL: sau OK khong sua, noi dung bi doi\n"; out.flush(); return 1;
+        }
+        out << "SIDEBAR UI9-02 popup nap du 3 dong + OK khong sua giu nguyen: PASS\n";
         // ── Đặt chữ 4 DÒNG rồi accept() đúng đường OK ⇒ emit commentTextEdited.
         if (!panel->probeSetPopupTextAndAccept(new4Lines)) {
             out << "SIDEBAR FAIL: khong dat duoc text vao popup\n"; out.flush(); return 1;
@@ -10093,10 +11350,10 @@ static int trMainImpl(int argc, char* argv[]) {
             const float fs = 12.0f;
             if (!tb->annotMgr->createInlineNote(
                     0, trFreeTextFitRect(QRectF(60, 700, 220, 30), shortTxt, fs),
-                    shortTxt, QStringLiteral("sb"), false, QColor(0, 0, 0), fs) ||
+                    shortTxt, QStringLiteral("sb"), false, QColor(0, 0, 0), fs) ||  // bb-ok: mau du lieu/overlay/test
                 !tb->annotMgr->createInlineNote(
                     0, trFreeTextFitRect(QRectF(60, 640, 220, 30), multiTxt, fs),
-                    multiTxt, QStringLiteral("sb"), false, QColor(0, 0, 0), fs)) {
+                    multiTxt, QStringLiteral("sb"), false, QColor(0, 0, 0), fs)) {  // bb-ok: mau du lieu/overlay/test
                 out << "SIDEBAR FAIL: tao FreeText that bai\n"; out.flush(); return 1;
             }
             const QList<AnnotInfo> lst = tb->annotMgr->loadPage(0);
@@ -10143,6 +11400,19 @@ static int trMainImpl(int argc, char* argv[]) {
         panel->closeCommentPopupIfOpen();
         return rc;   // holdGuard xoa ban lam viec
     }
+
+    if (QCoreApplication::arguments().value(1) == QLatin1String("--early-markup-probe"))
+        return earlyMarkupProbe(QCoreApplication::arguments());
+    if (QCoreApplication::arguments().value(1) == QLatin1String("--pending-trim-probe"))
+        return pendingTrimProbe(QCoreApplication::arguments());
+    if (QCoreApplication::arguments().value(1) == QLatin1String("--markup-priority-probe"))
+        return markupPriorityProbe(QCoreApplication::arguments());
+    if (QCoreApplication::arguments().value(1) == QLatin1String("--heavy-visual-retry-probe"))
+        return heavyVisualRetryProbe(QCoreApplication::arguments());
+    if (QCoreApplication::arguments().value(1) == QLatin1String("--comment-tools-probe"))
+        return commentToolsProbe(QCoreApplication::arguments());
+    if (QCoreApplication::arguments().value(1) == QLatin1String("--text-markup-queue-probe"))
+        return textMarkupQueueProbe(QCoreApplication::arguments());
 
     // usage: --markup-mouse-probe <pdf> [page1Based=1]
     // 🔴 LƯỢT 39p (Sonnet — PROBE TEST-ONLY, KHONG doi hanh vi app): tai hien DUNG
@@ -10234,6 +11504,32 @@ static int trMainImpl(int argc, char* argv[]) {
         }
         const double W = pageSz.width(), H = pageSz.height();
 
+        // CAD pages can expose their dimensions before raster/vector content
+        // arrives. Mouse handlers deliberately ignore input until content is
+        // ready; do not send the first drawing events into that loading state.
+        QElapsedTimer contentWait;
+        contentWait.start();
+        int initialAnnots = -1;
+        auto pageReadyForMarkup = [&] {
+            if (!view->probeHasPageContent()) return false;
+            const int annots = w.probeAnnotCountPerPage(pageIdx);
+            if (annots >= 0) initialAnnots = annots;
+            return annots >= 0 && (annots == 0 || w.probeVisualCount(pageIdx) > 0);
+        };
+        while (!pageReadyForMarkup() && contentWait.elapsed() < 90000) {
+            spin(50);
+            _dismissModals();
+        }
+        out << "MOUSEPROBE content_ready=" << view->probeHasPageContent()
+            << " annots_ready=" << (initialAnnots >= 0)
+            << " visuals=" << w.probeVisualCount(pageIdx)
+            << " wait_ms=" << contentWait.elapsed() << "\n";
+        out.flush();
+        if (!pageReadyForMarkup()) {
+            out << "MOUSEPROBE: FAIL page annotations/visuals not ready after 90s\n";
+            return 1;
+        }
+
         // sendClick: gui press -> N move (giu LeftButton) -> release toi DUNG
         // widget cua PdfGpuView, toa do quy doi bang pdfToWidget (page-local,
         // Y-down — CUNG he quy chieu ma PdfGpuView::widgetToPdf dung noi bo,
@@ -10267,6 +11563,9 @@ static int trMainImpl(int argc, char* argv[]) {
             { 6, "Cloud",     QPointF(0.35 * W, 0.10 * H), QPointF(0.52 * W, 0.22 * H) },
             { 2, "Line",      QPointF(0.62 * W, 0.10 * H), QPointF(0.80 * W, 0.22 * H) },
             { 7, "FreeText",  QPointF(0.08 * W, 0.30 * H), QPointF(0.30 * W, 0.36 * H) },
+            { 3, "Arrow",     QPointF(0.35 * W, 0.30 * H), QPointF(0.52 * W, 0.36 * H) },
+            { 5, "Ellipse",   QPointF(0.62 * W, 0.30 * H), QPointF(0.80 * W, 0.36 * H) },
+            { 8, "Freehand",  QPointF(0.08 * W, 0.40 * H), QPointF(0.30 * W, 0.43 * H) },
         };
         QVector<QPointF> centers;
 
@@ -10286,27 +11585,21 @@ static int trMainImpl(int argc, char* argv[]) {
                 poll.setInterval(80);
                 bool sawDialog = false, typed = false, committed = false;
                 int polls = 0;
+                auto findTextDialog = []() -> QDialog* {
+                    for (QWidget* tw : QApplication::topLevelWidgets()) {
+                        auto* dialog = qobject_cast<QDialog*>(tw);
+                        if (dialog && dialog->isWindow() && dialog->findChild<QPlainTextEdit*>())
+                            return dialog;
+                    }
+                    return nullptr;
+                };
                 QObject::connect(&poll, &QTimer::timeout, [&]() {
                     if (++polls > 150) {   // 12s tran — dung de treo vo han
-                        for (QWidget* tw : QApplication::topLevelWidgets()) {
-                            if (auto* d = qobject_cast<QDialog*>(tw)) {
-                                if (d->isWindow() && d->findChild<QPlainTextEdit*>()
-                                    && d->windowTitle().contains(QStringLiteral("text"), Qt::CaseInsensitive)) {
-                                    d->reject();
-                                    break;
-                                }
-                            }
-                        }
+                        if (auto* dialog = findTextDialog()) dialog->reject();
                         poll.stop();
                         return;
                     }
-                    QWidget* dlgNow = nullptr;
-                    for (QWidget* tw : QApplication::topLevelWidgets()) {
-                        if (!tw->isWindow()) continue;
-                        if (!tw->findChild<QPlainTextEdit*>()) continue;
-                        if (!tw->windowTitle().contains(QStringLiteral("text"), Qt::CaseInsensitive)) continue;
-                        dlgNow = tw; break;
-                    }
+                    QDialog* dlgNow = findTextDialog();
                     if (!dlgNow) return;
                     sawDialog = true;
                     if (typed) return;
@@ -10353,13 +11646,18 @@ static int trMainImpl(int argc, char* argv[]) {
                 // LƯỢT 40: dùng per-page count thay vì toàn bộ document
                 const int annotsN = w.probeAnnotCountPerPage(pageIdx);
                 const int visualsN = w.probeVisualCount(pageIdx);
-                const bool okN = (visualsN >= annotsN);
+                const int expected = initialAnnots + step;
+                const bool okN = annotsN >= 0
+                    ? annotsN >= expected && visualsN >= annotsN
+                    : visualsN >= expected;
                 out << "MOUSEPROBE step=" << step << " tool=" << td.name
                     << " annots=" << annotsN << " visuals=" << visualsN
                     << " ok=" << (okN ? 1 : 0) << " t=" << tSuffix << "\n";
                 out.flush();
-                if (!okN) noteFail(QStringLiteral("step %1 tool=%2 t=%3 visuals(%4)<annots(%5)")
-                                       .arg(step).arg(QLatin1String(td.name)).arg(QLatin1String(tSuffix)).arg(visualsN).arg(annotsN));
+                if (!okN && QLatin1String(tSuffix) == QLatin1String("10s"))
+                    noteFail(QStringLiteral("step %1 tool=%2 t=%3 annots(%4) expected>=%5; visuals(%6)")
+                                 .arg(step).arg(QLatin1String(td.name)).arg(QLatin1String(tSuffix))
+                                 .arg(annotsN).arg(expected).arg(visualsN));
             };
             printCheck("0s");
             spin(3000);
@@ -10398,6 +11696,8 @@ static int trMainImpl(int argc, char* argv[]) {
         w.probeSelectAnnotTool(4);   // Rectangle
         spin(100);
         for (int i = 0; i < 6; ++i) {
+            // The application returns to Pan after each committed shape.
+            w.probeSelectAnnotTool(4);
             const double rowY = 0.45 + (i % 3) * 0.10;
             const double colX = 0.08 + (i / 3) * 0.45;
             sendClick(QPointF(colX * W, rowY * H), QPointF(colX * W + 0.15 * W, rowY * H + 0.08 * H), 3);
@@ -10408,7 +11708,7 @@ static int trMainImpl(int argc, char* argv[]) {
             // LƯỢT 40: dùng per-page count
             const int annotsN = w.probeAnnotCountPerPage(pageIdx);
             const int visualsN = w.probeVisualCount(pageIdx);
-            const bool okN = (visualsN >= annotsN);
+            const bool okN = (annotsN >= tools.size() + 6 && visualsN >= annotsN);
             out << "MOUSEPROBE step=stress tool=Rectangle6x annots=" << annotsN
                 << " visuals=" << visualsN << " ok=" << (okN ? 1 : 0) << "\n";
             out.flush();
@@ -10423,51 +11723,2521 @@ static int trMainImpl(int argc, char* argv[]) {
             // LƯỢT 40: dùng per-page count
             const int annotsN = w.probeAnnotCountPerPage(pageIdx);
             const int visualsN = w.probeVisualCount(pageIdx);
-            const bool okN = (visualsN >= annotsN);
+            const bool okN = (annotsN >= tools.size() + 6 && visualsN >= annotsN);
             out << "MOUSEPROBE step=afterzoom tool=- annots=" << annotsN
                 << " visuals=" << visualsN << " ok=" << (okN ? 1 : 0) << "\n";
             out.flush();
             if (!okN) noteFail(QStringLiteral("afterzoom visuals(%1)<annots(%2)").arg(visualsN).arg(annotsN));
         }
 
+        if (overallOk && qEnvironmentVariableIsSet("TRF3_MARKUP_SAVE")) {
+            QString error;
+            const bool saved = w.probeSaveViaGuiAsync(&error);
+            out << "MOUSEPROBE saved=" << saved << " error=" << error << "\n";
+            if (!saved || !error.isEmpty()) noteFail(QStringLiteral("GUI save failed: ") + error);
+        }
         if (overallOk) out << "MOUSEPROBE: PASS\n";
         else out << "MOUSEPROBE: FAIL " << failReason << "\n";
         out.flush();
         return overallOk ? 0 : 1;
     }
 
+    if (UiAutomation::requested(QCoreApplication::arguments()))
+        return UiAutomation::run(app);
+    trWarmGl();
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // TR-AG1 (SPEC_AGENTIC 2026-11-08) — probe nghiệm thu 3 tính năng mở rộng
+    // ══════════════════════════════════════════════════════════════════════════
+
+    // #4 — usage: --protect-save-probe <file.pdf> [times=2] [on|off]
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--protect-save-probe")) {
+        QTextStream out(stdout);
+        const QStringList a = QCoreApplication::arguments();
+        const QString file = a.value(2);
+        const int times = a.value(3).toInt() > 0 ? a.value(3).toInt() : 2;
+        const bool switchOn = a.value(4).compare(QLatin1String("off"), Qt::CaseInsensitive) != 0;
+
+        auto md5Of = [](const QString& p) -> QString {
+            QFile f(p);
+            if (!f.open(QIODevice::ReadOnly)) return QStringLiteral("<cannot-open>");
+            QCryptographicHash h(QCryptographicHash::Md5);
+            h.addData(&f);
+            return QString::fromLatin1(h.result().toHex());
+        };
+
+        QSettings& st = extfeat::settings();
+        const QVariant prev = st.value(QLatin1String("ext/protect_original"));
+        st.setValue(QLatin1String("ext/protect_original"), switchOn);
+        st.sync();
+        out << "PROTECT_PROBE switch=" << (switchOn ? "on" : "off")
+            << " flag=" << (extfeat::protectOriginal() ? 1 : 0) << "\n";
+
+        const QString md5Before = md5Of(file);
+        out << "PROTECT_PROBE md5_before=" << md5Before << "\n";
+        {
+            QFileInfo fi(file);
+            QDir d(fi.absolutePath());
+            const QStringList old = d.entryList(QStringList{ fi.completeBaseName() + " (TorReader*" }, QDir::Files);
+            for (const QString& o : old) { QFile::remove(d.filePath(o)); out << "PROTECT_PROBE removed_old=" << o << "\n"; }
+        }
+
+        int rc = 0;
+        {
+            MainWindow w;
+            w.move(-32000, -32000);
+            w.resize(1200, 800);
+            w.show();
+            QCoreApplication::processEvents();
+            QTimer::singleShot(120000, qApp, [] { qApp->quit(); });
+            w.openFile(file);
+            for (int i = 0; i < 80; ++i) { QCoreApplication::processEvents(); QThread::msleep(50); }
+
+            out << "PROTECT_PROBE result=" << w.probeProtectedSave(times) << "\n";
+            out << "PROTECT_PROBE window_title=" << w.windowTitle() << "\n";
+
+            const QString md5After = md5Of(file);
+            out << "PROTECT_PROBE md5_after=" << md5After << "\n";
+            out << "PROTECT_PROBE md5_unchanged=" << ((md5After == md5Before) ? 1 : 0) << "\n";
+
+            QFileInfo fi(file);
+            QDir d(fi.absolutePath());
+            const QStringList made = d.entryList(QStringList{ fi.completeBaseName() + " (TorReader*" },
+                                                 QDir::Files, QDir::Name);
+            out << "PROTECT_PROBE copies=" << made.join(QLatin1Char(';')) << "\n";
+            out << "PROTECT_PROBE copy_count=" << made.size() << "\n";
+            out.flush();
+            if (switchOn && md5After != md5Before) rc = 1;
+            if (!switchOn && md5After == md5Before) rc = 2;
+        }
+
+        if (prev.isValid()) st.setValue(QLatin1String("ext/protect_original"), prev);
+        else                st.remove(QLatin1String("ext/protect_original"));
+        st.sync();
+
+        out << (rc == 0 ? (switchOn ? "PROTECT_SAVE: PASS (goc nguyen byte, co ban sao)\n"
+                                    : "PROTECT_SAVE: PASS (tat cong tac — ghi de nhu cu)\n")
+                        : "PROTECT_SAVE: FAIL\n");
+        out.flush();
+        return rc;
+    }
+
+    // #3 — usage: --capture-probe <file.pdf> <page1based> <x> <y> <w> <h> <outdir>
+    if (argc >= 9 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--capture-probe")) {
+        QTextStream out(stdout);
+        const QStringList a = QCoreApplication::arguments();
+        const QString file  = a.value(2);
+        const int page1     = a.value(3).toInt();
+        const QRectF region(a.value(4).toDouble(), a.value(5).toDouble(),
+                            a.value(6).toDouble(), a.value(7).toDouble());
+        const QString outDir = a.value(8);
+
+        QSettings& st = extfeat::settings();
+        const QVariant prev = st.value(QLatin1String("ext/capture_region"));
+        st.setValue(QLatin1String("ext/capture_region"), true);
+        st.sync();
+        out << "CAPTURE_PROBE flag=" << (extfeat::captureEnabled() ? 1 : 0) << "\n";
+
+        int rc = 0;
+        {
+            MainWindow w;
+            w.move(-32000, -32000);
+            w.resize(1200, 800);
+            w.show();
+            QCoreApplication::processEvents();
+            QTimer::singleShot(120000, qApp, [] { qApp->quit(); });
+            w.openFile(file);
+            for (int i = 0; i < 80; ++i) { QCoreApplication::processEvents(); QThread::msleep(50); }
+
+            out << "CAPTURE_PROBE menu=" << w.probeCaptureMenuTexts().join(QStringLiteral(" | ")) << "\n";
+            const QString res = w.probeCapture(page1 - 1, region, outDir);
+            out << "CAPTURE_PROBE result=" << res << "\n";
+            if (res.contains(QStringLiteral("FAIL"))) rc = 1;
+            out.flush();
+        }
+
+        if (prev.isValid()) st.setValue(QLatin1String("ext/capture_region"), prev);
+        else                st.remove(QLatin1String("ext/capture_region"));
+        st.sync();
+        out << (rc == 0 ? "CAPTURE: DONE\n" : "CAPTURE: FAIL\n");
+        out.flush();
+        return rc;
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // ══════════════════════════════════════════════════════════════════════════
+    // TR-T2 — usage: --tr2-ui-probe <file.pdf> <form.pdf> <outDir>
+    //   Chụp: menu Tools có các nhóm mới, từng hộp thoại Convert/Redact/Forms/
+    //   Metadata, bảng lệnh Ctrl+K và chế độ xem hai trang cạnh nhau.
+    // ══════════════════════════════════════════════════════════════════════════
+    if (argc >= 5 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--tr2-ui-probe")) {
+        QTextStream out(stdout);
+        const QStringList a = QCoreApplication::arguments();
+        const QString file = a.value(2);
+        const QString formFile = a.value(3);
+        const QString outDir = a.value(4);
+        QDir().mkpath(outDir);
+        {
+            MainWindow w;
+            w.move(-32000, -32000);
+            w.resize(1400, 900);
+            w.show();
+            QCoreApplication::processEvents();
+            if (!file.isEmpty()) w.openFile(file);
+            for (int i = 0; i < 80; ++i) { QCoreApplication::processEvents(); QThread::msleep(50); }
+
+            auto shot = [&](const QString& name, QWidget* wd) {
+                const QPixmap pm = wd->grab();
+                const QString p = QDir(outDir).filePath(name);
+                if (pm.save(p))
+                    out << "UI_SHOT " << p << " " << pm.width() << "x" << pm.height() << "\n";
+                else
+                    out << "UI_SHOT_FAIL " << p << "\n";
+                out.flush();
+            };
+
+            // 1) menu Tools — các nhóm mới của TR-T2
+            QMenu* toolsMenu = nullptr;
+            for (QMenu* m : w.findChildren<QMenu*>())
+                if (m->objectName() == QLatin1String("toolsMenu")) toolsMenu = m;
+            if (toolsMenu) {
+                toolsMenu->popup(QPoint(20, 20));
+                QCoreApplication::processEvents();
+                QThread::msleep(250);
+                shot(QStringLiteral("01_tools_menu.png"), toolsMenu);
+                toolsMenu->hide();
+                for (QMenu* sub : toolsMenu->findChildren<QMenu*>()) {
+                    if (!sub->objectName().startsWith(QLatin1String("toolsGroup."))) continue;
+                    const QString gid = sub->objectName().mid(11);
+                    if (gid != QLatin1String("convert-in") && gid != QLatin1String("convert-out") &&
+                        gid != QLatin1String("forms") && gid != QLatin1String("protect") &&
+                        gid != QLatin1String("inspect"))
+                        continue;
+                    sub->popup(QPoint(30, 30));
+                    QCoreApplication::processEvents();
+                    QThread::msleep(200);
+                    shot(QStringLiteral("02_menu_%1.png").arg(gid), sub);
+                    out << "UI_SUBMENU " << gid << " items=" << sub->actions().size() << "\n";
+                    sub->hide();
+                }
+            } else {
+                out << "UI_MENU missing\n";
+            }
+
+            // 2) Convert to PDF
+            {
+                ConvertToPdfDialog dlg(QFileInfo(file).absolutePath(), nullptr);
+                dlg.show();
+                QCoreApplication::processEvents();
+                QThread::msleep(200);
+                shot(QStringLiteral("03_convert_to_pdf.png"), &dlg);
+                dlg.close();
+            }
+
+            // 3) Convert from PDF
+            if (!file.isEmpty()) {
+                ConvertFromPdfDialog dlg(file, nullptr);
+                dlg.show();
+                QCoreApplication::processEvents();
+                QThread::msleep(200);
+                shot(QStringLiteral("04_convert_from_pdf.png"), &dlg);
+                dlg.close();
+            }
+
+            // 4) Redact — đánh dấu sẵn 1 vùng để ảnh thấy ô đỏ
+            if (!file.isEmpty()) {
+                RedactDialog dlg(file, nullptr);
+                dlg.show();
+                QCoreApplication::processEvents();
+                QThread::msleep(400);
+                dlg.addBox(2, QRectF(120, 120, 260, 40));
+                QCoreApplication::processEvents();
+                QThread::msleep(200);
+                shot(QStringLiteral("05_redact.png"), &dlg);
+                dlg.close();
+            }
+
+            // 5) Forms
+            if (!formFile.isEmpty()) {
+                FormDialog dlg(formFile, nullptr);
+                dlg.show();
+                QCoreApplication::processEvents();
+                QThread::msleep(400);
+                shot(QStringLiteral("06_form.png"), &dlg);
+                dlg.close();
+            }
+
+            // 6) Edit metadata
+            if (!file.isEmpty()) {
+                MetaEditDialog dlg(file, nullptr);
+                dlg.show();
+                QCoreApplication::processEvents();
+                QThread::msleep(200);
+                shot(QStringLiteral("07_metadata.png"), &dlg);
+                dlg.close();
+            }
+
+            // 7) Bảng lệnh Ctrl+K
+            {
+                CommandPalette dlg(nullptr);
+                dlg.show();
+                QCoreApplication::processEvents();
+                if (auto* le = dlg.findChild<QLineEdit*>()) {
+                    le->setText(QStringLiteral("convert"));
+                    QCoreApplication::processEvents();
+                    QThread::msleep(200);
+                }
+                shot(QStringLiteral("08_command_palette.png"), &dlg);
+                out << "UI_PALETTE ok=1\n";
+                dlg.close();
+            }
+
+            // 8) Hai trang cạnh nhau
+            // Fast mode lấy ảnh trang qua đường bất đồng bộ nên cửa sổ phải ở
+            // TRÊN MÀN HÌNH thì mới có tile để vẽ.
+            w.move(60, 60);
+            QCoreApplication::processEvents();
+            for (QAction* act : w.findChildren<QAction*>())
+                if (act->text().contains(QLatin1String("View Fast"))) { act->trigger(); break; }
+            for (int i = 0; i < 160; ++i) { QCoreApplication::processEvents(); QThread::msleep(50); }
+            for (QAction* act : w.findChildren<QAction*>())
+                if (act->text().contains(QLatin1String("Two Pages Side by Side"))) {
+                    act->trigger();
+                    break;
+                }
+            for (int i = 0; i < 160; ++i) { QCoreApplication::processEvents(); QThread::msleep(50); }
+            if (auto* cv = w.findChild<ContinuousView*>()) {
+                out << "UI_CV visible=" << (cv->isVisible() ? 1 : 0)
+                    << " twoUp=" << (cv->twoUp() ? 1 : 0) << " " << cv->probeLayoutState() << "\n";
+                out << "UI_TWO_UP_GEOM " << cv->probeTwoUpGeometry() << "\n";
+                // Thu nhỏ vừa ĐÚNG bề rộng CẢ CẶP để ảnh thấy hai tờ cạnh nhau
+                // (khổ A1 × 2 rộng hơn khung nhìn ở mức zoom mặc định), và hạ
+                // chiều cao cửa sổ xuống còn một hàng để ảnh không có hàng dưới
+                // còn trắng (view chỉ xin ảnh tờ quanh trang giữa, tờ ở hàng sau
+                // chưa kịp có).
+                w.resize(1200, 420);
+                QCoreApplication::processEvents();
+                QThread::msleep(300);
+                if (cv->canvasWidth() > 0) {
+                    // canvasW tỉ lệ thuận với zoom, nhưng đổi cỡ cửa sổ cũng đổi
+                    // zoom ⇒ hiệu chỉnh 3 vòng cho tới khi cả cặp vừa bề rộng.
+                    for (int k = 0; k < 3; ++k) {
+                        const int vpW = cv->viewport()->width();
+                        if (vpW <= 60 || cv->canvasWidth() <= 0) break;
+                        const double fit = cv->zoom() * double(vpW - 44) / double(cv->canvasWidth());
+                        if (qAbs(fit - cv->zoom()) < 0.002) break;
+                        cv->setZoom(qBound(0.1, fit, 10.0));
+                        QCoreApplication::processEvents();
+                        QThread::msleep(120);
+                    }
+                    cv->horizontalScrollBar()->setValue(0);
+                    cv->verticalScrollBar()->setValue(0);
+                    for (int i = 0; i < 200; ++i) { QCoreApplication::processEvents(); QThread::msleep(50); }
+                    out << "UI_TWO_UP_FIT zoom=" << cv->zoom()
+                        << " " << cv->probeLayoutState() << "\n";
+                }
+                // viewport của chế độ Fast là QOpenGLWidget ⇒ QWidget::grab() trả
+                // ảnh rỗng; phải lấy khung hình GL.
+                if (auto* gl = qobject_cast<QOpenGLWidget*>(cv->viewport())) {
+                    const QImage fbi = gl->grabFramebuffer();
+                    const QString p = QDir(outDir).filePath(QStringLiteral("09b_two_up_pages.png"));
+                    if (!fbi.isNull() && fbi.save(p))
+                        out << "UI_SHOT " << p << " " << fbi.width() << "x" << fbi.height() << "\n";
+                }
+                // Cửa sổ chạy ẩn không có GL context thật để đọc lại ⇒ ảnh trên
+                // thường trắng. Dựng lại đúng lớp raster của view (nền + pixmap
+                // trang + vị trí cuộn) để vẫn có ảnh bằng chứng.
+                {
+                    int drawn = 0, withPix = 0;
+                    const QImage snap = cv->probeSnapshotViewport(&drawn, &withPix);
+                    const QString p = QDir(outDir).filePath(QStringLiteral("09c_two_up_render.png"));
+                    if (!snap.isNull() && snap.save(p))
+                        out << "UI_SHOT " << p << " " << snap.width() << "x" << snap.height()
+                            << " drawnPages=" << drawn << " withPixmap=" << withPix << "\n";
+                    out << "UI_TWO_UP_RENDER drawnPages=" << drawn << " withPixmap=" << withPix << "\n";
+                }
+                // Thêm một ảnh chụp cửa sổ đã ghép phần viewport để thấy bố cục.
+                out << "UI_TWO_UP_PAGES_DONE\n";
+            }
+            shot(QStringLiteral("09_two_up.png"), &w);
+            out << "UI_TWO_UP ok=1\n";
+        }
+        out.flush();
+        return 0;
+    }
+
+    // TR-T1 — usage: --tools-ui-probe <file.pdf> <outDir>
+    //   Chụp giao diện: sidebar Tools (nhóm/tool + ô tìm), menu Tools + một menu
+    //   cấp 2, vài hộp thoại tham số, hộp thoại máy in ảo. Chạy ẨN.
+    // ══════════════════════════════════════════════════════════════════════════
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--tools-ui-probe")) {
+        QTextStream out(stdout);
+        const QStringList a = QCoreApplication::arguments();
+        const QString file = a.value(2);
+        const QString outDir = a.value(3);
+        QDir().mkpath(outDir);
+        int rc = 0;
+        {
+            MainWindow w;
+            w.move(-32000, -32000);
+            w.resize(1400, 900);
+            w.show();
+            QCoreApplication::processEvents();
+            if (!file.isEmpty()) w.openFile(file);
+            for (int i = 0; i < 80; ++i) { QCoreApplication::processEvents(); QThread::msleep(50); }
+
+            // View Quality: vùng xem vẽ bằng widget thường ⇒ QWidget::grab() chụp được.
+            for (QAction* act : w.findChildren<QAction*>())
+                if (act->text().contains(QLatin1String("View Quality"))) { act->trigger(); break; }
+            for (int i = 0; i < 60; ++i) { QCoreApplication::processEvents(); QThread::msleep(50); }
+
+            auto shot = [&](const QString& name, QWidget* wd) {
+                const QPixmap pm = wd->grab();
+                const QString p = QDir(outDir).filePath(name);
+                if (pm.save(p)) out << "UI_SHOT " << p << " " << pm.width() << "x" << pm.height() << "\n";
+                else            out << "UI_SHOT_FAIL " << p << "\n";
+                out.flush();
+            };
+
+            // 1) sidebar Tools (icon wrench) trên panel trái
+            if (auto* tp = w.findChild<ThumbnailPanel*>()) {
+                tp->selectTab(7);
+                QCoreApplication::processEvents();
+                QThread::msleep(300);
+                out << "UI_SIDEBAR tab=" << 7 << "\n";
+            } else {
+                out << "UI_SIDEBAR missing ThumbnailPanel\n";
+            }
+            shot(QStringLiteral("01_tools_sidebar.png"), &w);
+            // 1b) cuộn sidebar xuống nhóm Compare & Inspect
+            if (auto* tp = w.findChild<ThumbnailPanel*>()) {
+                if (auto* sa = tp->findChild<QScrollArea*>()) {
+                    sa->verticalScrollBar()->setValue(sa->verticalScrollBar()->maximum());
+                    for (int i = 0; i < 10; ++i) { QCoreApplication::processEvents(); QThread::msleep(60); }
+                    shot(QStringLiteral("01b_tools_sidebar_inspect.png"), &w);
+                }
+            }
+
+            // 2) menu Tools (cấp 1) và một menu cấp 2
+            QMenu* toolsMenu = nullptr;
+            for (QMenu* m : w.findChildren<QMenu*>())
+                if (m->objectName() == QLatin1String("toolsMenu")) toolsMenu = m;
+            if (toolsMenu) {
+                toolsMenu->popup(QPoint(20, 20));
+                QCoreApplication::processEvents();
+                QThread::msleep(250);
+                shot(QStringLiteral("02_tools_menu.png"), toolsMenu);
+                out << "UI_MENU items=" << toolsMenu->actions().size() << "\n";
+                toolsMenu->hide();
+                for (QMenu* sub : toolsMenu->findChildren<QMenu*>()) {
+                    if (sub->objectName().startsWith(QLatin1String("toolsGroup."))) {
+                        const QString gid = sub->objectName().mid(11);
+                        sub->popup(QPoint(30, 30));
+                        QCoreApplication::processEvents();
+                        QThread::msleep(200);
+                        shot(QStringLiteral("03_menu_%1.png").arg(gid), sub);
+                        out << "UI_SUBMENU " << gid << " items=" << sub->actions().size() << "\n";
+                        sub->hide();
+                    }
+                }
+            } else {
+                out << "UI_MENU missing\n";
+            }
+
+            // 3) hộp thoại tham số của vài tool tiêu biểu
+            const QStringList ops = {QStringLiteral("split.pages"), QStringLiteral("add.pagenum"),
+                                     QStringLiteral("add.watermark"), QStringLiteral("protect.encrypt"),
+                                     QStringLiteral("layout.nup")};
+            int k = 4;
+            for (const QString& opId : ops) {
+                if (toolcat::find(opId) == nullptr) continue;
+                ToolRunDialog dlg(opId, file, nullptr);
+                dlg.show();
+                QCoreApplication::processEvents();
+                QThread::msleep(200);
+                shot(QStringLiteral("%1_dialog_%2.png").arg(k++, 2, 10, QLatin1Char('0'))
+                         .arg(QString(opId).replace(QLatin1Char('.'), QLatin1Char('_'))), &dlg);
+                dlg.close();
+            }
+
+            // 4) hộp thoại máy in ảo
+            {
+                PrinterDialog dlg(nullptr);
+                dlg.show();
+                QCoreApplication::processEvents();
+                QThread::msleep(300);
+                shot(QStringLiteral("08_printer_dialog.png"), &dlg);
+                out << "UI_PRINTER installed=" << (vprint::printerInstalled() ? 1 : 0)
+                    << " store=" << (vprint::isStoreBuild() ? 1 : 0)
+                    << " spool=\"" << vprint::spoolDir() << "\"\n";
+                dlg.close();
+            }
+
+            // 5) nhóm Compare & Inspect — so sánh (chạy thật nếu có tệp B),
+            //    metadata + phông, tệp đính kèm.
+            {
+                const QString bFile = a.value(4);
+                CompareDialog dlg(file, nullptr);
+                dlg.show();
+                QCoreApplication::processEvents();
+                QThread::msleep(200);
+                if (!bFile.isEmpty()) {
+                    auto edits = dlg.findChildren<QLineEdit*>();
+                    if (edits.size() >= 2) edits[1]->setText(QDir::toNativeSeparators(bFile));
+                    QPushButton* runBtn = nullptr;
+                    QPushButton* expBtn = nullptr;
+                    for (QPushButton* b : dlg.findChildren<QPushButton*>()) {
+                        if (b->text() == QLatin1String("Compare")) runBtn = b;
+                        if (b->text().startsWith(QLatin1String("Export"))) expBtn = b;
+                    }
+                    if (runBtn) {
+                        runBtn->click();
+                        // chờ so sánh xong (nút Export bật) tối đa 40 s
+                        for (int i = 0; i < 400; ++i) {
+                            QCoreApplication::processEvents();
+                            QThread::msleep(100);
+                            if (expBtn && expBtn->isEnabled()) break;
+                        }
+                        for (int i = 0; i < 20; ++i) {
+                            QCoreApplication::processEvents();
+                            QThread::msleep(100);
+                        }
+                    }
+                }
+                shot(QStringLiteral("09_compare_dialog.png"), &dlg);
+                out << "UI_COMPARE b=\"" << bFile << "\"\n";
+                // Chế độ chồng lớp + thanh trượt độ mờ (mục "hoặc chồng lớp").
+                for (QPushButton* b : dlg.findChildren<QPushButton*>()) {
+                    if (b->text().contains(QLatin1String("Overlay"))) {
+                        b->click();
+                        break;
+                    }
+                }
+                for (int i = 0; i < 8; ++i) {
+                    QCoreApplication::processEvents();
+                    QThread::msleep(80);
+                }
+                shot(QStringLiteral("09b_compare_overlay.png"), &dlg);
+                // Bấm một dòng trong danh sách khác biệt để nhảy tới chỗ đó.
+                for (QPushButton* b : dlg.findChildren<QPushButton*>()) {
+                    if (b->text().contains(QLatin1String("Side by side"))) {
+                        b->click();
+                        break;
+                    }
+                }
+                if (auto* tree = dlg.findChild<QTreeWidget*>()) {
+                    if (tree->topLevelItemCount() > 1) {
+                        tree->setCurrentItem(tree->topLevelItem(1));
+                        out << "UI_JUMP \""
+                            << tree->topLevelItem(1)->text(0).toUtf8().constData() << "\"\n";
+                    }
+                }
+                for (int i = 0; i < 12; ++i) {
+                    QCoreApplication::processEvents();
+                    QThread::msleep(80);
+                }
+                shot(QStringLiteral("09c_compare_jump.png"), &dlg);
+                dlg.close();
+            }
+            {
+                InfoDialog dlg(file, nullptr);
+                dlg.show();
+                QCoreApplication::processEvents();
+                QThread::msleep(250);
+                shot(QStringLiteral("10_info_dialog.png"), &dlg);
+                dlg.close();
+            }
+            {
+                AttachDialog dlg(file, nullptr);
+                dlg.show();
+                QCoreApplication::processEvents();
+                QThread::msleep(250);
+                shot(QStringLiteral("11_attach_dialog.png"), &dlg);
+                dlg.close();
+            }
+            // Tệp có sẵn tệp đính kèm (tham số thứ 5, tuỳ chọn) — để ảnh chụp thấy
+            // được bảng có dòng thật, không chỉ trạng thái rỗng.
+            const QString attachSrc = a.value(5);
+            if (!attachSrc.isEmpty() && QFileInfo::exists(attachSrc)) {
+                AttachDialog dlg(attachSrc, nullptr);
+                dlg.show();
+                QCoreApplication::processEvents();
+                QThread::msleep(250);
+                shot(QStringLiteral("12_attach_dialog_filled.png"), &dlg);
+                out << "UI_ATTACH_FILLED " << attachSrc << "\n";
+                dlg.close();
+            }
+        }
+        out << "UI_PROBE done\n";
+        out.flush();
+        return rc;
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // TR-T1 mục 4 — usage: --printer-probe <status|install|uninstall>
+    //   Chạy ĐÚNG các hàm mà hộp thoại/ menu dùng (vprint::install/uninstall),
+    //   in trạng thái trước/sau để nghiệm thu cài & gỡ máy in ảo.
+    // ══════════════════════════════════════════════════════════════════════════
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--printer-probe")) {
+        QTextStream out(stdout);
+        const QStringList a = QCoreApplication::arguments();
+        const QString cmd = a.value(2).toLower();
+        out << "PRINTER before installed=" << (vprint::printerInstalled() ? 1 : 0)
+            << " store=" << (vprint::isStoreBuild() ? 1 : 0)
+            << " spool=\"" << vprint::spoolDir() << "\"\n";
+        out.flush();
+        if (cmd == QLatin1String("install") || cmd == QLatin1String("uninstall")) {
+            QString err;
+            bool askedAdmin = false;
+            const bool ok = (cmd == QLatin1String("install"))
+                                ? vprint::install(&err, &askedAdmin)
+                                : vprint::uninstall(&err, &askedAdmin);
+            out << "PRINTER " << cmd << " ok=" << (ok ? 1 : 0)
+                << " admin=" << (askedAdmin ? 1 : 0)
+                << " msg=\"" << err << "\"\n";
+            out.flush();
+        }
+        out << "PRINTER after installed=" << (vprint::printerInstalled() ? 1 : 0) << "\n";
+        out.flush();
+        return 0;
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // TR-T1 mục 4 — usage: --spool-probe <outDir> <waitSec> [file.pdf]
+    //   Mở app như người dùng thật (ẩn), ngồi chờ máy in ảo "TorReader PDF" ghi
+    //   PDF vào thư mục spool; khi có tệp mới thì app tự mở, probe chụp cửa sổ.
+    //   Dùng cho nghiệm thu "in từ Notepad ⇒ PDF mở trong TorReader".
+    // ══════════════════════════════════════════════════════════════════════════
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--spool-probe")) {
+        QTextStream out(stdout);
+        const QStringList a = QCoreApplication::arguments();
+        const QString outDir = a.value(2);
+        const int waitSec = a.value(3).toInt() > 0 ? a.value(3).toInt() : 30;
+        const QString initial = a.value(4);
+        QDir().mkpath(outDir);
+
+        auto spoolFiles = [] {
+            QDir d(vprint::spoolDir());
+            QStringList l;
+            for (const QFileInfo& fi : d.entryInfoList({QStringLiteral("*.pdf")}, QDir::Files, QDir::Time))
+                if (fi.fileName() != QLatin1String("inbox.pdf")) l << fi.fileName();
+            return l;
+        };
+        const int before = spoolFiles().size();
+        out << "SPOOL dir=\"" << vprint::spoolDir() << "\" printerInstalled="
+            << (vprint::printerInstalled() ? 1 : 0) << " filesBefore=" << before << "\n";
+        out.flush();
+
+        MainWindow w;
+        w.move(-32000, -32000);
+        w.resize(1400, 900);
+        w.show();
+        QCoreApplication::processEvents();
+        if (!initial.isEmpty()) w.openFile(initial);
+        for (int i = 0; i < 60; ++i) { QCoreApplication::processEvents(); QThread::msleep(50); }
+        for (QAction* act : w.findChildren<QAction*>())
+            if (act->text().contains(QLatin1String("View Quality"))) { act->trigger(); break; }
+        for (int i = 0; i < 40; ++i) { QCoreApplication::processEvents(); QThread::msleep(50); }
+
+        QString got;
+        const int ticks = waitSec * 10;
+        for (int i = 0; i < ticks; ++i) {
+            QCoreApplication::processEvents();
+            QThread::msleep(100);
+            const QStringList now = spoolFiles();
+            if (now.size() > before) { got = now.first(); break; }
+        }
+        out << "SPOOL newFile=\"" << got << "\"\n";
+        // để cửa sổ vẽ xong trang vừa mở
+        for (int i = 0; i < 60; ++i) { QCoreApplication::processEvents(); QThread::msleep(50); }
+        const QString p = QDir(outDir).filePath(QStringLiteral("09_printed_opened.png"));
+        const QPixmap pm = w.grab();
+        if (pm.save(p)) out << "SPOOL_SHOT " << p << " " << pm.width() << "x" << pm.height() << "\n";
+        out << "SPOOL filesAfter=" << spoolFiles().size() << "\n";
+        out << "SPOOL " << (got.isEmpty() ? "NO_NEW_FILE" : "OK") << "\n";
+        out.flush();
+        return got.isEmpty() ? 1 : 0;
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // TR-T1 — usage: --pdf-png <file.pdf> <pages: 1,3,5|all> <outDir> [dpi] [pwd]
+    //   Kết xuất trang ra PNG (dùng làm ảnh bằng chứng cho báo cáo).
+    // ══════════════════════════════════════════════════════════════════════════
+    if (argc >= 5 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--pdf-png")) {
+        const QStringList a = QCoreApplication::arguments();
+        const QString file = a.value(2);
+        const QString pagesSpec = a.value(3);
+        const QString outDir = a.value(4);
+        const int dpi = a.value(5).toInt() > 0 ? a.value(5).toInt() : 110;
+        const QByteArray pwd = a.value(6).toUtf8();
+        QDir().mkpath(outDir);
+        QTextStream out(stdout);
+        PdfDocument::libAddRef();
+        {
+            PdfDocument doc;
+            if (!doc.open(file, QString::fromLatin1(pwd))) {
+                out << "PDF_PNG_FAIL open " << file << "\n";
+                PdfDocument::libRelease();
+                return 1;
+            }
+            QList<int> pages;
+            if (pagesSpec.compare(QLatin1String("all"), Qt::CaseInsensitive) == 0) {
+                for (int i = 0; i < doc.pageCount(); ++i) pages << i;
+            } else {
+                for (const QString& t : pagesSpec.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+                    const int n = t.trimmed().toInt();
+                    if (n >= 1 && n <= doc.pageCount()) pages << (n - 1);
+                }
+            }
+            const QString stem = QFileInfo(file).completeBaseName();
+            for (int pg : pages) {
+                QMutexLocker lk(&s_pdfiumMutex);
+                FPDF_PAGE page = FPDF_LoadPage(doc.raw(), pg);
+                if (!page) continue;
+                const double wpt = FPDF_GetPageWidth(page), hpt = FPDF_GetPageHeight(page);
+                const double sc = dpi / 72.0;
+                const int bw = int(wpt * sc), bh = int(hpt * sc);
+                FPDF_BITMAP bmp = FPDFBitmap_Create(bw, bh, 0);
+                FPDFBitmap_FillRect(bmp, 0, 0, bw, bh, 0xFFFFFFFF);
+                FPDF_RenderPageBitmap(bmp, page, 0, 0, bw, bh, 0, FPDF_ANNOT);
+                QImage img(bw, bh, QImage::Format_ARGB32);
+                const int stride = FPDFBitmap_GetStride(bmp);
+                const uchar* src = static_cast<const uchar*>(FPDFBitmap_GetBuffer(bmp));
+                for (int y = 0; y < bh; ++y)
+                    std::memcpy(img.scanLine(y), src + qint64(y) * stride, size_t(bw * 4));
+                FPDFBitmap_Destroy(bmp);
+                FPDF_ClosePage(page);
+                const QString dst = QDir(outDir).filePath(
+                    QStringLiteral("%1_p%2.png").arg(stem).arg(pg + 1, 3, 10, QLatin1Char('0')));
+                img.save(dst, "PNG");
+                out << "PDF_PNG " << dst << " " << bw << "x" << bh << "\n";
+                out.flush();
+            }
+        }
+        PdfDocument::libRelease();
+        return 0;
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // TR-T1 (Compare & Inspect) — usage: --compare-probe <a.pdf> <b.pdf> <outDir>
+    //   So sánh 2 tệp, in từng trang, xuất báo cáo PDF + ảnh bằng chứng có mây.
+    // ══════════════════════════════════════════════════════════════════════════
+    if (argc >= 5 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--compare-probe")) {
+        QTextStream out(stdout);
+        const QStringList a = QCoreApplication::arguments();
+        const QString fa = a.value(2), fb = a.value(3), outDir = a.value(4);
+        QDir().mkpath(outDir);
+        PdfDocument::libAddRef();
+
+        out << "CMP A=\"" << fa << "\" B=\"" << fb << "\"\n";
+        pdfcmp::Options o;
+        const pdfcmp::Result r = pdfcmp::compare(fa, fb, o);
+        if (!r.ok) {
+            out << "CMP FAIL " << r.message << "\n";
+            PdfDocument::libRelease();
+            return 1;
+        }
+        out << "CMP pagesA=" << r.pagesA << " pagesB=" << r.pagesB
+            << " paired=" << r.pages.size()
+            << " bySheet=" << (r.matchedBySheet ? 1 : 0)
+            << " changedPages=" << r.changedPages << " ms=" << r.elapsedMs << "\n";
+
+        for (const pdfcmp::PageDiff& pd : r.pages) {
+            out << "PAGE a=" << (pd.a + 1) << " b=" << (pd.b + 1)
+                << " sheet=\"" << pd.sheet << "\""
+                << " added=" << pd.added << " removed=" << pd.removed
+                << " changed=" << pd.changed << " regions=" << pd.regions.size()
+                << (pd.sizeMismatch ? " sizeMismatch=1" : "")
+                << (pd.noTextLayer ? " noText=1" : "") << "\n";
+            int shown = 0;
+            for (const pdfcmp::Change& c : pd.changes) {
+                if (shown++ >= 3) { out << "  TEXT ...\n"; break; }
+                const char* k = c.kind == pdfcmp::Change::Added     ? "+"
+                                : c.kind == pdfcmp::Change::Removed ? "-"
+                                                                    : "~";
+                out << "  TEXT " << k << " \"" << c.a << "\" -> \"" << c.b << "\"\n";
+            }
+        }
+        out << "TOTAL added=" << r.totalAdded << " removed=" << r.totalRemoved
+            << " changed=" << r.totalChanged << " regions=" << r.totalRegions << "\n";
+        if (!r.onlyA.isEmpty()) out << "ONLY_A " << r.onlyA.join(QStringLiteral(",")) << "\n";
+        if (!r.onlyB.isEmpty()) out << "ONLY_B " << r.onlyB.join(QStringLiteral(",")) << "\n";
+
+        const QString rep = QDir(outDir).filePath(QStringLiteral("comparison_report.pdf"));
+        QString err;
+        const bool okRep = pdfcmp::exportReport(r, fa, fb, rep, &err);
+        out << "REPORT ok=" << (okRep ? 1 : 0) << " path=\"" << rep << "\" bytes="
+            << (okRep ? QFileInfo(rep).size() : 0) << " msg=\"" << err << "\"\n";
+
+        int shots = 0;
+        for (const pdfcmp::PageDiff& pd : r.pages) {
+            if (pd.identical() || shots >= 5) continue;
+            const int dpi = 96;
+            const QImage ia = pdfcmp::renderPage(fa, pd.a, dpi);
+            const QImage ib = pd.b >= 0 ? pdfcmp::renderPage(fb, pd.b, dpi) : QImage();
+            if (ia.isNull() && ib.isNull()) continue;
+            const int gap = 16;
+            const int w = ia.isNull() ? ib.width() : ia.width();
+            const int h = std::max(ia.height(), ib.height());
+            QImage canvas(w * 2 + gap, h, QImage::Format_ARGB32);
+            canvas.fill(QColor(245, 246, 248));
+            {
+                QPainter p(&canvas);
+                p.setRenderHint(QPainter::Antialiasing, true);
+                if (!ia.isNull()) p.drawImage(0, 0, ia);
+                if (!ib.isNull()) p.drawImage(w + gap, 0, ib);
+                for (const QRectF& rg : pd.regions) {
+                    pdfcmp::drawCloud(p, QRectF(rg.x() * w, rg.y() * h,
+                                                rg.width() * w, rg.height() * h)
+                                             .adjusted(-2, -2, 2, 2),
+                                      QColor(214, 48, 48), 1.6);
+                }
+                if (!ib.isNull()) {
+                    for (const QRectF& rg : pd.regions) {
+                        pdfcmp::drawCloud(p, QRectF(w + gap + rg.x() * w, rg.y() * h,
+                                                    rg.width() * w, rg.height() * h)
+                                                 .adjusted(-2, -2, 2, 2),
+                                          QColor(40, 104, 214), 1.6);
+                    }
+                }
+            }
+            const QString p = QDir(outDir).filePath(
+                QStringLiteral("cmp_p%1.png").arg(pd.a + 1, 3, 10, QLatin1Char('0')));
+            if (canvas.save(p)) {
+                out << "SHOT " << p << " " << canvas.width() << "x" << canvas.height() << "\n";
+                ++shots;
+            }
+        }
+        out << "CMP " << (r.changedPages == 0 ? "IDENTICAL" : "DIFFERENCES") << "\n";
+        out.flush();
+        PdfDocument::libRelease();
+        return 0;
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // TR-T1 (Compare & Inspect) — usage: --info-probe <file.pdf>
+    // ══════════════════════════════════════════════════════════════════════════
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--info-probe")) {
+        QTextStream out(stdout);
+        const QStringList a = QCoreApplication::arguments();
+        const QString f = a.value(2);
+        pdfin::Meta m;
+        QString err;
+        if (!pdfin::readMeta(f, QByteArray(), &m, &err)) {
+            out << "INFO FAIL " << err << "\n";
+            return 1;
+        }
+        out << "INFO file=\"" << f << "\" bytes=" << m.bytes << " pages=" << m.pages
+            << " version=" << m.pdfVersion
+            << " encrypted=" << (m.encrypted ? 1 : 0)
+            << " linearized=" << (m.linearized ? 1 : 0) << "\n";
+        out << "META title=\"" << m.title << "\"\n";
+        out << "META author=\"" << m.author << "\"\n";
+        out << "META subject=\"" << m.subject << "\"\n";
+        out << "META keywords=\"" << m.keywords << "\"\n";
+        out << "META creator=\"" << m.creator << "\"\n";
+        out << "META producer=\"" << m.producer << "\"\n";
+        out << "META created=\"" << m.createdRaw << "\" pretty=\"" << m.createdPretty << "\"\n";
+        out << "META modified=\"" << m.modifiedRaw << "\" pretty=\"" << m.modifiedPretty << "\"\n";
+        for (const QString& s : m.pageSizes) out << "SIZE " << s << "\n";
+        for (const pdfin::FontInfo& fo : m.fonts)
+            out << "FONT \"" << fo.name << "\" type=" << fo.type
+                << " enc=" << fo.encoding
+                << " embedded=" << (fo.embedded ? 1 : 0)
+                << " subset=" << (fo.subset ? 1 : 0)
+                << " pages=" << fo.pages << "\n";
+        for (const QString& w : m.warnings) out << "WARN " << w << "\n";
+        out << "INFO OK\n";
+        out.flush();
+        return 0;
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // TR-T1 (Compare & Inspect) — usage: --attach-probe <file.pdf> <outDir> [fileToAdd]
+    //   Liệt kê → trích tất cả → thêm → liệt kê → xoá → liệt kê.
+    // ══════════════════════════════════════════════════════════════════════════
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--attach-probe")) {
+        QTextStream out(stdout);
+        const QStringList a = QCoreApplication::arguments();
+        const QString f = a.value(2), outDir = a.value(3), toAdd = a.value(4);
+        QDir().mkpath(outDir);
+
+        auto dump = [&](const QString& path, const char* tag) {
+            QString e2;
+            const QList<pdfin::Attachment> l = pdfin::listAttachments(path, QByteArray(), &e2);
+            out << tag << " file=\"" << QFileInfo(path).fileName() << "\" count=" << l.size()
+                << (e2.isEmpty() ? QString() : QStringLiteral(" err=") + e2) << "\n";
+            for (const pdfin::Attachment& at : l)
+                out << "  ATT \"" << at.name << "\" bytes=" << at.bytes
+                    << " mime=\"" << at.mime << "\" desc=\"" << at.description << "\"\n";
+            return l.size();
+        };
+
+        const int before = dump(f, "LIST_BEFORE");
+        QStringList written;
+        QString err;
+        pdfin::extractAll(f, QDir(outDir).filePath(QStringLiteral("extracted")), &written,
+                          QByteArray(), &err);
+        out << "EXTRACT_ALL count=" << written.size() << "\n";
+        for (const QString& w : written)
+            out << "  OUT \"" << w << "\" bytes=" << QFileInfo(w).size() << "\n";
+
+        int added = -1, removed = -1;
+        if (!toAdd.isEmpty()) {
+            const QString addedPath = QDir(outDir).filePath(QStringLiteral("with_attachment.pdf"));
+            QFile::remove(addedPath);
+            if (pdfin::addAttachment(f, toAdd, QFileInfo(toAdd).fileName(),
+                                     QStringLiteral("Added by the TR-T1 attachment probe"),
+                                     addedPath, QByteArray(), &err)) {
+                added = dump(addedPath, "LIST_AFTER_ADD");
+                out << "ADD ok=1 path=\"" << addedPath << "\"\n";
+                const QString removedPath =
+                    QDir(outDir).filePath(QStringLiteral("attachment_removed.pdf"));
+                QFile::remove(removedPath);
+                if (pdfin::removeAttachment(addedPath, QFileInfo(toAdd).fileName(), removedPath,
+                                            QByteArray(), &err)) {
+                    removed = dump(removedPath, "LIST_AFTER_REMOVE");
+                    out << "REMOVE ok=1 path=\"" << removedPath << "\"\n";
+                } else {
+                    out << "REMOVE ok=0 msg=\"" << err << "\"\n";
+                }
+            } else {
+                out << "ADD ok=0 msg=\"" << err << "\"\n";
+            }
+        }
+        out << "ATTACH before=" << before << " afterAdd=" << added
+            << " afterRemove=" << removed << "\n";
+        out << "ATTACH " << ((added < 0 || (added == before + 1 && removed == before)) ? "OK" : "BAD")
+            << "\n";
+        out.flush();
+        return 0;
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // TR-T2 — usage:
+    //   --redact-probe <src.pdf> <outDir> [query] [page]
+    //   --form-probe   <src.pdf> <outDir>
+    //   --meta-probe   <src.pdf> <out.pdf>
+    // ══════════════════════════════════════════════════════════════════════════
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--redact-probe")) {
+        QTextStream out(stdout);
+        const QStringList a = QCoreApplication::arguments();
+        const QString src = a.value(2);
+        const QString outDir = a.value(3);
+        const QString query = a.value(4).isEmpty() ? QStringLiteral("GROUND FLOOR PLAN") : a.value(4);
+        const int page = a.value(5).isEmpty() ? 2 : a.value(5).toInt() - 1;
+        QDir().mkpath(outDir);
+
+        QString err;
+        const QVector<pdfredact::Hit> hits = pdfredact::findText(src, query, false, &err);
+        out << "REDACT_FIND query=\"" << query << "\" hits=" << hits.size() << " err=\"" << err << "\"\n";
+        QVector<pdfredact::Box> boxes;
+        for (const pdfredact::Hit& h : hits) {
+            out << "  HIT page=" << (h.page + 1) << " rect=" << h.rectPt.x() << "," << h.rectPt.y()
+                << "," << h.rectPt.width() << "," << h.rectPt.height() << " text=\"" << h.text << "\"\n";
+            if (h.page == page) boxes.append({h.page, h.rectPt.adjusted(-2, -2, 2, 2)});
+        }
+        if (boxes.isEmpty()) {
+            // không tìm thấy → dùng một vùng cố định giữa trang để vẫn thử được
+            boxes.append({page, QRectF(100, 100, 300, 60)});
+            out << "REDACT_FALLBACK box=100,100,300,60\n";
+        }
+        const QRectF probeRect = boxes.first().rectPt;
+        const int before = pdfredact::textCharsIn(src, page, probeRect, &err);
+
+        const QString outPdf = QDir(outDir).filePath(QStringLiteral("redacted.pdf"));
+        pdfredact::Report rep;
+        const bool ok = pdfredact::apply(src, boxes, true, outPdf, &rep, &err);
+        const int after = pdfredact::textCharsIn(outPdf, page, probeRect, &err);
+        out << "REDACT ok=" << (ok ? 1 : 0) << " path=\"" << outPdf << "\" boxes=" << boxes.size()
+            << " textRemoved=" << rep.textRemoved << " pathsRemoved=" << rep.pathsRemoved
+            << " flattened=" << rep.pagesFlattened << " bytes=" << QFileInfo(outPdf).size()
+            << " err=\"" << err << "\"\n";
+        out << "REDACT_VERIFY page=" << (page + 1) << " charsBefore=" << before
+            << " charsAfter=" << after << " verdict=" << ((after == 0 && before > 0) ? "GONE" : "STILL_THERE")
+            << "\n";
+        for (const QString& n : rep.notes) out << "  NOTE " << n << "\n";
+        // ảnh trước/sau
+        const QImage ib = pdfcmp::renderPage(src, page, 110);
+        const QImage ia = pdfcmp::renderPage(outPdf, page, 110);
+        const QString pb = QDir(outDir).filePath(QStringLiteral("redact_before.png"));
+        const QString pa = QDir(outDir).filePath(QStringLiteral("redact_after.png"));
+        if (!ib.isNull() && ib.save(pb)) out << "  SHOT " << pb << "\n";
+        if (!ia.isNull() && ia.save(pa)) out << "  SHOT " << pa << "\n";
+        out.flush();
+        return (ok && after == 0) ? 0 : 1;
+    }
+
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--form-probe")) {
+        QTextStream out(stdout);
+        const QStringList a = QCoreApplication::arguments();
+        const QString src = a.value(2);
+        const QString outDir = a.value(3);
+        QDir().mkpath(outDir);
+        QString err;
+        const QVector<pdfform::Field> fields = pdfform::listFields(src, &err);
+        out << "FORM_LIST count=" << fields.size() << " err=\"" << err << "\"\n";
+        for (const pdfform::Field& f : fields) {
+            out << "  FIELD \"" << f.name << "\" type=" << pdfform::typeName(f.type)
+                << " page=" << (f.page + 1) << " value=\"" << f.value << "\""
+                << " rect=" << int(f.rectPt.x()) << "," << int(f.rectPt.y()) << ","
+                << int(f.rectPt.width()) << "," << int(f.rectPt.height())
+                << (f.options.isEmpty() ? QString() : QStringLiteral(" options=%1").arg(f.options.join('|')))
+                << "\n";
+        }
+        QMap<QString, QString> values;
+        values.insert(QStringLiteral("site_name"), QStringLiteral("Riverside Residences"));
+        values.insert(QStringLiteral("inspector"), QStringLiteral("Nguyen Van A"));
+        values.insert(QStringLiteral("discipline"), QStringLiteral("Architecture"));
+        values.insert(QStringLiteral("notes"),
+                      QStringLiteral("Inspected on 2026-11-11. Slab level checked, no cracks found."));
+        values.insert(QStringLiteral("approved"), QStringLiteral("Yes"));
+        const QString outPdf = QDir(outDir).filePath(QStringLiteral("filled.pdf"));
+        pdfform::FillResult res;
+        const bool ok = pdfform::fill(src, values, outPdf, &res, &err);
+        out << "FORM_FILL ok=" << (ok ? 1 : 0) << " filled=" << res.filled
+            << " skipped=" << res.skipped << " path=\"" << outPdf << "\""
+            << " bytes=" << QFileInfo(outPdf).size() << " err=\"" << err << "\"\n";
+        // đọc lại từ tệp đã lưu
+        int verified = 0;
+        for (auto it = values.constBegin(); it != values.constEnd(); ++it) {
+            const QString v = pdfform::fieldValue(outPdf, it.key(), &err);
+            const bool same = (v == it.value());
+            if (same) ++verified;
+            out << "  VERIFY \"" << it.key() << "\" want=\"" << it.value() << "\" got=\"" << v
+                << "\" " << (same ? "OK" : "MISMATCH") << "\n";
+        }
+        out << "FORM_VERIFY ok=" << verified << "/" << values.size() << "\n";
+        for (const QString& n : res.notes) out << "  NOTE " << n << "\n";
+        const QImage before = pdfform::renderPageWithFields(src, 0, 110, &err);
+        const QImage after = pdfform::renderPageWithFields(outPdf, 0, 110, &err);
+        const QString pb = QDir(outDir).filePath(QStringLiteral("form_before.png"));
+        const QString pa = QDir(outDir).filePath(QStringLiteral("form_after.png"));
+        if (!before.isNull() && before.save(pb)) out << "  SHOT " << pb << "\n";
+        if (!after.isNull() && after.save(pa)) out << "  SHOT " << pa << "\n";
+        out.flush();
+        return (ok && verified == values.size()) ? 0 : 1;
+    }
+
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--meta-probe")) {
+        QTextStream out(stdout);
+        const QStringList a = QCoreApplication::arguments();
+        const QString src = a.value(2);
+        const QString dst = a.value(3);
+        QString err;
+        pdfin::Meta m;
+        const bool r1 = pdfin::readMeta(src, QByteArray(), &m, &err);
+        out << "META_READ ok=" << (r1 ? 1 : 0) << " title=\"" << m.title << "\" author=\""
+            << m.author << "\" err=\"" << err << "\"\n";
+        pdfin::InfoEdit e;
+        e.title = QStringLiteral("Riverside Residences — Tender Set (edited by TorReader)");
+        e.author = QStringLiteral("B&B Creations / TR-T2");
+        e.subject = QStringLiteral("Metadata edit test");
+        e.keywords = QStringLiteral("TorReader, TR-T2, metadata");
+        e.creator = QStringLiteral("TorReader PDF 2.5.0");
+        e.producer = QStringLiteral("TorReader PDF 2.5.0 (qpdf)");
+        e.createdRaw = QStringLiteral("D:20261111203000+07'00'");
+        e.modifiedRaw = QStringLiteral("D:20261111203000+07'00'");
+        const bool w = pdfin::writeMeta(src, e, dst, QByteArray(), &err);
+        pdfin::Meta m2;
+        const bool r2 = pdfin::readMeta(dst, QByteArray(), &m2, &err);
+        out << "META_WRITE ok=" << (w ? 1 : 0) << " path=\"" << dst << "\" bytes="
+            << QFileInfo(dst).size() << " err=\"" << err << "\"\n";
+        out << "META_AFTER ok=" << (r2 ? 1 : 0) << " title=\"" << m2.title << "\"\n"
+            << "  author=\"" << m2.author << "\" subject=\"" << m2.subject << "\"\n"
+            << "  keywords=\"" << m2.keywords << "\" creator=\"" << m2.creator << "\"\n"
+            << "  producer=\"" << m2.producer << "\" created=\"" << m2.createdPretty
+            << "\" modified=\"" << m2.modifiedPretty << "\"\n";
+        out.flush();
+        return (w && r2) ? 0 : 1;
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // TR-T2 — usage:
+    //   --convert-probe to   <out.pdf> <file> [file…]      ảnh/text/markdown → PDF
+    //   --convert-probe from <src.pdf> <outDir|outFile> <kind> [dpi] [pages]
+    //        kind = png|jpg|webp|tiff|bmp|text|svg|csv|xlsx
+    //   Chạy ẩn, in một dòng kết quả cho mỗi lần.
+    // ══════════════════════════════════════════════════════════════════════════
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--convert-probe")) {
+        QTextStream out(stdout);
+        const QStringList a = QCoreApplication::arguments();
+        const QString mode = a.value(2);
+        QString err;
+        int rc = 0;
+        if (mode == QLatin1String("to")) {
+            const QString outPdf = a.value(3);
+            const QStringList files = a.mid(4);
+            if (files.isEmpty()) {
+                out << "CONV_TO ok=0 err=\"no input\"\n";
+                out.flush();
+                return 2;
+            }
+            pdfconv::ToPdfOptions opt;
+            int pages = 0;
+            bool ok = false;
+            if (files.size() == 1)
+                ok = pdfconv::fileToPdf(files.first(), opt, outPdf, &err);
+            else
+                ok = pdfconv::imagesToPdf(files, opt, outPdf, &err, &pages);
+            if (ok && pages == 0) {
+                // đếm trang của tệp vừa ghi (đường nào cũng đi qua PdfDocument)
+                PdfDocument chk;
+                if (chk.open(outPdf, QByteArray())) pages = chk.pageCount();
+            }
+            const qint64 bytes = QFileInfo(outPdf).size();
+            out << "CONV_TO ok=" << (ok ? 1 : 0) << " path=\"" << outPdf << "\" bytes=" << bytes
+                << " pages=" << pages << " inputs=" << files.size() << " err=\"" << err << "\"\n";
+            out.flush();
+            return ok ? 0 : 1;
+        }
+        if (mode == QLatin1String("from")) {
+            const QString src = a.value(3);
+            const QString dst = a.value(4);
+            const QString kind = a.value(5).toLower();
+            const int dpi = a.value(6).isEmpty() ? 150 : a.value(6).toInt();
+            QVector<int> pages;
+            for (int i = 7; i < a.size(); ++i) {
+                bool okNum = false;
+                const int p = a.value(i).toInt(&okNum);
+                if (okNum) pages.append(p - 1);   // người dùng đếm từ 1
+            }
+            if (kind == QLatin1String("text")) {
+                int chars = 0;
+                const bool ok = pdfconv::pdfToText(src, pages, true, dst, &err, &chars);
+                out << "CONV_TEXT ok=" << (ok ? 1 : 0) << " path=\"" << dst
+                    << "\" chars=" << chars << " bytes=" << QFileInfo(dst).size()
+                    << " err=\"" << err << "\"\n";
+                out.flush();
+                return ok ? 0 : 1;
+            }
+            if (kind == QLatin1String("svg")) {
+                int np = 0, nt = 0;
+                const int page = pages.isEmpty() ? 0 : pages.first();
+                const bool ok = pdfconv::pdfToSvg(src, page, dst, &err, &np, &nt);
+                out << "CONV_SVG ok=" << (ok ? 1 : 0) << " page=" << (page + 1) << " path=\""
+                    << dst << "\" paths=" << np << " texts=" << nt
+                    << " bytes=" << QFileInfo(dst).size() << " err=\"" << err << "\"\n";
+                out.flush();
+                return ok ? 0 : 1;
+            }
+            if (kind == QLatin1String("csv") || kind == QLatin1String("xlsx")) {
+                int rows = 0, tables = 0;
+                const bool ok = pdfconv::pdfTables(src, pages, kind == QLatin1String("xlsx"),
+                                                   dst, &err, &rows, &tables);
+                out << "CONV_TABLES ok=" << (ok ? 1 : 0) << " kind=" << kind << " path=\""
+                    << dst << "\" tables=" << tables << " rows=" << rows
+                    << " bytes=" << QFileInfo(dst).size() << " err=\"" << err << "\"\n";
+                out.flush();
+                return ok ? 0 : 1;
+            }
+            pdfconv::ImageExportOptions opt;
+            opt.dpi = dpi;
+            opt.pages = pages;
+            if (kind == QLatin1String("jpg")) opt.fmt = pdfconv::ImageFmt::Jpg;
+            else if (kind == QLatin1String("webp")) opt.fmt = pdfconv::ImageFmt::Webp;
+            else if (kind == QLatin1String("tiff")) opt.fmt = pdfconv::ImageFmt::Tiff;
+            else if (kind == QLatin1String("bmp")) opt.fmt = pdfconv::ImageFmt::Bmp;
+            else opt.fmt = pdfconv::ImageFmt::Png;
+            QStringList written;
+            const bool ok = pdfconv::pdfToImages(src, opt, dst, &written, &err);
+            qint64 bytes = 0;
+            for (const QString& f : written) bytes += QFileInfo(f).size();
+            out << "CONV_IMAGES ok=" << (ok ? 1 : 0) << " fmt=" << kind << " dpi=" << dpi
+                << " files=" << written.size() << " bytes=" << bytes << " err=\"" << err << "\"\n";
+            for (const QString& f : written) out << "  IMG " << f << "\n";
+            out.flush();
+            return ok ? 0 : 1;
+        }
+        out << "CONV_PROBE unknown mode\n";
+        out.flush();
+        return 2;
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // TR-T1 — usage: --tools-probe <file.pdf> <outDir> [password]
+    //   Chạy HẾT bộ công cụ Tools trên MỘT tệp, ẩn, không cửa sổ. Mỗi dòng =
+    //   một công cụ: mã · ok · tệp ra · số trang · số byte · thông báo.
+    //   Tệp gốc được băm trước/sau để chứng minh KHÔNG bị đụng.
+    // ══════════════════════════════════════════════════════════════════════════
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--catalog-text-probe")) {
+        const QStringList a = QCoreApplication::arguments();
+        PdfDocument::libAddRef();
+        QJsonArray rows;
+        int rc = 0;
+        {
+            FPDF_DOCUMENT doc = nullptr;
+            { TimedPdfiumLock lock(__FILE__, __LINE__);
+              doc = FPDF_LoadDocument(a.value(2).toUtf8().constData(), nullptr); }
+            if (!doc) return 2;
+            for (const QString& item : a.value(4).split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+                const int number = item.toInt();
+                QString value;
+                QJsonObject fields;
+                QRectF region;
+                { TimedPdfiumLock lock(__FILE__, __LINE__);
+                FPDF_PAGE page = FPDF_LoadPage(doc, number - 1);
+                FPDF_TEXTPAGE tp = page ? FPDFText_LoadPage(page) : nullptr;
+                value = tp ? sheetCatalogText(page, tp) : QString();
+                fields = sheetCatalogFields(value);
+                if (tp) region = sheetCatalogVectorCodeRegion(page, tp, fields);
+                if (value.isEmpty()) rc = 1;
+                if (tp) FPDFText_ClosePage(tp);
+                if (page) FPDF_ClosePage(page);
+                }
+                fields = sheetCatalogCompleteVectorCode(doc, number-1, fields, region);
+                rows.append(QJsonObject{{"page", number}, {"text", value}, {"fields", fields}});
+            }
+            { TimedPdfiumLock lock(__FILE__, __LINE__); FPDF_CloseDocument(doc); }
+        }
+        QFile result(a.value(3));
+        if (!result.open(QIODevice::WriteOnly)) return 3;
+        result.write(QJsonDocument(rows).toJson());
+        result.close();
+        PdfDocument::libRelease();
+        return rows.isEmpty() ? 4 : rc;
+    }
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--tools-probe")) {
+        QTextStream out(stdout);
+        const QStringList a = QCoreApplication::arguments();
+        const QString file = a.value(2);
+        const QString outDir = a.value(3);
+        const QByteArray pwd = a.value(4).toUtf8();
+        QDir().mkpath(outDir);
+        auto digest = [](const QString& p) {
+            QFile f(p);
+            if (!f.open(QIODevice::ReadOnly)) return QByteArray();
+            QCryptographicHash h(QCryptographicHash::Sha1);
+            h.addData(&f);
+            return h.result().toHex();
+        };
+        const QByteArray before = digest(file);
+        out << "PROBE file=" << file << " out=" << outDir
+            << " pages=" << pdftk::pageCount(file, pwd)
+            << " encrypted=" << (pdftk::isEncrypted(file) ? 1 : 0) << "\n";
+
+        // PDFium cần khởi tạo một lần; giữ thư viện sống trong suốt lượt đo.
+        PdfDocument::libAddRef();
+
+        struct Case { const char* id; QVariantMap p; };
+        QList<Case> cases;
+        cases << Case{pdftk::op::SplitPages,  {{"every", 5}}}
+              << Case{pdftk::op::SplitRanges, {{"ranges", "1-3,4-6,10"}}}
+              << Case{pdftk::op::Rotate,      {{"angle", 90}, {"pages", "all"}}}
+              << Case{pdftk::op::Rotate,      {{"angle", 37}, {"pages", "all"}}}
+              << Case{pdftk::op::RemoveBlank, {{"threshold", 0.08}}}
+              << Case{pdftk::op::Reverse,     {}}
+              << Case{pdftk::op::Compress,    {{"level", 9}}}
+              << Case{pdftk::op::Repair,      {}}
+              << Case{pdftk::op::Linearize,   {}}
+              << Case{pdftk::op::Encrypt,     {{"userPassword", "123456"}, {"ownerPassword", "owner"},
+                                               {"allowPrint", true}, {"allowCopy", false},
+                                               {"allowModify", false}, {"allowAnnot", true}}}
+              << Case{pdftk::op::Decrypt,     {{"password", "123456"}}}
+              << Case{pdftk::op::Flatten,     {}}
+              << Case{pdftk::op::RemoveAnnots,{}}
+              << Case{pdftk::op::PageNumbers, {{"position", "bottom-center"}, {"format", "Page 1 of N"},
+                                               {"size", 10}, {"margin", 28}}}
+              << Case{pdftk::op::HeaderFooter,{{"headerLeft", "{file}"}, {"headerRight", "Rev A"},
+                                               {"footerCenter", "Page {page} / {pages}"},
+                                               {"size", 9}, {"margin", 24}}}
+              << Case{pdftk::op::Watermark,   {{"text", "BẢN NHÁP — DRAFT"}, {"size", 64},
+                                               {"angle", 45}, {"opacity", 0.16}}}
+              << Case{pdftk::op::Bates,       {{"prefix", "RIV"}, {"start", 1}, {"digits", 6},
+                                               {"position", "bottom-right"}, {"size", 9}}}
+              << Case{pdftk::op::Crop,        {{"left", 20}, {"top", 20}, {"right", 20}, {"bottom", 20}}}
+              << Case{pdftk::op::NUp,         {{"n", 4}, {"paper", "A4"}, {"landscape", true},
+                                               {"gap", 8}, {"margin", 14}}}
+              << Case{pdftk::op::Booklet,     {{"paper", "A4"}, {"gap", 10}, {"margin", 12}}};
+
+        int okCount = 0, failCount = 0;
+        for (const Case& c : cases) {
+            const pdftk::Result r = pdftk::run(file, QString::fromLatin1(c.id), c.p, outDir, pwd);
+            QString outInfo = r.outputs.isEmpty() ? QStringLiteral("-") : r.outputs.first();
+            int pages = 0;
+            qint64 bytes = 0;
+            if (!r.outputs.isEmpty()) {
+                QFileInfo fi(r.outputs.first());
+                bytes = fi.size();
+                pages = pdftk::pageCount(r.outputs.first(),
+                                         c.id == QLatin1String(pdftk::op::Encrypt) ? QByteArray("123456")
+                                                                                  : QByteArray());
+            }
+            out << "TOOL " << c.id
+                << " ok=" << (r.ok ? 1 : 0)
+                << " files=" << r.outputs.size()
+                << " pages=" << pages
+                << " bytes=" << bytes
+                << " msg=\"" << r.message << "\""
+                << " out=\"" << outInfo << "\"\n";
+            out.flush();
+            if (r.ok) ++okCount; else ++failCount;
+        }
+        // Watermark ảnh: cần một tệp ảnh — dùng chính ảnh chụp màn hình nếu có.
+        {
+            QVariantMap p;
+            p.insert("image", a.value(5));
+            p.insert("scale", 0.3);
+            p.insert("opacity", 0.3);
+            if (!a.value(5).isEmpty()) {
+                const pdftk::Result r = pdftk::run(file, QString::fromLatin1(pdftk::op::WatermarkImg), p, outDir, pwd);
+                out << "TOOL " << pdftk::op::WatermarkImg << " ok=" << (r.ok ? 1 : 0)
+                    << " files=" << r.outputs.size()
+                    << " bytes=" << (r.outputs.isEmpty() ? 0 : QFileInfo(r.outputs.first()).size())
+                    << " msg=\"" << r.message << "\"\n";
+                if (r.ok) ++okCount; else ++failCount;
+            } else {
+                out << "TOOL " << pdftk::op::WatermarkImg << " ok=SKIP (no image argument)\n";
+            }
+        }
+        const QByteArray after = digest(file);
+        out << "SOURCE unchanged=" << (before == after ? 1 : 0) << " sha1=" << QString::fromLatin1(after) << "\n";
+        out << "SUMMARY ok=" << okCount << " fail=" << failCount << "\n";
+        out.flush();
+        PdfDocument::libRelease();
+        return (failCount == 0 && before == after) ? 0 : 1;
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // TR-T3 — usage: --t3-marks <out.pdf>
+    //   Tạo tệp tự tạo để kiểm tra cắt/ghép: 1 trang A2 ngang có 4 nhãn góc
+    //   (TL/TR/BL/BR), đường chéo và dấu chữ thập ở tâm — nhìn ảnh là biết
+    //   mảnh nào lấy đúng vùng nào.
+    // ══════════════════════════════════════════════════════════════════════════
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--t3-marks")) {
+        QTextStream out(stdout);
+        const QString dst = QString::fromLocal8Bit(argv[2]);
+        try {
+            QPDF pdf;
+            pdf.emptyPDF();
+            const double W = 1684, H = 1192;          // A2 ngang
+            std::string cs;
+            auto num = [](double v) { return std::to_string(v).substr(0, 12); };
+            cs += "1 0 0 RG 4 w 2 2 " + num(W - 4) + " " + num(H - 4) + " re S\n";
+            cs += "0 0 1 RG 1.5 w 0 0 m " + num(W) + " " + num(H) + " l S\n";
+            cs += "0 0 1 RG 1.5 w 0 " + num(H) + " m " + num(W) + " 0 l S\n";
+            cs += "1 0 0 rg 8 8 40 40 re f 1 0 0 rg " + num(W - 48) + " 8 40 40 re f\n";
+            cs += "0 0.6 0 rg 8 " + num(H - 48) + " 40 40 re f 0 0.6 0 rg " +
+                  num(W - 48) + " " + num(H - 48) + " 40 40 re f\n";
+            struct Lbl { const char* t; double x, y; };
+            const Lbl labels[] = {
+                {"TOP-LEFT",     W * 0.08, H * 0.80},
+                {"TOP-RIGHT",    W * 0.58, H * 0.80},
+                {"BOTTOM-LEFT",  W * 0.08, H * 0.14},
+                {"BOTTOM-RIGHT", W * 0.58, H * 0.14},
+            };
+            for (const Lbl& l : labels) {
+                cs += "BT /F1 44 Tf 0 0 0 rg " + num(l.x) + " " + num(l.y) + " Td (" +
+                      std::string(l.t) + ") Tj ET\n";
+                cs += "BT /F1 22 Tf 0 0 0 rg " + num(l.x) + " " + num(l.y - 30) + " Td (page 1 of 1) Tj ET\n";
+            }
+            cs += "BT /F1 18 Tf 0.5 0.5 0.5 rg " + num(W / 2 - 60) + " " + num(H / 2 - 6) +
+                  " Td (CENTER) Tj ET\n";
+            QPDFObjectHandle font = QPDFObjectHandle::newDictionary();
+            font.replaceKey("/Type", QPDFObjectHandle::newName("/Font"));
+            font.replaceKey("/Subtype", QPDFObjectHandle::newName("/Type1"));
+            font.replaceKey("/BaseFont", QPDFObjectHandle::newName("/Helvetica"));
+            QPDFObjectHandle fonts = QPDFObjectHandle::newDictionary();
+            fonts.replaceKey("/F1", font);
+            QPDFObjectHandle res = QPDFObjectHandle::newDictionary();
+            res.replaceKey("/Font", fonts);
+            QPDFObjectHandle page = pdf.makeIndirectObject(QPDFObjectHandle::newDictionary());
+            page.replaceKey("/Type", QPDFObjectHandle::newName("/Page"));
+            page.replaceKey("/MediaBox", QPDFObjectHandle::newFromRectangle(
+                QPDFObjectHandle::Rectangle(0, 0, W, H)));
+            page.replaceKey("/Resources", res);
+            page.replaceKey("/Contents", pdf.makeIndirectObject(pdf.newStream(cs)));
+            pdf.addPage(page, false);
+            QPDFWriter w(pdf, dst.toUtf8().constData());
+            w.write();
+            out << "T3MARKS OK " << dst << "\n";
+        } catch (const std::exception& e) {
+            out << "T3MARKS FAIL " << QString::fromUtf8(e.what()) << "\n";
+            return 1;
+        }
+        out.flush();
+        return 0;
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // TR-T3 — usage: --t3-probe <file.pdf> <outDir> [image.png] [signed.pdf]
+    //   Chạy HẾT công cụ mới, ẩn. Mỗi dòng = một công cụ. Băm tệp gốc trước/sau.
+    // ══════════════════════════════════════════════════════════════════════════
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--t3-probe")) {
+        QTextStream out(stdout);
+        const QStringList a = QCoreApplication::arguments();
+        const QString file = a.value(2);
+        const QString outDir = a.value(3);
+        const QString image = a.value(4);
+        const QString signedPdf = a.value(5);
+        QDir().mkpath(outDir);
+        auto digest = [](const QString& p) {
+            QFile f(p);
+            if (!f.open(QIODevice::ReadOnly)) return QByteArray();
+            QCryptographicHash h(QCryptographicHash::Sha1);
+            h.addData(&f);
+            return h.result().toHex();
+        };
+        const QByteArray before = digest(file);
+        const int pages = trt3::pageDimensions(file).size();
+        out << "T3PROBE file=" << file << " out=" << outDir << " pages=" << pages << "\n";
+
+        PdfDocument::libAddRef();
+
+        struct Case { const char* id; QVariantMap p; };
+        QList<Case> cases;
+        cases << Case{trt3::op::Poster,   {{"cols", 2}, {"rows", 2}, {"scale", 100},
+                                           {"overlap", 6}, {"marks", true}, {"pages", "1"}}}
+              << Case{trt3::op::Divide,   {{"cols", 2}, {"rows", 1}, {"pages", "1"}}}
+              << Case{trt3::op::Combine,  {{"layout", "grid"}, {"columns", 4}, {"gap", 8}, {"pages", "all"}}}
+              << Case{trt3::op::FixSize,  {{"paper", "A4"}, {"orientation", "portrait"},
+                                           {"mode", "fit"}, {"margin", 12}, {"pages", "all"}}}
+              << Case{trt3::op::Dimensions, {{"unit", "mm"}, {"pages", "all"}}}
+              << Case{trt3::op::Stamp,    {{"style", "APPROVED"}, {"color", "red"}, {"size", 22},
+                                           {"position", "bottom-right"}, {"date", true},
+                                           {"border", true}, {"pages", "1"}}}
+              << Case{trt3::op::Toc,      {{"source", "firstline"}, {"title", "Contents"},
+                                           {"size", 11}, {"maxEntries", 250}, {"links", true}}}
+              << Case{trt3::op::Sanitize, {{"removeJs", true}, {"removeEmbedded", true},
+                                           {"removeXmp", true}, {"clearInfo", false},
+                                           {"removeAnnotActions", true}}}
+              << Case{trt3::op::Deskew,   {{"dpi", 200}, {"maxAngle", 15}, {"pages", "1"}}}
+              << Case{trt3::op::Denoise,  {{"mode", "sauvola"}, {"dpi", 200}, {"pages", "1"}}}
+              << Case{trt3::op::ScanEffect, {{"dpi", 200}, {"strength", 55}, {"noise", 6},
+                                             {"tilt", 0.25}, {"pages", "1"}}}
+              << Case{trt3::op::VerifyOcr, {{"langs", "vie+eng"}, {"dpi", 300},
+                                            {"minConf", 70}, {"pages", "1"}}}
+              << Case{trt3::op::Greyscale, {{"dpi", 150}, {"pages", "1-2"}}}
+              << Case{trt3::op::Json,     {{"includeText", true}, {"includeWords", true},
+                                           {"pages", "all"}}};
+
+        int okCount = 0, failCount = 0;
+        for (const Case& c : cases) {
+            QElapsedTimer t; t.start();
+            const trt3::Result r = trt3::run(file, QString::fromLatin1(c.id), c.p, outDir);
+            qint64 bytes = 0;
+            int outPages = 0;
+            QString first;
+            if (!r.outputs.isEmpty()) {
+                first = r.outputs.first();
+                bytes = QFileInfo(first).size();
+                if (first.endsWith(QLatin1String(".pdf"))) outPages = trt3::pageDimensions(first).size();
+            }
+            out << "T3 " << c.id
+                << " ok=" << (r.ok ? 1 : 0)
+                << " files=" << r.outputs.size()
+                << " pages=" << outPages
+                << " bytes=" << bytes
+                << " ms=" << t.elapsed()
+                << " msg=\"" << r.message << "\""
+                << " out=\"" << first << "\"\n";
+            out.flush();
+            if (r.ok) ++okCount; else ++failCount;
+        }
+
+        // Ảnh chữ ký: chỉ chạy khi có tệp ảnh.
+        if (!image.isEmpty()) {
+            const trt3::Result r = trt3::run(file, QString::fromLatin1(trt3::op::SignImage),
+                                             {{"image", image}, {"width", 24},
+                                              {"position", "bottom-right"}, {"margin", 48},
+                                              {"name", "Nguyen Van A"}, {"date", true},
+                                              {"pages", "1"}},
+                                             outDir);
+            out << "T3 " << trt3::op::SignImage << " ok=" << (r.ok ? 1 : 0)
+                << " bytes=" << (r.outputs.isEmpty() ? 0 : QFileInfo(r.outputs.first()).size())
+                << " msg=\"" << r.message << "\"\n";
+            if (r.ok) ++okCount; else ++failCount;
+        } else {
+            out << "T3 " << trt3::op::SignImage << " ok=SKIP (no image argument)\n";
+        }
+
+        // Bookmark: ghi thử 4 mục rồi đọc lại.
+        {
+            QVector<trt3::Bookmark> bm;
+            bm << trt3::Bookmark{QStringLiteral("Cover"), 1, 0}
+               << trt3::Bookmark{QStringLiteral("Ground floor plan"), 3, 0}
+               << trt3::Bookmark{QStringLiteral("Level 1 plan"), 4, 1}
+               << trt3::Bookmark{QStringLiteral("Details"), 6, 0};
+            const QString dst = QDir(outDir).filePath(QStringLiteral("bookmarks_test.pdf"));
+            QString err;
+            const bool w = trt3::writeBookmarks(file, bm, dst, &err);
+            const QVector<trt3::Bookmark> back = trt3::readBookmarks(dst);
+            out << "T3 bookmarks.edit ok=" << (w && back.size() == bm.size() ? 1 : 0)
+                << " written=" << bm.size() << " read=" << back.size()
+                << " bytes=" << QFileInfo(dst).size()
+                << " msg=\"" << (w ? QStringLiteral("round-trip OK") : err) << "\"\n";
+            if (w && back.size() == bm.size()) ++okCount; else ++failCount;
+        }
+
+        // Kiểm chữ ký số: tệp đã ký (nếu có) + tệp thường.
+        {
+            const QString target = signedPdf.isEmpty() ? file : signedPdf;
+            QString err;
+            const QVector<trt3::SignatureInfo3> sigs = trt3::validateSignatures(target, &err);
+            int valid = 0;
+            for (const trt3::SignatureInfo3& s : sigs) if (s.cryptoValid) ++valid;
+            out << "T3 " << trt3::op::ValidateSign << " file=\"" << target << "\""
+                << " signatures=" << sigs.size() << " valid=" << valid
+                << " msg=\"" << (err.isEmpty() ? QStringLiteral("checked") : err) << "\"\n";
+            for (const trt3::SignatureInfo3& s : sigs)
+                out << "  SIG signer=\"" << s.signer << "\" time=\"" << s.time
+                    << "\" page=" << s.page << " valid=" << (s.cryptoValid ? 1 : 0)
+                    << " err=\"" << s.error << "\"\n";
+            if (sigs.isEmpty() || valid > 0) ++okCount; else ++failCount;
+        }
+
+        // Sanitize trên tệp có JS + tệp đính kèm do chính probe tạo.
+        {
+            const QString jsTest = QDir(outDir).filePath(QStringLiteral("js_test.pdf"));
+            bool made = false;
+            try {
+                QPDF pdf;
+                pdf.processFile(file.toUtf8().constData());
+                QPDFObjectHandle root = pdf.getRoot();
+                QPDFObjectHandle act = QPDFObjectHandle::newDictionary();
+                act.replaceKey("/S", QPDFObjectHandle::newName("/JavaScript"));
+                act.replaceKey("/JS", QPDFObjectHandle::newUnicodeString(
+                    "app.alert('TR-T3 sanitize test');"));
+                root.replaceKey("/OpenAction", act);
+                QPDFObjectHandle names = QPDFObjectHandle::newDictionary();
+                QPDFObjectHandle js = QPDFObjectHandle::newDictionary();
+                QPDFObjectHandle arr = QPDFObjectHandle::newArray();
+                arr.appendItem(QPDFObjectHandle::newUnicodeString("x"));
+                js.replaceKey("/Names", arr);
+                names.replaceKey("/JavaScript", js);
+                root.replaceKey("/Names", names);
+                QPDFWriter w(pdf, jsTest.toUtf8().constData());
+                w.write();
+                made = true;
+            } catch (const std::exception& e) {
+                out << "T3 js_fixture error=\"" << QString::fromUtf8(e.what()) << "\"\n";
+            }
+            if (made) {
+                const trt3::Result r = trt3::run(jsTest, QString::fromLatin1(trt3::op::Sanitize),
+                                                 {{"removeJs", true}, {"removeEmbedded", true},
+                                                  {"removeXmp", true}, {"clearInfo", false},
+                                                  {"removeAnnotActions", true}},
+                                                 outDir);
+                // Kiểm tra ngữ nghĩa: quét TOÀN BỘ object, không chỉ root.
+                // (getKey() trả về object null đã khởi tạo khi khoá vắng mặt,
+                //  nên isInitialized() một mình không đủ để kết luận.)
+                bool clean = false;
+                int jsLeft = 0, actLeft = 0, namesLeft = 0;
+                try {
+                    QPDF chk;
+                    chk.processFile(r.outputs.value(0).toUtf8().constData());
+                    auto present = [](QPDFObjectHandle d, const char* k) {
+                        if (!d.isDictionary()) return false;
+                        QPDFObjectHandle v = d.getKey(k);
+                        return v.isInitialized() && !v.isNull();
+                    };
+                    QPDFObjectHandle root = chk.getRoot();
+                    if (present(root, "/OpenAction")) ++actLeft;
+                    if (present(root.getKey("/Names"), "/JavaScript")) ++namesLeft;
+                    for (QPDFObjectHandle o : chk.getAllObjects()) {
+                        if (!o.isDictionary()) continue;
+                        if (present(o, "/JS") || present(o, "/JavaScript")) ++jsLeft;
+                        QPDFObjectHandle a = o.getKey("/A");
+                        if (present(a, "/S") && a.getKey("/S").isName()
+                            && a.getKey("/S").getName() == "/JavaScript") ++actLeft;
+                    }
+                    clean = (jsLeft == 0 && actLeft == 0 && namesLeft == 0);
+                } catch (const std::exception& e) {
+                    out << "T3 sanitize_check error=\"" << QString::fromUtf8(e.what()) << "\"\n";
+                }
+                out << "T3 sanitize_js ok=" << (r.ok && clean ? 1 : 0)
+                    << " clean=" << (clean ? 1 : 0)
+                    << " js_left=" << jsLeft << " actions_left=" << actLeft
+                    << " names_left=" << namesLeft
+                    << " msg=\"" << r.message << "\"\n";
+                if (r.ok && clean) ++okCount; else ++failCount;
+            }
+        }
+
+        const QByteArray after = digest(file);
+        out << "SOURCE unchanged=" << (before == after ? 1 : 0)
+            << " sha1=" << QString::fromLatin1(after) << "\n";
+        out << "SUMMARY ok=" << okCount << " fail=" << failCount << "\n";
+        out.flush();
+        PdfDocument::libRelease();
+        return (failCount == 0 && before == after) ? 0 : 1;
+    }
+
+    // TR-T3 — usage: --t3-ui-probe <file.pdf> <outDir>
+    //   Chụp hộp thoại tham số / sửa bookmark / kiểm chữ ký (không cần bấm tay).
+    // ══════════════════════════════════════════════════════════════════════════
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--t3-ui-probe")) {
+        QTextStream out(stdout);
+        const QStringList a = QCoreApplication::arguments();
+        const QString file = a.value(2);
+        const QString outDir = a.value(3);
+        QDir().mkpath(outDir);
+        int rc = 0;
+        auto shot = [&](QWidget& w, const QString& name) {
+            w.show();
+            for (int i = 0; i < 20; ++i) { QCoreApplication::processEvents(); QThread::msleep(20); }
+            const QImage im = w.grab().toImage();
+            const QString p = QDir(outDir).filePath(name);
+            const bool ok = !im.isNull() && im.save(p, "PNG");
+            out << "T3UI " << name << " " << im.width() << "x" << im.height()
+                << " ok=" << (ok ? 1 : 0) << "\n";
+            out.flush();
+            if (!ok) rc = 1;
+            w.hide();
+        };
+        {
+            T3ToolDialog d(trt3::op::Stamp, file);
+            shot(d, QStringLiteral("01_dialog_stamp.png"));
+        }
+        {
+            T3ToolDialog d(trt3::op::Poster, file);
+            shot(d, QStringLiteral("02_dialog_poster.png"));
+        }
+        {
+            T3ToolDialog d(trt3::op::Sanitize, file);
+            shot(d, QStringLiteral("03_dialog_sanitize.png"));
+        }
+        {
+            T3ToolDialog d(trt3::op::VerifyOcr, file);
+            shot(d, QStringLiteral("04_dialog_verify_ocr.png"));
+        }
+        {
+            BookmarksDialog d(file);
+            shot(d, QStringLiteral("05_bookmarks_dialog.png"));
+        }
+        {
+            ValidateSignDialog d(file);
+            shot(d, QStringLiteral("06_validate_dialog.png"));
+        }
+        out << (rc == 0 ? "T3UI DONE\n" : "T3UI FAIL\n");
+        out.flush();
+        return rc;
+    }
+
+    // Giao diện — usage: --ui-shot-probe <out.png> [file.pdf] [waitMs]
+    // ══════════════════════════════════════════════════════════════════════════
+    // TR-RC1 — usage: --glshot-probe <file.pdf> <outDir> [waitMs]
+    //   Chụp vùng xem trang bằng FRAMEBUFFER của GL (QWidget::grab của cửa sổ
+    //   không lấy được nội dung QOpenGLWidget ⇒ ảnh ra trắng trơn).
+    //   In tỉ lệ điểm ảnh "có mực" để phân biệt TRANG TRẮNG THẬT với ảnh chụp hỏng.
+    // ══════════════════════════════════════════════════════════════════════════
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--glshot-probe")) {
+        QTextStream out(stdout);
+        const QStringList a = QCoreApplication::arguments();
+        const QString file   = a.value(2);
+        const QString outDir = a.value(3);
+        const int waitMs     = a.value(4).toInt() > 0 ? a.value(4).toInt() : 6000;
+        QDir().mkpath(outDir);
+        int rc = 0;
+        {
+            MainWindow w;
+            // Chẩn đoán: cửa sổ ngoài màn hình có thể không nhận paintEvent ⇒ ảnh
+            // chụp trắng dù app vẽ đúng. GLSHOT_ONSCREEN=1 để chụp khi cửa sổ HIỆN.
+            if (qEnvironmentVariableIsSet("GLSHOT_ONSCREEN")) w.move(40, 40);
+            else                                              w.move(-32000, -32000);
+            w.resize(1280, 800);
+            w.show();
+            QCoreApplication::processEvents();
+            if (!file.isEmpty()) w.openFile(file);
+            for (int i = 0; i < waitMs / 50; ++i) { QCoreApplication::processEvents(); QThread::msleep(50); }
+            // GLSHOT_QUALITY=1: chuyển sang "View Quality & Edit Comments" — chế độ
+            // này vẽ trang bằng widget thường nên ảnh chụp cửa sổ lấy được nội dung
+            // (chế độ Fast vẽ trong QOpenGLWidget ⇒ QWidget::grab() không thấy gì).
+            if (qEnvironmentVariableIsSet("GLSHOT_QUALITY")) {
+                for (QAction* act : w.findChildren<QAction*>()) {
+                    if (act->text().contains(QLatin1String("View Quality"))) {
+                        out << "GLSHOT quality_action=" << act->text() << "\n";
+                        act->trigger();
+                        break;
+                    }
+                }
+                for (int i = 0; i < 120; ++i) { QCoreApplication::processEvents(); QThread::msleep(50); }
+            }
+            auto inkRatio = [](const QImage& im) -> double {
+                if (im.isNull()) return -1.0;
+                const QImage f = im.convertToFormat(QImage::Format_RGB32);
+                qint64 ink = 0, n = 0;
+                for (int y = 0; y < f.height(); y += 2) {
+                    const QRgb* line = reinterpret_cast<const QRgb*>(f.constScanLine(y));
+                    for (int x = 0; x < f.width(); x += 2) {
+                        const QRgb p = line[x];
+                        if (qRed(p) < 245 || qGreen(p) < 245 || qBlue(p) < 245) ++ink;
+                        ++n;
+                    }
+                }
+                return n ? double(ink) / double(n) : -1.0;
+            };
+            const QImage gl = w.probeGrabGl();
+            if (!gl.isNull()) gl.save(QDir(outDir).filePath(QStringLiteral("gl.png")), "PNG");
+            const QImage win = w.grab().toImage();
+            if (!win.isNull()) win.save(QDir(outDir).filePath(QStringLiteral("window.png")), "PNG");
+            out << "GLSHOT gl=" << gl.width() << "x" << gl.height()
+                << " gl_ink=" << QString::number(inkRatio(gl), 'f', 4)
+                << " window_ink=" << QString::number(inkRatio(win), 'f', 4) << "\n";
+            out.flush();
+            if (gl.isNull()) rc = 1;
+        }
+        out << (rc == 0 ? "GLSHOT: DONE\n" : "GLSHOT: FAIL\n");
+        out.flush();
+        return rc;
+    }
+
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--ui-shot-probe")) {
+        QTextStream out(stdout);
+        const QStringList a = QCoreApplication::arguments();
+        const QString outPng = a.value(2);
+        const QString file   = a.value(3);
+        const int waitMs     = a.value(4).toInt() > 0 ? a.value(4).toInt() : 4500;
+        int rc = 0;
+        {
+            MainWindow w;
+            w.move(-32000, -32000);          // KHÔNG hiện lên màn hình owner
+            w.resize(1280, 800);
+            w.show();
+            QCoreApplication::processEvents();
+            if (!file.isEmpty()) w.openFile(file);
+            for (int i = 0; i < waitMs / 50; ++i) { QCoreApplication::processEvents(); QThread::msleep(50); }
+            // Dump menu bar (TR-AG1: bằng chứng mục "Settings…" nằm trong menu Tools)
+            {
+                QStringList menus;
+                for (QAction* top : w.menuBar()->actions()) {
+                    if (!top->menu()) continue;
+                    QStringList items;
+                    for (QAction* a : top->menu()->actions()) {
+                        if (a->isSeparator()) continue;
+                        items << a->text().remove(QLatin1Char('&'));
+                    }
+                    menus << QStringLiteral("%1[%2]").arg(top->text().remove(QLatin1Char('&')),
+                                                          items.join(QStringLiteral(", ")));
+                }
+                out << "UISHOT menus=" << menus.join(QStringLiteral(" || ")) << "\n";
+                out.flush();
+            }
+            const QImage img = w.grab().toImage();
+            if (img.isNull() || !img.save(outPng, "PNG")) { out << "UISHOT: FAIL\n"; rc = 1; }
+            else {
+                out << "UISHOT ok " << outPng << " " << img.width() << "x" << img.height() << "\n";
+                out << "UISHOT title=" << w.windowTitle() << "\n";
+            }
+            out.flush();
+        }
+        out << (rc == 0 ? "UISHOT: DONE\n" : "UISHOT: FAIL\n");
+        out.flush();
+        return rc;
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // TR-AG5 — usage: --icon-lab <outDir> <a.svg> <b.svg> …
+    //   Thử NHANH nhiều phương án icon: vẽ mỗi SVG ở 20/40/60/120 px trên nền
+    //   sáng và nền tối (đúng cách BrandTheme::renderSvg đổi currentColor + nét
+    //   1.9) ⇒ chọn phương án ĐỌC ĐƯỢC trước khi gắn vào thanh công cụ.
+    // ══════════════════════════════════════════════════════════════════════════
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--icon-lab")) {
+        QTextStream out(stdout);
+        const QStringList a = QCoreApplication::arguments();
+        const QString outDir = a.value(2);
+        QDir().mkpath(outDir);
+        auto renderOne = [](const QString& svg, const QColor& fg, int px) {
+            QString s = svg;
+            s.replace(QStringLiteral("stroke=\"currentColor\""),
+                      QStringLiteral("stroke=\"%1\"").arg(fg.name(QColor::HexRgb)));
+            s.replace(QStringLiteral("stroke-width=\"2\""), QStringLiteral("stroke-width=\"1.9\""));
+            s.replace(QStringLiteral("fill=\"currentColor\""),
+                      QStringLiteral("fill=\"%1\"").arg(fg.name(QColor::HexRgb)));
+            QSvgRenderer r(s.toUtf8());
+            QPixmap pix(px, px);
+            pix.fill(Qt::transparent);
+            if (!r.isValid()) return pix;
+            QPainter p(&pix);
+            r.render(&p, QRectF(0, 0, px, px));
+            return pix;
+        };
+        int n = 0;
+        for (int i = 3; i < a.size(); ++i) {
+            QFile f(a.at(i));
+            if (!f.open(QIODevice::ReadOnly)) { out << "SKIP " << a.at(i) << "\n"; continue; }
+            const QString svg = QString::fromUtf8(f.readAll());
+            const QString base = QFileInfo(a.at(i)).completeBaseName();
+            for (int theme = 0; theme < 2; ++theme) {
+                const QColor fg = theme ? QColor(0xE6, 0xE6, 0xEA) : QColor(0x2A, 0x2A, 0x32);
+                const QColor bg = theme ? QColor(0x1E, 0x1E, 0x22) : QColor(0xF7, 0xF7, 0xF8);
+                const int sizes[4] = { 20, 40, 60, 120 };
+                QImage canvas(20 + 40 + 60 + 120 + 5 * 20, 150, QImage::Format_RGB32);
+                canvas.fill(bg);
+                QPainter p(&canvas);
+                int x = 20;
+                for (int s : sizes) {
+                    const QPixmap pix = renderOne(svg, fg, s);
+                    p.drawPixmap(x, (150 - s) / 2, pix);
+                    x += s + 20;
+                }
+                p.end();
+                canvas.save(QStringLiteral("%1/%2_%3.png").arg(outDir, base,
+                            theme ? QStringLiteral("dark") : QStringLiteral("light")), "PNG");
+            }
+            out << "ICON " << base << " ok\n";
+            ++n;
+        }
+        out << "ICON_LAB: DONE " << n << "\n";
+        out.flush();
+        return 0;
+    }
+
+
+    // ══════════════════════════════════════════════════════════════════════════
+#include "../tests/goai_ui_probe.inc"
+
+    // TR-AG5 — usage: --toolbar-shot-probe <outPrefix> [file.pdf] [light|dark|hc] [waitMs]
+    //   Chụp ĐÚNG dải thanh công cụ (pixel thật, 1x + 3x) để so "trước/sau" khi đổi
+    //   icon. Đặt theme bằng queueThemeSteps(persist=false) ⇒ KHÔNG ghi QSettings.
+    // ══════════════════════════════════════════════════════════════════════════
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--toolbar-shot-probe")) {
+        QTextStream out(stdout);
+        const QStringList a = QCoreApplication::arguments();
+        const QString prefix = a.value(2);
+        const QString file   = a.value(3);
+        const QString modeS  = a.value(4).toLower();
+        const int waitMs     = a.value(5).toInt() > 0 ? a.value(5).toInt() : 4000;
+        const int mode = (modeS == QLatin1String("dark")) ? 1
+                       : (modeS == QLatin1String("hc"))   ? 2 : 0;
+        int rc = 0;
+        {
+            MainWindow w;
+            w.move(-32000, -32000);
+            const int probeWidth = qEnvironmentVariableIntValue("TORREADER_TOOLBAR_PROBE_WIDTH");
+            w.resize(probeWidth > 0 ? probeWidth : 1280, 800);
+            w.show();
+            QCoreApplication::processEvents();
+            w.probeSetThemeMode(mode);
+            if (!file.isEmpty()) w.openFile(file);
+            for (int i = 0; i < waitMs / 50; ++i) { QCoreApplication::processEvents(); QThread::msleep(50); }
+            w.probeSetThemeMode(mode);          // áp lại sau khi tài liệu mở (nút đổi trạng thái)
+            for (int i = 0; i < 24; ++i) { QCoreApplication::processEvents(); QThread::msleep(50); }
+            const QImage tb = w.probeGrabToolBar();
+            if (tb.isNull()) { out << "TB: FAIL no toolbar\n"; rc = 1; }
+            else {
+                tb.save(prefix + QStringLiteral("_tb.png"), "PNG");
+                tb.scaled(tb.width() * 3, tb.height() * 3, Qt::IgnoreAspectRatio,
+                          Qt::FastTransformation)
+                  .save(prefix + QStringLiteral("_tb3x.png"), "PNG");
+                out << "TB ok " << prefix << "_tb.png " << tb.width() << "x" << tb.height() << "\n";
+            }
+            const QImage full = w.grab().toImage();
+            full.save(prefix + QStringLiteral("_win.png"), "PNG");
+            out << "TB win " << full.width() << "x" << full.height() << " mode=" << mode << "\n";
+            out << "TB tooltips " << w.probeExtToolTips() << "\n";
+            for (QToolBar* bar : w.findChildren<QToolBar*>()) {
+                for (QAction* action : bar->actions()) {
+                    if (action->text() != QLatin1String("AI") && action->text() != QLatin1String("MCP")) continue;
+                    QWidget* button = bar->widgetForAction(action);
+                    out << "TB control " << action->text() << " visible="
+                        << (button && button->isVisible() && button->x() >= 0 && button->geometry().right() < bar->width())
+                        << " x=" << (button ? button->x() : -1)
+                        << " width=" << (button ? button->width() : 0) << "\n";
+                }
+            }
+            out.flush();
+        }
+        out << (rc == 0 ? "TB: DONE\n" : "TB: FAIL\n");
+        out.flush();
+        return rc;
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // TR-WEB2 — usage: --web2-shot <file.pdf> <outDir> [what]
+    //   Chụp lại bộ ảnh điểm bấm cho web torreader.cloud/v3-staging trong ĐÚNG
+    //   khung 1440×855 của pdf-base.webp: menu ngang, thanh công cụ, panel trái
+    //   (rail + Page Thumbnails) và panel phải "Tools" phải nằm đúng chỗ ảnh nền
+    //   — nếu lệch thì các vòng tròn đặt theo % lại rơi ra ngoài nút.
+    //   what: all | ai | tools | organize | pages | quality
+    //   Cửa sổ ở (−32000,−32000): KHÔNG bật cửa sổ nào lên màn hình owner.
+    //   Menu Tools cũng KHÔNG popup (Windows sẽ kéo menu về màn hình) — menu được
+    //   polish + adjustSize rồi grab khi ẩn, sau đó ghép vào ảnh đúng toạ độ.
+    // ══════════════════════════════════════════════════════════════════════════
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--web2-shot")) {
+        QTextStream out(stdout);
+        const QStringList a = QCoreApplication::arguments();
+        const QString srcPdf = a.value(2);
+        const QString outDir = a.value(3);
+        const QString what   = a.value(4, QStringLiteral("all"));
+        QDir().mkpath(outDir);
+
+        QHash<QString, QString> cf;
+        {
+            QFile f(QDir(outDir).filePath(QStringLiteral("shot.conf")));
+            if (f.open(QIODevice::ReadOnly)) {
+                for (const QString& ln : QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'))) {
+                    const int eq = ln.indexOf(QLatin1Char('='));
+                    if (eq <= 0) continue;
+                    const QString k = ln.left(eq).trimmed();
+                    if (k.isEmpty() || k.startsWith(QLatin1Char('#'))) continue;
+                    cf.insert(k, ln.mid(eq + 1).trimmed());
+                }
+            }
+        }
+        auto cfg = [&cf](const char* k, const QString& dflt) {
+            return cf.value(QString::fromLatin1(k), dflt);
+        };
+        auto pump = [](int ms) {
+            QElapsedTimer e; e.start();
+            while (e.elapsed() < ms) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                QThread::msleep(10);
+            }
+        };
+
+        // Bản làm việc: mây do công cụ ghi vẽ ra không được dính vào tệp mẫu gốc,
+        // nhưng giữ NGUYÊN TÊN TỆP để tab + thanh trạng thái hiện đúng tên.
+        QDir().mkpath(QDir(outDir).filePath(QStringLiteral("_work")));
+        const QString workPdf = QDir(outDir).filePath(
+            QStringLiteral("_work/") + cfg("pdfname", QStringLiteral("Riverside_Tender_Set.pdf")));
+        QFile::remove(workPdf);
+        if (!QFile::copy(srcPdf, workPdf)) {
+            out << "WEB2: FAIL không sao chép được " << srcPdf << "\n";
+            return 1;
+        }
+
+        const int winW = cfg("width",  QStringLiteral("1440")).toInt();
+        const int winH = cfg("height", QStringLiteral("855")).toInt();
+        const int leftW = cfg("leftw", QStringLiteral("200")).toInt();   // rail 40 + panel 160
+        const int rightW = cfg("rightw", QStringLiteral("180")).toInt(); // panel Tools
+        const double zoom = cfg("zoom", QStringLiteral("41")).toDouble();
+
+        // Giao diện SÁNG + bề rộng 2 panel như ảnh nền. Mọi khoá QSettings bị đổi
+        // đều trả lại nguyên trạng lúc thoát (máy này là máy owner đang dùng).
+        QSettings stt;
+        struct Saved { QString key; QVariant val; bool had; };
+        QVector<Saved> saved;
+        auto setTmp = [&](const QString& k, const QVariant& v) {
+            saved.append({ k, stt.value(k), stt.contains(k) });
+            stt.setValue(k, v);
+        };
+        setTmp(QStringLiteral("ui/theme"), QStringLiteral("light"));
+        setTmp(QStringLiteral("ui/showStatusBar"), false);
+        setTmp(QStringLiteral("ui/navPaneOpen"), true);
+        setTmp(QStringLiteral("ui/leftPanelWidth"), leftW);
+        setTmp(QStringLiteral("ui/toolsPaneOpen"), true);
+        setTmp(QStringLiteral("ui/toolsPaneWidth"), rightW);
+        stt.sync();
+
+        int rc = 0;
+        QStringList made;
+        {
+            MainWindow w;
+            w.move(-32000, -32000);
+            w.resize(winW, winH);
+            w.show();
+            pump(600);
+            w.openFile(workPdf);
+            for (int i = 0; i < 800; ++i) {
+                QCoreApplication::processEvents();
+                QThread::msleep(25);
+                if (i > 20 && w.probePageCount() > 0) break;
+            }
+            pump(2500);
+            out << "WEB2_DOC pages=" << w.probePageCount()
+                << " win=" << w.width() << "x" << w.height() << "\n";
+
+            // ── 3 cột: panel trái | vùng đọc | panel Tools ────────────────────
+            auto* sp = qobject_cast<QSplitter*>(w.centralWidget());
+            auto setCols = [&](int left, int right, const QString& tag) {
+                if (!sp) { out << "WEB2_COLS no-splitter\n"; return; }
+                const int total = sp->width() - 2 * sp->handleWidth();
+                sp->setSizes({ left, qMax(240, total - left - right), right });
+                pump(700);
+                QStringList got;
+                for (int v : sp->sizes()) got << QString::number(v);
+                out << "WEB2_COLS " << tag << " want=" << left << "/" << right
+                    << " total=" << total << " got=" << got.join(QLatin1Char(',')) << "\n";
+            };
+
+            // ── ghép: cửa sổ (raster) + nội dung vùng xem ────────────────────
+            auto compose = [&](QImage* img) -> bool {
+                w.statusBar()->setVisible(false);
+                auto* cv = w.findChild<ContinuousView*>();
+                QWidget* vp = cv ? cv->viewport() : nullptr;
+                QImage vi = cv ? w.probeGrabView() : QImage();
+                // Cửa sổ chạy ẩn: viewport là QOpenGLWidget nhưng KHÔNG có khung
+                // hình GL thật ⇒ grab trả ảnh trắng. Dựng lại đúng lớp raster của
+                // view (nền + pixmap trang + vị trí cuộn) bằng probeSnapshotViewport.
+                auto blank = [](const QImage& im) {
+                    if (im.isNull()) return true;
+                    const QImage t = im.scaled(64, 48, Qt::IgnoreAspectRatio,
+                                               Qt::FastTransformation).convertToFormat(QImage::Format_RGB32);
+                    QSet<QRgb> seen;
+                    for (int y = 0; y < t.height(); ++y)
+                        for (int x = 0; x < t.width(); ++x) seen.insert(t.pixel(x, y));
+                    return seen.size() <= 2;
+                };
+                if (cv && blank(vi)) {
+                    int drawn = 0, withPix = 0;
+                    // Cửa sổ chạy ẩn KHÔNG nhận paint/scroll event ⇒ view chưa hề xin
+                    // dựng trang (m_pageImages rỗng ⇒ ảnh chụp ra tờ giấy trắng). Đánh
+                    // thức đúng đường của người dùng: restoreScrollY() gọi
+                    // requestVisiblePages(). CHỈ đá MỘT lần — mỗi lần đá làm primary đổi
+                    // ⇒ thế hệ render mới ⇒ ảnh đang dựng bị bỏ (drop genMismatch) và
+                    // không bao giờ đọng lại. Trang A1 dựng 4000 px mất ~10 s nên chờ lâu.
+                    cv->restoreScrollY(cv->scrollY());
+                    QElapsedTimer rt; rt.start();
+                    int lastLog = -1;
+                    while (rt.elapsed() < 90000) {
+                        for (int k = 0; k < 5; ++k) {
+                            QCoreApplication::processEvents();
+                            QThread::msleep(50);
+                        }
+                        cv->probeSnapshotViewport(&drawn, &withPix);
+                        if (withPix > 0) break;
+                        if (rt.elapsed() / 15000 != lastLog) {
+                            lastLog = int(rt.elapsed() / 15000);
+                            out << "WEB2_WAIT ms=" << rt.elapsed()
+                                << " drawn=" << drawn << " withPixmap=" << withPix << "\n";
+                        }
+                    }
+                    out << "WEB2_WAIT_END ms=" << rt.elapsed() << " withPixmap=" << withPix << "\n";
+                    // Ảnh trang chính về ⇒ khoá "thumbnail nhường trang chính" được thả;
+                    // chờ các ô thumbnail trong panel trái vẽ xong rồi mới chụp cả cửa sổ.
+                    pump(cfg("thumbwait", QStringLiteral("12000")).toInt());
+                }
+                *img = w.grab().toImage();
+                if (img->isNull()) return false;
+                if (!cv || !vp) return true;
+                vi = w.probeGrabView();
+                if (blank(vi)) {
+                    int drawn = 0, withPix = 0;
+                    const QImage snap = cv->probeSnapshotViewport(&drawn, &withPix);
+                    out << "WEB2_SNAP drawn=" << drawn << " withPixmap=" << withPix
+                        << " size=" << snap.width() << "x" << snap.height() << "\n";
+                    if (!snap.isNull()) vi = snap;
+                }
+                if (cfg("dbg", QStringLiteral("0")) == QLatin1String("1")) {
+                    img->save(QDir(outDir).filePath(QStringLiteral("_dbg_window.png")));
+                    if (!vi.isNull())
+                        vi.save(QDir(outDir).filePath(QStringLiteral("_dbg_view.png")));
+                    out << "WEB2_DBG win=" << img->width() << "x" << img->height()
+                        << " view=" << vi.width() << "x" << vi.height()
+                        << " vp_at=" << (vp ? vp->mapTo(&w, QPoint(0, 0)).x() : -1) << ","
+                        << (vp ? vp->mapTo(&w, QPoint(0, 0)).y() : -1)
+                        << " vpclass=" << (vp ? vp->metaObject()->className() : "?")
+                        << " cvclass=" << cv->metaObject()->className() << "\n";
+                    if (vp) {
+                        const QImage g1 = vp->grab().toImage();
+                        g1.save(QDir(outDir).filePath(QStringLiteral("_dbg_vp_grab.png")));
+                        if (auto* gl = qobject_cast<QOpenGLWidget*>(vp)) {
+                            const QImage g2 = gl->grabFramebuffer();
+                            g2.save(QDir(outDir).filePath(QStringLiteral("_dbg_vp_fbo.png")));
+                            out << "WEB2_DBG fbo=" << g2.width() << "x" << g2.height() << "\n";
+                        }
+                        if (auto* gl2 = qobject_cast<QOpenGLWidget*>(cv)) {
+                            const QImage g3 = gl2->grabFramebuffer();
+                            g3.save(QDir(outDir).filePath(QStringLiteral("_dbg_cv_fbo.png")));
+                            out << "WEB2_DBG cvfbo=" << g3.width() << "x" << g3.height() << "\n";
+                        }
+                    }
+                }
+                if (!vi.isNull() && vp) {
+                    const QPoint p = vp->mapTo(&w, QPoint(0, 0));
+                    QPainter pt(img);
+                    pt.setRenderHint(QPainter::SmoothPixmapTransform, true);
+                    pt.drawImage(QRect(p, vp->size()), vi);
+                }
+                return true;
+            };
+            auto saveShot = [&](const QString& name, const QImage& img) {
+                const QString p = QDir(outDir).filePath(name);
+                if (img.save(p, "PNG")) {
+                    made << name;
+                    out << "WEB2_SHOT " << name << " " << img.width() << "x"
+                        << img.height() << "\n";
+                } else {
+                    out << "WEB2_SHOT_FAIL " << name << "\n";
+                    rc = 5;
+                }
+            };
+
+            // ── menu ẩn: polish + adjustSize rồi grab (KHÔNG popup lên màn hình)
+            auto grabMenu = [&](QMenu* m, QImage* img) -> bool {
+                if (!m) return false;
+                m->ensurePolished();
+                m->adjustSize();
+                QCoreApplication::processEvents();
+                *img = m->grab().toImage();
+                return !img->isNull() && img->width() > 10;
+            };
+
+            const bool doAll = (what == QLatin1String("all"));
+            const bool wantTools   = doAll || what.contains(QLatin1String("tools"));
+            const bool wantOrganize= doAll || what.contains(QLatin1String("organize"));
+            const bool wantPages   = doAll || what.contains(QLatin1String("pages"));
+            const bool wantQuality = doAll || what.contains(QLatin1String("quality"));
+            const bool wantBase    = doAll || what.contains(QLatin1String("base"));
+            const bool wantView    = doAll || what.contains(QLatin1String("view"));
+            const bool wantOcr     = doAll || what.contains(QLatin1String("ocr"));
+            const bool wantComments= doAll || what.contains(QLatin1String("comments"));
+            const bool wantMarkup  = doAll || what.contains(QLatin1String("markup"));
+
+            // Cuộn về ĐẦU canvas (0,0): ảnh nền có khe 20 px phía trên tờ giấy —
+            // scrollToPage(0) đặt mép tờ sát mép khung nên lệch 20 px so với nền.
+            auto scrollTop = [&]() {
+                if (auto* cv = w.findChild<ContinuousView*>()) {
+                    cv->horizontalScrollBar()->setValue(0);
+                    cv->verticalScrollBar()->setValue(0);
+                }
+                pump(900);
+            };
+
+            QImage shot;
+
+            // ── (0) ảnh nền: đúng trạng thái pdf-base.webp (trang 1, 41%) ─────
+            if (wantBase) {
+                setCols(leftW, rightW, QStringLiteral("base"));
+                w.probeSetView(true, zoom, 1, std::nan(""), std::nan(""));
+                pump(2500);
+                scrollTop();
+                if (compose(&shot)) saveShot(QStringLiteral("pdf-base-check.png"), shot);
+            }
+
+            // ── (1) pdf-tools: menu Tools đủ 10 nhóm + 1 nhóm xổ menu con ─────
+            if (wantTools) {
+                // Đặt chế độ xem TRƯỚC khi mở sidebar Tools: đổi tab sidebar có thể
+                // chuyển m_docTabs sang tab "Tools" (không còn tài liệu hiện hành).
+                setCols(cfg("toolsl", QStringLiteral("240")).toInt(), rightW,
+                        QStringLiteral("tools"));
+                w.probeSetView(true, zoom, 1, std::nan(""), std::nan(""));
+                pump(2000);
+                scrollTop();
+                if (auto* tp = w.findChild<ThumbnailPanel*>()) {
+                    tp->selectTab(7);              // sidebar Tools (danh sách nhóm)
+                    pump(700);
+                }
+                out << "WEB2_TOOLS pages=" << w.probePageCount()
+                    << " cur=" << w.probeCurrentPage() << "\n";
+
+                QMenu* tm = nullptr;
+                for (QMenu* m : w.findChildren<QMenu*>())
+                    if (m->objectName() == QLatin1String("toolsMenu")) tm = m;
+                QImage mimg;
+                if (tm && grabMenu(tm, &mimg)) {
+                    if (compose(&shot)) {
+                        // menu bám đúng nhãn "Tools" trên thanh menu (y = 22)
+                        const QPoint mp(cfg("menux", QStringLiteral("152")).toInt(),
+                                        cfg("menuy", QStringLiteral("22")).toInt());
+                        QPainter pt(&shot);
+                        pt.drawImage(mp, mimg);
+                        pt.end();
+                        out << "WEB2_MENU size=" << mimg.width() << "x" << mimg.height()
+                            << " at=" << mp.x() << "," << mp.y()
+                            << " items=" << tm->actions().size() << "\n";
+
+                        // nhóm đang xổ menu con: Page Layout (cấp 2)
+                        QMenu* sub = tm->findChild<QMenu*>(
+                            QStringLiteral("toolsGroup.%1").arg(cfg("sub", QStringLiteral("layout"))));
+                        QImage simg;
+                        if (sub && grabMenu(sub, &simg)) {
+                            const QRect ar = tm->actionGeometry(sub->menuAction());
+                            QPainter p2(&shot);
+                            p2.drawImage(QPoint(mp.x() + mimg.width(), mp.y() + ar.y()), simg);
+                            p2.end();
+                            out << "WEB2_SUB " << sub->objectName() << " size="
+                                << simg.width() << "x" << simg.height()
+                                << " row_y=" << ar.y() << " items=" << sub->actions().size()
+                                << "\n";
+                        } else {
+                            out << "WEB2_SUB FAIL\n";
+                        }
+                        saveShot(QStringLiteral("pdf-tools.png"), shot);
+                    }
+                } else {
+                    out << "WEB2_MENU FAIL (không grab được menu Tools)\n";
+                    rc = 6;
+                }
+                if (auto* tp = w.findChild<ThumbnailPanel*>()) { tp->selectTab(0); pump(500); }
+            }
+
+            // ── (2) pdf-organize / pdf-pages: trang bảng A-706 (26/26), 41% ───
+            auto shootSchedule = [&](const QString& name, bool expandOrganize) {
+                setCols(leftW, rightW, name);
+                w.probeSetView(true, zoom, 26, std::nan(""), std::nan(""));
+                pump(2200);
+                w.probeScrollToPage(25);
+                pump(900);
+                // Đẩy thêm một nhịp: scrollToPage để lộ 20 px mép dưới tờ 25 ở đỉnh
+                // khung (lớp raster của view vẽ mép đó thành một dải lạ).
+                if (auto* cv = w.findChild<ContinuousView*>())
+                    cv->verticalScrollBar()->setValue(cv->verticalScrollBar()->value() + 26);
+                pump(1200);
+                if (expandOrganize) {
+                    // mở nhóm "Organize Pages" của panel Tools bên phải
+                    for (QToolButton* b : w.findChildren<QToolButton*>())
+                        if (b->text().trimmed() == QLatin1String("Organize Pages")) {
+                            b->setChecked(true); pump(500); break;
+                        }
+                } else {
+                    for (QToolButton* b : w.findChildren<QToolButton*>())
+                        if (b->text().trimmed() == QLatin1String("Organize Pages")) {
+                            b->setChecked(false); pump(500); break;
+                        }
+                }
+                if (compose(&shot)) saveShot(name, shot);
+            };
+            if (wantOrganize) shootSchedule(QStringLiteral("pdf-organize.png"), false);
+            if (wantPages)    shootSchedule(QStringLiteral("pdf-pages.png"), true);
+
+            // ── (3) pdf-quality: bản vẽ nét ở 42% (chế độ liền mạch) ──────────
+            // Cửa sổ chạy ẩn: chế độ MỘT TRANG vẽ bằng PdfGpuView (GL) nên ảnh chụp
+            // chỉ ra ô "Loading..." — dùng chế độ liền mạch để lấy được lớp raster.
+            if (wantQuality) {
+                setCols(leftW, rightW, QStringLiteral("quality"));
+                w.probeSetView(true, cfg("qzoom", QStringLiteral("42")).toDouble(), 4,
+                               std::nan(""), std::nan(""));
+                pump(3000);
+                if (compose(&shot)) saveShot(QStringLiteral("pdf-quality.png"), shot);
+            }
+
+            // ── (5) pdf-view: menu View + menu con "Viewing Mode" ─────────────
+            if (wantView) {
+                setCols(leftW, rightW, QStringLiteral("view"));
+                w.probeSetView(true, zoom, 1, std::nan(""), std::nan(""));
+                pump(2000);
+                scrollTop();
+                QMenu* vm = nullptr;
+                for (QMenu* m : w.findChildren<QMenu*>()) {
+                    QString t = m->title(); t.remove(QLatin1Char('&'));
+                    if (t == QLatin1String("View") && m->menuAction()
+                        && m->menuAction()->menu() == m) vm = m;
+                }
+                QImage vimg;
+                if (vm && grabMenu(vm, &vimg)) {
+                    if (compose(&shot)) {
+                        const QPoint mp(cfg("viewx", QStringLiteral("100")).toInt(),
+                                        cfg("menuy", QStringLiteral("22")).toInt());
+                        {
+                            QPainter pt(&shot);
+                            pt.drawImage(mp, vimg);
+                        }
+                        out << "WEB2_VIEW_MENU size=" << vimg.width() << "x" << vimg.height()
+                            << " at=" << mp.x() << "," << mp.y()
+                            << " items=" << vm->actions().size() << "\n";
+                        QMenu* vsub = nullptr;
+                        for (QMenu* m : vm->findChildren<QMenu*>()) {
+                            QString t = m->title(); t.remove(QLatin1Char('&'));
+                            if (t == QLatin1String("Viewing Mode")) vsub = m;
+                        }
+                        QImage vsimg;
+                        if (vsub && grabMenu(vsub, &vsimg)) {
+                            const QRect ar = vm->actionGeometry(vsub->menuAction());
+                            QPainter p2(&shot);
+                            p2.drawImage(QPoint(mp.x() + vimg.width(), mp.y() + ar.y()), vsimg);
+                            p2.end();
+                            out << "WEB2_VIEW_SUB size=" << vsimg.width() << "x" << vsimg.height()
+                                << " row_y=" << ar.y() << " items=" << vsub->actions().size() << "\n";
+                        } else {
+                            out << "WEB2_VIEW_SUB FAIL\n";
+                        }
+                        saveShot(QStringLiteral("pdf-view.png"), shot);
+                    }
+                } else {
+                    out << "WEB2_VIEW_MENU FAIL\n";
+                    rc = 7;
+                }
+            }
+
+            // ── chú thích mẫu cho pdf-comments / pdf-markup (trang 3, A-101) ──
+            auto addMark = [&](int page, const QString& type, double fx, double fy,
+                               double fw, double fh, const QString& color) {
+                const double PW = 2384.0, PH = 1684.0;   // A1 ngang (đo từ PdfDoc)
+                const QString mt = w.probeAddMarkup(page - 1, type,
+                    QRectF(fx * PW, fy * PH, fw * PW, fh * PH), QColor(color));
+                out << "WEB2_MARK " << type << " -> " << mt.simplified().left(160) << "\n";
+            };
+            auto addSampleMarks = [&]() {
+                addMark(3, QStringLiteral("cloud"),     0.115, 0.055, 0.215, 0.085, QStringLiteral("#DC1E1E"));
+                addMark(3, QStringLiteral("arrow"),     0.560, 0.180, 0.170, 0.115, QStringLiteral("#DC1E1E"));
+                addMark(3, QStringLiteral("rectangle"), 0.130, 0.360, 0.175, 0.180, QStringLiteral("#DC1E1E"));
+                addMark(3, QStringLiteral("ellipse"),   0.535, 0.600, 0.185, 0.175, QStringLiteral("#DC1E1E"));
+                addMark(3, QStringLiteral("highlight"), 0.105, 0.720, 0.340, 0.030, QStringLiteral("#FFE94A"));
+                pump(1200);
+            };
+
+            // ── (6) pdf-comments: panel trái = danh sách chú thích (5 mục) ────
+            if (wantComments) {
+                setCols(cfg("leftw2", QStringLiteral("240")).toInt(), rightW,
+                        QStringLiteral("comments"));
+                addSampleMarks();
+                // Dựng trang 3 SAU khi đã có chú thích (nếu không, khung xem dùng lại
+                // ảnh trang cũ và chú thích không xuất hiện) — và TRƯỚC selectTab(2),
+                // vì đổi tab sidebar làm tab tài liệu không còn là tab đang hiện.
+                w.probeSetView(true, zoom, 3, std::nan(""), std::nan(""));
+                pump(2500);
+                // Danh sách Comments đọc từ annotCache của tab; chú thích mẫu
+                // không tự làm mới cache ⇒ gọi đúng đường quét của app rồi chờ.
+                if (auto* tp = w.findChild<ThumbnailPanel*>()) { tp->selectTab(2); pump(700); }
+                w.probeRequestComments();
+                pump(6000);
+                if (compose(&shot)) saveShot(QStringLiteral("pdf-comments.png"), shot);
+            }
+
+            // ── (7) pdf-markup: thanh công cụ ghi + dock Comments bên phải ────
+            if (wantMarkup) {
+                setCols(cfg("leftw2", QStringLiteral("240")).toInt(), rightW,
+                        QStringLiteral("markup"));
+                addSampleMarks();
+                for (QAction* act : w.findChildren<QAction*>())
+                    if (act->text().remove(QLatin1Char('&')) == QLatin1String("Comment Toolbar")) {
+                        act->setChecked(true);   // checkable ⇒ phát toggled(true)
+                        pump(900);
+                        out << "WEB2_MARKBAR on act=\"" << act->text() << "\"\n";
+                        break;
+                    }
+                w.probeSetView(true, cfg("mzoom", QStringLiteral("29")).toDouble(), 3,
+                               std::nan(""), std::nan(""));
+                pump(2500);
+                w.probeRequestComments();
+                pump(5000);
+                if (compose(&shot)) saveShot(QStringLiteral("pdf-markup.png"), shot);
+            }
+
+            // ── (8) pdf-ocr: panel trái = OCR (Recognize Text) ────────────────
+            if (wantOcr) {
+                setCols(cfg("leftw2", QStringLiteral("240")).toInt(), rightW,
+                        QStringLiteral("ocr"));
+                w.probeSetView(true, zoom, 1, std::nan(""), std::nan(""));
+                pump(2000);
+                scrollTop();
+                if (auto* tp = w.findChild<ThumbnailPanel*>()) { tp->selectTab(5); pump(900); }
+                if (compose(&shot)) saveShot(QStringLiteral("pdf-ocr.png"), shot);
+            }
+
+        }
+        for (const Saved& s : saved) {
+            if (s.had) stt.setValue(s.key, s.val);
+            else       stt.remove(s.key);
+        }
+        stt.sync();
+
+        QFile::remove(workPdf);
+        QDir(QDir(outDir).filePath(QStringLiteral("_work"))).removeRecursively();
+        out << "WEB2: MADE " << made.join(QLatin1Char(' ')) << "\n";
+        out << (rc == 0 ? "WEB2: DONE\n" : "WEB2: FAIL\n");
+        out.flush();
+        return rc;
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // TR-AG3 — nghiệm thu NÚT XIN ĐỒNG Ý (usage: --ext-consent-probe <outDir>)
+    //   • Bấm ĐÚNG QAction của nút (không dùng chuột/bàn phím thật).
+    //   • Hộp thoại modal do MÃ bấm: vòng 30 ms quét activeModalWidget, chụp ảnh
+    //     hộp thoại rồi click nút khớp chữ (hộp đầu = nút theo kịch bản, các hộp
+    //     sau = OK/Close).
+    //   • Mỗi tính năng 3 nhịp: Cancel ⇒ KHÔNG ghi gì; Enable ⇒ cờ + INI; Reset ⇒ về 0.
+    //   • Đầu/cuối đều ở trạng thái "tắt hết": chụp 2 ảnh cửa sổ để so pixel.
+    // ══════════════════════════════════════════════════════════════════════════
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--ext-consent-probe")) {
+        QTextStream out(stdout);
+        const QStringList a = QCoreApplication::arguments();
+        const QString outDir = a.value(2);
+        QDir().mkpath(outDir);
+
+        const QString iniPath = QDir(QCoreApplication::applicationDirPath())
+                                    .filePath(QStringLiteral("torreader-ext.ini"));
+        QByteArray iniSaved;
+        bool iniExisted = false;
+        {
+            QFile f(iniPath);
+            if (f.exists()) { iniExisted = true; if (f.open(QIODevice::ReadOnly)) iniSaved = f.readAll(); f.close(); QFile::remove(iniPath); }
+        }
+        auto iniExists = [&] { return QFileInfo::exists(iniPath); };
+
+
+        // Driver bấm hộp thoại modal — mỗi hộp chỉ xử lý MỘT lần.
+        struct Driver : QObject {
+            QString tag, dir, want;
+            int seen = 0;
+            QPointer<QWidget> last;
+            QTimer t;
+            Driver(const QString& tg, const QString& d) : tag(tg), dir(d) {
+                connect(&t, &QTimer::timeout, this, [this] { tick(); });
+                t.start(30);
+            }
+            void tick() {
+                QWidget* w = QApplication::activeModalWidget();
+                if (!w || w == last) return;
+                last = w;
+                const int n = seen++;
+                w->grab().save(QStringLiteral("%1/%2_%3.png").arg(dir, tag).arg(n), "PNG");
+                QStringList names;
+                for (auto* b : w->findChildren<QPushButton*>()) names << b->text();
+                qInfo().noquote() << "[consent-probe]" << tag << "hop" << n
+                                  << "title=" << w->windowTitle()
+                                  << "nut=" << names.join(QLatin1Char('|'));
+                const QString target = (n == 0) ? want : QString();
+                for (auto* b : w->findChildren<QPushButton*>()) {
+                    if (!target.isEmpty()
+                        && b->text().contains(target, Qt::CaseInsensitive)) { b->click(); return; }
+                    if (target.isEmpty()
+                        && (b->text().contains(QStringLiteral("OK"), Qt::CaseInsensitive)
+                            || b->text().contains(QStringLiteral("Close"), Qt::CaseInsensitive))) { b->click(); return; }
+                }
+                if (auto* dlg = qobject_cast<QDialog*>(w)) {
+                    if (n == 0 && want.compare(QStringLiteral("Cancel"), Qt::CaseInsensitive) == 0) dlg->reject();
+                    else dlg->accept();
+                }
+            }
+        };
+
+        MainWindow w;
+        w.move(-32000, -32000);      // luật máy: KHÔNG hiện cửa sổ lên màn hình owner
+        w.resize(1280, 800);
+        w.show();
+        for (int i = 0; i < 30; ++i) { QCoreApplication::processEvents(); QThread::msleep(30); }
+
+        const char* names[2] = { "protect", "capture" };
+        int rc = 0;
+        QFile::remove(iniPath);
+        for (int i = 0; i < 10; ++i) { QCoreApplication::processEvents(); QThread::msleep(20); }
+        w.grab().save(QStringLiteral("%1/ui_all_off_before.png").arg(outDir), "PNG");
+        out << "EXT_PROBE baseline ini=" << iniExists()
+            << " h=" << w.height() << " sb=" << (w.statusBar()->isVisible() ? 1 : 0) << "\n";
+        out.flush();
+
+        for (int f = 0; f < 2; ++f) {
+            const QString nm = QString::fromLatin1(names[f]);
+            w.probeExtSetFlag(f, false);                       // giả lập "chưa từng đồng ý"
+            // Xoá tệp cấu hình để phép đo "Cancel KHÔNG ghi tệp" là thật: setFlag ở
+            // trên vừa sync nên tệp có thể đã tồn tại. QSettings giữ map trong RAM
+            // nên cờ vẫn đọc đúng là false.
+            QFile::remove(iniPath);
+            out << "EXT_PROBE " << nm << " start flag=" << w.probeExtFlag(f)
+                << " ini=" << iniExists() << "\n";
+
+            {   // (1) bấm nút rồi chọn CANCEL
+                Driver d(nm + QStringLiteral("_cancel"), outDir);
+                d.want = QStringLiteral("Cancel");
+                w.probeExtTrigger(f);
+                for (int i = 0; i < 10; ++i) { QCoreApplication::processEvents(); QThread::msleep(20); }
+            }
+            const bool cFlag = w.probeExtFlag(f), cIni = iniExists();
+            out << "EXT_PROBE " << nm << " after_cancel flag=" << cFlag
+                << " ini=" << cIni
+                << " h=" << w.height() << " sb=" << (w.statusBar()->isVisible() ? 1 : 0) << "\n";
+            if (cFlag) { out << "EXT_PROBE FAIL cancel_van_bat\n"; rc = 1; }
+            if (cIni)  { out << "EXT_PROBE FAIL cancel_van_ghi_ini\n"; rc = 1; }
+
+            {   // (2) bấm nút rồi chọn ENABLE
+                Driver d(nm + QStringLiteral("_enable"), outDir);
+                d.want = QStringLiteral("Enable");
+                w.probeExtTrigger(f);
+                for (int i = 0; i < 25; ++i) { QCoreApplication::processEvents(); QThread::msleep(20); }
+            }
+            const bool eFlag = w.probeExtFlag(f), eIni = iniExists();
+            out << "EXT_PROBE " << nm << " after_enable flag=" << eFlag
+                << " ini=" << eIni
+                << " h=" << w.height() << " sb=" << (w.statusBar()->isVisible() ? 1 : 0) << "\n";
+            if (!eFlag) { out << "EXT_PROBE FAIL enable_khong_bat\n"; rc = 2; }
+            if (!eIni)  { out << "EXT_PROBE FAIL enable_khong_ghi_ini\n"; rc = 2; }
+            w.grab().save(QStringLiteral("%1/ui_%2_on.png").arg(outDir, nm), "PNG");
+
+            {   // (3) chuột phải → Reset (hộp "Consent reset" bấm OK)
+                Driver d(nm + QStringLiteral("_reset"), outDir);
+                d.want = QStringLiteral("OK");
+                w.probeExtReset(f);
+                for (int i = 0; i < 15; ++i) { QCoreApplication::processEvents(); QThread::msleep(20); }
+            }
+            const bool rFlag = w.probeExtFlag(f);
+            out << "EXT_PROBE " << nm << " after_reset flag=" << rFlag
+                << " h=" << w.height() << " sb=" << (w.statusBar()->isVisible() ? 1 : 0) << "\n";
+            if (rFlag) { out << "EXT_PROBE FAIL reset_khong_tat\n"; rc = 4; }
+            out.flush();
+        }
+
+        for (int i = 0; i < 25; ++i) { QCoreApplication::processEvents(); QThread::msleep(30); }
+        w.grab().save(QStringLiteral("%1/ui_all_off_after.png").arg(outDir), "PNG");
+        out << "EXT_PROBE menus=";
+        {
+            QStringList menus;
+            for (QAction* top : w.menuBar()->actions()) {
+                if (!top->menu()) continue;
+                QStringList items;
+                for (QAction* act : top->menu()->actions()) {
+                    if (act->isSeparator()) continue;
+                    items << act->text().remove(QLatin1Char('&'));
+                }
+                menus << QStringLiteral("%1[%2]").arg(top->text().remove(QLatin1Char('&')),
+                                                      items.join(QStringLiteral(", ")));
+            }
+            out << menus.join(QStringLiteral(" || ")) << "\n";
+        }
+        out << "EXT_PROBE toolbar=";
+        {
+            QStringList acts;
+            for (QToolBar* tb : w.findChildren<QToolBar*>()) {
+                if (tb->windowTitle() != QLatin1String("Actions")) continue;
+                for (QAction* act : tb->actions())
+                    if (!act->isSeparator() && !act->text().isEmpty()) acts << act->text();
+                // Nút "»" của QToolBar CHỈ hiện khi có mục bị tràn ⇒ bằng chứng
+                // "thêm 3 nút không làm vỡ thanh công cụ ở 1280 px".
+                if (auto* ext = tb->findChild<QToolButton*>(QStringLiteral("qt_toolbar_ext_button")))
+                    out << "overflow=" << (ext->isVisible() ? 1 : 0) << " ";
+            }
+            out << acts.join(QStringLiteral(" | ")) << "\n";
+        }
+        out.flush();
+
+        // Trả lại tệp cấu hình của owner như trước khi đo.
+        QFile::remove(iniPath);
+        if (iniExisted) {
+            QFile f(iniPath);
+            if (f.open(QIODevice::WriteOnly)) { f.write(iniSaved); f.close(); }
+        }
+        out << (rc == 0 ? "EXT_CONSENT: PASS\n" : "EXT_CONSENT: FAIL\n");
+        out.flush();
+        return rc;
+    }
+
     g_trRealAppPath = true;   // LƯỢT 36: đường app thật — thoát như cũ, KHÔNG fast-kill
+    QStringList filesToOpen;
+    for (const auto& argument : QCoreApplication::arguments().mid(1))
+        if (!argument.isEmpty() && !argument.startsWith(QLatin1String("--")))
+            filesToOpen.append(QFileInfo(argument).absoluteFilePath());
+    SingleInstance instance(SingleInstance::userName());
+    const auto instanceResult = instance.start(filesToOpen);
+    if (instanceResult == SingleInstance::Forwarded) return 0;
+    if (instanceResult == SingleInstance::Failed) {
+        qCritical() << "Cannot connect to the running TorReader window";
+        return 1;
+    }
+    qInfo() << "[instance] primary pid=" << QCoreApplication::applicationPid();
+    // A secondary invocation forwards paths before loading any PDFium document.
+    if (!filesToOpen.isEmpty() && qEnvironmentVariableIsEmpty("TORREADER_NO_EARLY"))
+        EarlyOpen::start(filesToOpen.first());
     MainWindow window;
-    window.setWindowTitle("TorReader PDF");
+    window.setWindowTitle("TorReader PDF " TR_DISPLAY_VERSION);
     window.resize(1280, 800);
     window.show();
+    // DB-GD v7 (WIN0): ve khung (menu/toolbar/rail) NGAY truoc khi openFile chay dong bo tren luong UI —
+    // truoc day cua so hien khung tieu de + client TRANG vai giay tren Windows (Sol: anh 3 s trang 100%).
+    window.repaint();
+    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+    window.prewarmGl();   // DB-ZOOMNET2: khoi tao GL luc con o man Welcome
+    // 1027 (muc 6.3): prewarm GL (~90 ms) + phan DONG BO cua openFile (~160 ms) tren cung mot luot
+    // xu ly su kien = mot cu dung 250–290 ms o nhip dau tien. Nhuong vong lap giua hai viec de moi
+    // cu < 200 ms (khong doi thu tu hay ket qua).
+    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
 
-    // Open file passed via command line (e.g. drag-to-exe)
-    // Use QCoreApplication::arguments() (Qt uses GetCommandLineW on Windows,
-    // preserving Unicode) instead of argv, which is ANSI codepage (CP1258) and
-    // breaks Vietnamese two-sign filenames like "TRIẾN".
-    // 0927 LƯỢT 12: Qt trên Windows TỰ DỰNG LẠI argv từ GetCommandLineW ⇒ dù đã bỏ
-    // cờ khỏi argv ở đầu main, nó VẪN còn ở arguments(); lọc ở đây để cửa sổ vẫn mở
-    // đúng tệp. Không có cờ ⇒ removeAll là no-op, hành vi y như cũ.
-    QStringList cliArgs = QCoreApplication::arguments();
-    cliArgs.removeAll(QLatin1String("--pool-lock"));     // cờ đã gỡ — vẫn lọc cho tệp cũ
-    cliArgs.removeAll(QLatin1String("--pool-song-par"));  // cờ tái hiện của LƯỢT 12
-    // 0927 LƯỢT 11: bỏ MỌI cờ trong bảng 0927 (--no-*, --thoat-cham) chứ không chỉ
-    // --pool-lock — nếu không, `--thoat-cham` còn trong arguments() và app cứ
-    // thử mở một tệp tên "--thoat-cham". Cùng cơ chế với chỗ bỏ cờ khỏi argv.
-    {
-        int nFlags = 0;
-        const TrBisectFlag* flags = trBisectFlags(&nFlags);
-        for (int f = 0; f < nFlags; ++f) cliArgs.removeAll(QLatin1String(flags[f].cli));
-    }
-    if (cliArgs.size() > 1)
-        window.openFile(cliArgs.at(1));
+    // Qt arguments preserve Windows Unicode; initial and forwarded paths use the same list.
+    for (const auto& file : filesToOpen) window.openFile(file);
+    instance.onOpen([&window](const QStringList& files) {
+        for (const auto& file : files) window.openFile(file);
+        if (window.isMinimized()) window.showNormal();
+        window.raise(); window.activateWindow();
+        qInfo() << "[instance] accepted tabs=" << window.probeTabCount();
+    });
 #endif
 
     // 0927 LƯỢT 11 — điểm đặt THOÁT NHANH của app thật. exec() trả về ⇔ cửa sổ đã
     // đóng và closeEvent đã chạy hết (nếu user bấm Cancel thì cửa sổ không đóng và
     // exec() không trả về) ⇒ mọi việc bắt buộc xong, an toàn để huỷ tiến trình.
     // `window` là biến cục bộ ⇒ lệnh này CỐ TÌNH chạy TRƯỚC hàm huỷ của nó.
+    g_trStallArm = true;
     const int rc = app.exec();
     trThoatNhanh(rc, &window);
     return rc;

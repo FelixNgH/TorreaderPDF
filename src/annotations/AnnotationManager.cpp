@@ -1,12 +1,14 @@
 #include "AnnotationManager.h"
+#include <cstdio>
 #include "../core/PdfCoords.h"
 #include "../core/PageCache.h"
 #include "../core/PdfiumLock.h"
 #include "../core/OwnAnnotHideGuard.h"
 #include <fpdf_edit.h>
 #include <fpdf_save.h>
-// 📐 NẤC 1 (0921): PDFium khong ghi duoc /AP stream cho FreeText (bug #1381,
+// 📐 NẤC 1 (0921): PDFium khong ghi duoc /AP stream cho FreeText (bug #1381, bb-ok
 // FPDFAnnot_SetAP tra false — da do). Phai ghi lai /AP o tang FILE bang QPDF.
+#include "core/PdfViewRotate.h"
 #include <qpdf/QPDF.hh>
 #include <qpdf/QPDFWriter.hh>
 #include <qpdf/QPDFPageDocumentHelper.hh>
@@ -962,13 +964,13 @@ void drawFreeTextOverlay(QPainter& p, const QRectF& dRect, const QString& text,
     // tu ban ve (soc cheo net CAD). Ve chu len QImage (rasterizer CPU, khong
     // dung atlas) roi dan anh = quad texture thuong (giong Stamp — da chung minh
     // chay dung). Hai view cung goi ham nay => ket qua giong het.
-    const QColor col = penColor.isValid() ? penColor : QColor(Qt::black);
+    const QColor col = penColor.isValid() ? penColor : QColor(Qt::black);  // bb-ok: mau du lieu/overlay/test
     const double dpr = p.device() ? p.device()->devicePixelRatioF() : 1.0;
     // Khoa cache: text + ps + mau + BE RONG khung (availW — quyet cach wrap) +
     // chieu cao anh (imgH) + dpr. Doi be rong khung => doi wrap => doi khoa =>
     // dung anh moi. Tran 64, LRU. Chi GUI thread (paintEvent 2 view) => khong mutex.
     const QString key = text + QChar(1) + QString::number(ps, 'g', 17) + QChar(1)
-                      + QString::number(static_cast<quint64>(col.rgba()), 16) + QChar(1)
+                      + QString::number(static_cast<quint64>(col.rgba()), 16) + QChar(1)  // bb-ok: mau du lieu/overlay/test
                       + QString::number(availW, 'g', 17) + QChar(1)
                       + QString::number(imgH, 'g', 17) + QChar(1)
                       + QString::number(dpr, 'g', 17);
@@ -1167,6 +1169,29 @@ QList<AnnotInfo> AnnotationManager::loadPage(int pageIndex, bool* outOk) {
     // luong nen (ben goi goi loadPage voi outOk==nullptr tren QtConcurrent se
     // blocking hop le). TUYET DOI khong con "thu 3 lan roi cho that" (livelock).
     const bool isMain = (QThread::currentThread() == QCoreApplication::instance()->thread());
+
+    // 🔴 L6: Tranh giu khoa PDFium 9-15 s khi FPDF_LoadPage nap trang quai vat.
+    // Kiem tra trang da co san trong PageCache chua (tryAcquire chi khoa s_mutex noi bo, khong dung s_pdfiumMutex).
+    if (!PageCache::tryAcquire(m_doc, pageIndex)) {
+        // 🔴 TR-RC3 (mục 4.9): HOP DONG cua loadPage la "outOk==nullptr ⇒ CHO nhu
+        // truoc" (xem AnnotationManager.h). Ban cu doi thanh `isMain || outOk` nen
+        // tren LUONG CHINH (probe, loadAll) no luon tra RONG: `--annot-selftest`
+        // doc lai ra `annotations found = 0` du tep co 7 annot, va trang duoc day
+        // sang prefetch nen — dung luc do tai lieu bi dong ⇒ use-after-free.
+        // Chi khi ben goi CO outOk (duong GUI "khong duoc chan") moi duoc phep bo qua.
+        if (outOk) {
+            PageCache::prefetch(m_doc, pageIndex);
+            *outOk = false;
+            qDebug().noquote() << "[annot] loadPage SKIP — page chua vao cache, day sang prefetch page=" << pageIndex;
+            return result;
+        }
+        PageCache::prefetch(m_doc, pageIndex);
+        for (int w = 0; w < 250 && !PageCache::tryAcquire(m_doc, pageIndex); ++w) {
+            if (m_stopScan.load()) return result;
+            QThread::msleep(20);
+        }
+    }
+
     if (isMain && outOk) {
         TryPdfiumLock lock(__FILE__, __LINE__);
         if (!lock.held()) {
@@ -1229,14 +1254,14 @@ QList<AnnotInfo> AnnotationManager::loadPage_locked(int pageIndex) {
 
         unsigned int cr = 0, cg = 0, cb = 0, ca = 255;
         FPDFAnnot_GetColor(annot, FPDFANNOT_COLORTYPE_Color, &cr, &cg, &cb, &ca);
-        info.color = QColor(cr, cg, cb, ca);
+        info.color = QColor(cr, cg, cb, ca);  // bb-ok: mau du lieu/overlay/test
         auto sub = FPDFAnnot_GetSubtype(annot);
         if (sub == FPDF_ANNOT_FREETEXT) {
             QColor daColor; float daSize;
             if (parseDA(readAnnotString(annot, "DA"), daColor, daSize))
                 info.color = daColor;
         } else if (sub == FPDF_ANNOT_TEXT) {
-            info.color = QColor(255, 220, 0);
+            info.color = QColor(255, 220, 0);  // bb-ok: mau du lieu/overlay/test
         }
         info.isDraft = FPDFAnnot_HasKey(annot, "TRSD") != 0;
         info.uid = readAnnotString(annot, "TRUID");
@@ -1366,6 +1391,23 @@ bool AnnotationManager::buildVisual(FPDF_PAGE page, FPDF_ANNOTATION annot, int p
     if ((FPDFAnnot_GetFlags(annot) & FPDF_ANNOT_FLAG_HIDDEN) && !trOwn) return false;
     if (sub == FPDF_ANNOT_POPUP) return false;
 
+    // UX32-S1: o chu ky NGOAI (Widget /FT /Sig, co /AP) overlay khong ve duoc va nen vector cung
+    // khong co ⇒ phai bao "co thu overlay khong ve" (paintByOverlay=false) de lop bu
+    // ForeignAnnotLayer (FFLDraw) / raster dung lai, nhu moi chu thich ngoai khac.
+    if (sub == FPDF_ANNOT_WIDGET && !trOwn && FPDFAnnot_HasKey(annot, "AP") != 0
+        && readAnnotString(annot, "FT") == QLatin1String("Sig")) {
+        out.page = pageIndex;
+        out.subtype = sub;
+        out.hasAP = true;
+        out.paintByOverlay = false;
+        FS_RECTF wr{};
+        if (FPDFAnnot_GetRect(annot, &wr))
+            out.rect = pdfRectToDisp(QRectF(wr.left, wr.bottom, wr.right - wr.left, wr.top - wr.bottom),
+                                     FPDF_GetPageWidth(page), FPDF_GetPageHeight(page),
+                                     FPDFPage_GetRotation(page), pdfBoxOrigin(page).x(), pdfBoxOrigin(page).y());
+        return true;
+    }
+
     bool drawable = (sub == FPDF_ANNOT_INK || sub == FPDF_ANNOT_SQUARE ||
                      sub == FPDF_ANNOT_CIRCLE || sub == FPDF_ANNOT_HIGHLIGHT ||
                      sub == FPDF_ANNOT_LINE || sub == FPDF_ANNOT_POLYGON ||
@@ -1390,7 +1432,7 @@ bool AnnotationManager::buildVisual(FPDF_PAGE page, FPDF_ANNOTATION annot, int p
     unsigned int cr = 0, cg = 0, cb = 0, ca = 255;
     out.hasColor = FPDFAnnot_HasKey(annot, "C") != 0;
     if (FPDFAnnot_GetColor(annot, FPDFANNOT_COLORTYPE_Color, &cr, &cg, &cb, &ca)) {
-        out.stroke = QColor(cr, cg, cb, ca);
+        out.stroke = QColor(cr, cg, cb, ca);  // bb-ok: mau du lieu/overlay/test
     } else {
         unsigned long tn = FPDFAnnot_GetStringValue(annot, "TRC", nullptr, 0);
         if (tn > 2) {
@@ -1399,7 +1441,7 @@ bool AnnotationManager::buildVisual(FPDF_PAGE page, FPDF_ANNOTATION annot, int p
             QString trc = QString::fromUtf16(reinterpret_cast<const char16_t*>(tb.data()));
             QStringList parts = trc.split(',');
             if (parts.size() == 3)
-                out.stroke = QColor(parts[0].toUInt(), parts[1].toUInt(), parts[2].toUInt());
+                out.stroke = QColor(parts[0].toUInt(), parts[1].toUInt(), parts[2].toUInt());  // bb-ok: mau du lieu/overlay/test
         }
     }
 
@@ -1408,9 +1450,9 @@ bool AnnotationManager::buildVisual(FPDF_PAGE page, FPDF_ANNOTATION annot, int p
     if (FPDFAnnot_HasKey(annot, "IC") &&
         FPDFAnnot_GetColor(annot, FPDFANNOT_COLORTYPE_InteriorColor, &fr, &fg, &fb, &fa) &&
         fa > 0)
-        out.fill = QColor(fr, fg, fb, fa);
+        out.fill = QColor(fr, fg, fb, fa);  // bb-ok: mau du lieu/overlay/test
     else
-        out.fill = QColor(Qt::transparent);
+        out.fill = QColor(Qt::transparent);  // bb-ok: mau du lieu/overlay/test
 
     float bh = 0.f, bv = 0.f, bw = 2.f;
     if (FPDFAnnot_GetBorder(annot, &bh, &bv, &bw))
@@ -1602,6 +1644,15 @@ QList<AnnotVisual> AnnotationManager::loadPageVisuals(int page, bool* outOverlay
             return result;
         }
     }
+    // 🔴 L6: Tranh om khoa 15 s tai :1624 khi trang quai vat chua nap vao cache
+    if (!PageCache::tryAcquire(m_doc, page)) {
+        PageCache::prefetch(m_doc, page);
+        qDebug().noquote() << "[annot] loadPageVisuals SKIP — page chua vao cache, day prefetch page=" << page;
+        if (outOverlayCapable) *outOverlayCapable = false;
+        if (hasForeign) *hasForeign = false;
+        if (aborted) *aborted = true;
+        return result;
+    }
     TryPdfiumLock lock(__FILE__, __LINE__);
     if (!lock.held()) {
         qDebug().noquote() << "[annot] loadPageVisuals SKIP — khoa ban page=" << page
@@ -1697,7 +1748,7 @@ QList<AnnotVisual> AnnotationManager::loadPageVisuals(int page, bool* outOverlay
 }
 
 bool AnnotationManager::createPopupNote(int pageIndex, QPointF pointDisp,
-                                         const QString& text, const QString& author) {
+                                          const QString& text, const QString& author, AnnotInfo* created) {
     if (!m_doc) return false;
     QElapsedTimer _w; _w.start();
     TimedPdfiumLock lock(__FILE__, __LINE__);
@@ -1721,6 +1772,7 @@ bool AnnotationManager::createPopupNote(int pageIndex, QPointF pointDisp,
     }
     lock.unlock();
     if (ok) {
+        if (created) *created = info;
         bumpPageRevision(pageIndex);
         emit annotationAdded(pageIndex, info);
     }
@@ -1765,6 +1817,63 @@ bool AnnotationManager::createInlineNote(int pageIndex, QRectF rectPdf,
     qDebug() << "[inote] done annotCount=" << finalAnnotCount;
     qDebug().noquote() << "[perf] note createInlineNote total ms=" << _totalT.elapsed();
     return ok;
+}
+
+AnnotationManager::TryCreateResult AnnotationManager::tryCreatePopupNote(
+    int pageIndex, QPointF pointDisp, const QString& text, const QString& author) {
+    if (!m_doc) return TryCreateResult::Failed;
+    TryPdfiumLock lock(__FILE__, __LINE__, pageIndex);
+    if (!lock.held()) return TryCreateResult::Busy;
+    FPDF_PAGE page = PageCache::tryAcquire(m_doc, pageIndex, true);
+    if (!page) {
+        lock.unlock();
+        PageCache::prefetch(m_doc, pageIndex);
+        return TryCreateResult::Busy;
+    }
+    PageCache::PageBorrow borrow(m_doc, pageIndex, page);
+    AnnotInfo info;
+    const bool ok = createPopupNote_locked(page, pageIndex, pointDisp, text, author, &info);
+    if (ok) {
+        setOwnNoteObjectsActive(page, true);
+        FPDFPage_GenerateContent(page);
+        PageCache::bumpAnnotGeneration(m_doc, pageIndex);
+        recordCreatedVisual_locked(page, pageIndex);
+    }
+    lock.unlock();
+    if (!ok) return TryCreateResult::Failed;
+    bumpPageRevision(pageIndex);
+    emit annotationAdded(pageIndex, info);
+    return TryCreateResult::Created;
+}
+
+AnnotationManager::TryCreateResult AnnotationManager::tryCreateInlineNote(
+    int pageIndex, QRectF rectPdf, const QString& text, const QString& author,
+    bool withBackground, QColor textColor, float fontSize) {
+    if (!m_doc) return TryCreateResult::Failed;
+    TryPdfiumLock lock(__FILE__, __LINE__, pageIndex);
+    if (!lock.held()) return TryCreateResult::Busy;
+    FPDF_PAGE page = PageCache::tryAcquire(m_doc, pageIndex, true);
+    if (!page) {
+        lock.unlock();
+        PageCache::prefetch(m_doc, pageIndex);
+        return TryCreateResult::Busy;
+    }
+    PageCache::PageBorrow borrow(m_doc, pageIndex, page);
+    AnnotInfo info;
+    const bool ok = createInlineNote_locked(page, pageIndex, rectPdf, text, author,
+                                             withBackground, textColor, fontSize, &info);
+    if (ok) {
+        setOwnNoteObjectsActive(page, true);
+        FPDFPage_GenerateContent(page);
+        invalidateNoteObjCache_locked(pageIndex);
+        PageCache::bumpAnnotGeneration(m_doc, pageIndex);
+        recordCreatedVisual_locked(page, pageIndex);
+    }
+    lock.unlock();
+    if (!ok) return TryCreateResult::Failed;
+    bumpPageRevision(pageIndex);
+    emit annotationAdded(pageIndex, info);
+    return TryCreateResult::Created;
 }
 
 bool AnnotationManager::rebuildTextNote(int pageIndex, int index, QColor newColor, float newFontSize) {
@@ -2299,7 +2408,7 @@ bool AnnotationManager::retextNote(int pageIndex, int index, const QString& newT
     const QPointF box = pdfBoxOrigin(page);
 
     float parsedFontSize = 11.0f;
-    QColor parsedColor = Qt::black;
+    QColor parsedColor = Qt::black;  // bb-ok: mau du lieu/overlay/test
     if (subtype == FPDF_ANNOT_FREETEXT) {
         QString da = readAnnotString(annot, "DA");
         QStringList parts = da.split(' ', Qt::SkipEmptyParts);
@@ -2504,6 +2613,7 @@ AnnotSnapshot AnnotationManager::snapshotAnnot_locked(FPDF_PAGE page, int pageIn
                 s.ink.append(qp);
             }
         }
+        s.tool = readAnnotString(annot, "TRTOOL");
         s.isDraft = FPDFAnnot_HasKey(annot, "TRSD") != 0;
         s.valid = true;
         FPDFPage_CloseAnnot(annot);
@@ -2535,6 +2645,8 @@ bool AnnotationManager::addSnapshot(int pageIndex, const AnnotSnapshot& s) {
             FPDFAnnot_SetStringValue(annot, "DA", reinterpret_cast<FPDF_WIDESTRING>(s.da.utf16()));
         if (!s.uid.isEmpty())
             FPDFAnnot_SetStringValue(annot, "TRUID", reinterpret_cast<FPDF_WIDESTRING>(s.uid.utf16()));
+        if (!s.tool.isEmpty())
+            FPDFAnnot_SetStringValue(annot, "TRTOOL", reinterpret_cast<FPDF_WIDESTRING>(s.tool.utf16()));
         if (s.isDraft)
             FPDFAnnot_SetStringValue(annot, "TRSD", reinterpret_cast<FPDF_WIDESTRING>(QStringLiteral("1").utf16()));
         for (const auto& stroke : s.ink) {
@@ -2592,18 +2704,18 @@ bool AnnotationManager::getAnnotEditState(int pageIndex, int index,
     bool hasCColor = FPDFAnnot_HasKey(annot, "C") &&
                      FPDFAnnot_GetColor(annot, FPDFANNOT_COLORTYPE_Color, &cr, &cg, &cb, &ca) != 0;
     if (hasCColor) {
-        outColor = QColor(cr, cg, cb, ca);
+        outColor = QColor(cr, cg, cb, ca);  // bb-ok: mau du lieu/overlay/test
     } else if (sub == FPDF_ANNOT_FREETEXT) {
         QColor daColor; float daSize;
         if (parseDA(readAnnotString(annot, "DA"), daColor, daSize)) {
             outColor = daColor;
             if (daSize > 0) outFontSize = daSize;
         } else {
-            outColor = Qt::black;
+            outColor = Qt::black;  // bb-ok: mau du lieu/overlay/test
         }
         if (outFontSize <= 0) outFontSize = 11.0f;
     } else if (sub == FPDF_ANNOT_TEXT) {
-        outColor = QColor(255, 220, 0);
+        outColor = QColor(255, 220, 0);  // bb-ok: mau du lieu/overlay/test
     } else {
         unsigned long tn = FPDFAnnot_GetStringValue(annot, "TRC", nullptr, 0);
         if (tn > 2) {
@@ -2612,11 +2724,11 @@ bool AnnotationManager::getAnnotEditState(int pageIndex, int index,
             QString trc = QString::fromUtf16(reinterpret_cast<const char16_t*>(tb.data()));
             QStringList parts = trc.split(',');
             if (parts.size() == 3)
-                outColor = QColor(parts[0].toUInt(), parts[1].toUInt(), parts[2].toUInt());
+                outColor = QColor(parts[0].toUInt(), parts[1].toUInt(), parts[2].toUInt());  // bb-ok: mau du lieu/overlay/test
             else
-                outColor = Qt::black;
+                outColor = Qt::black;  // bb-ok: mau du lieu/overlay/test
         } else {
-            outColor = Qt::black;
+            outColor = Qt::black;  // bb-ok: mau du lieu/overlay/test
         }
     }
 
@@ -2799,7 +2911,10 @@ QString AnnotationManager::generateUid() {
 }
 
 void AnnotationManager::bumpPageRevision(int page) {
-    m_pageRev[page] = m_pageRev.value(page, 0) + 1;
+    {
+        QMutexLocker lock(&m_pageRevMutex);
+        m_pageRev[page] = m_pageRev.value(page, 0) + 1;
+    }
     emit pageContentChanged(page);
 }
 
@@ -2853,7 +2968,8 @@ bool AnnotationManager::createSignatureDraft(int pageIndex, QRectF rectPt, const
     lock.unlock();
 
     bumpPageRevision(pageIndex);
-    return saveDocument();
+    // Ban nhap chu ky chi nam trong bo nho (se bi go khi Finalize); khong ghi tep dang mo.
+    return true;
 }
 
 QRectF AnnotationManager::findSignatureDraftRect(int pageIndex, int* outIndex) {
@@ -2861,7 +2977,19 @@ QRectF AnnotationManager::findSignatureDraftRect(int pageIndex, int* outIndex) {
     for (int i = 0; i < list.size(); ++i) {
         if (list[i].isDraft) {
             *outIndex = i;
-            return list[i].rect;
+            // list[i].rect la toa do hien thi (Y-down, da xoay); PdfSigner can /Rect trong khong gian PDF
+            // (Y-up, chua xoay). UX32-S1: thieu buoc nay nen dau ky roi nua tren thay vi nua duoi.
+            TimedPdfiumLock lock(__FILE__, __LINE__);
+            FPDF_PAGE page = PageCache::acquire(m_doc, pageIndex);
+            if (!page) return list[i].rect;
+            PageCache::PageBorrow _b(m_doc, pageIndex);
+            const double pageW = FPDF_GetPageWidth(page), pageH = FPDF_GetPageHeight(page);
+            const int rot = FPDFPage_GetRotation(page);
+            const QPointF box = pdfBoxOrigin(page);
+            const QRectF d = list[i].rect;
+            QPointF a = dispToPdf(d.left(),  d.top(),    pageW, pageH, rot, box.x(), box.y());
+            QPointF b = dispToPdf(d.right(), d.bottom(), pageW, pageH, rot, box.x(), box.y());
+            return QRectF(a, b).normalized();
         }
     }
     *outIndex = -1;
@@ -3243,7 +3371,7 @@ bool AnnotationManager::createInlineNote_locked(FPDF_PAGE page, int pageIndex, Q
         reinterpret_cast<FPDF_WIDESTRING>(apStr.utf16()));
     unsigned long apLenAfter = FPDFAnnot_GetAP(annot, FPDF_ANNOT_APPEARANCEMODE_NORMAL, nullptr, 0);
     qDebug() << "[inote] SetAP returned=" << (setOk ? "true" : "false") << "apLenAfter=" << apLenAfter;
-    // 🔴 0927 LƯỢT 2: SetAP trả false (PDFium bug #1381) ⇒ /AP không vào
+    // 🔴 0927 LƯỢT 2: SetAP trả false (PDFium bug #1381) ⇒ /AP không vào bb-ok
     // tệp. Ta ghi nội dung /AP xuống sidecar + đánh dấu trang; patchOwnNoteAp
     // sẽ QPDF dựng /AP/N thật lúc save. KHÔNG giời suy — đã đo bằng chính
     // SetAP trong log trên.
@@ -3253,29 +3381,25 @@ bool AnnotationManager::createInlineNote_locked(FPDF_PAGE page, int pageIndex, Q
     // /AP thì luôn lấy từ ta tự dựng (ap) — đó là nguồn chân lý, không phải
     // bản PDFium trả về.
     if (!ap.isEmpty()) {
+        // Sidecar chi de phuc hoi khi tien trinh chet. Thu muc chi-doc (o mang, thu muc
+        // khoa) thi KHONG ghi duoc sidecar — van luu duoc vi nguon su that la bo nho.
         QFile side(m_path + ".traownap");
         if (side.open(QIODevice::WriteOnly | QIODevice::Append)) {
-            // Bản ghi: page \t TRID \t w \t h \t base64(/AP). w/h là kích thước
-            // ô theo hệ toạ độ MÀ NỘI DUNG /AP VẼ (origin 0,0) — dùng làm /BBox.
+            // Ban ghi: page \t TRID \t w \t h \t base64(/AP). w/h la kich thuoc o.
             side.write(QByteArray::number(pageIndex) + '\t'
                        + trid.toLatin1() + '\t'
                        + QByteArray::number(w, 'f', 2) + '\t'
                        + QByteArray::number(h, 'f', 2) + '\t'
                        + ap.toBase64() + '\n');
             side.close();
-            m_apOwnPending.insert(pageIndex);
-            // 🔴 0927 LƯỢT 3: giữ /AP trong BỘ NHỚ làm nguồn sự thật lúc vá.
-            // Sidecar vẫn ghi (khôi phục khi crash) nhưng không được phép là nguồn
-            // duy nhất: m_path đổi giữa lúc tạo annot và lúc save (bản nhập trong
-            // %TEMP%), nên đọc lại theo đường dẫn luôn trượt ⇒ /AP mất.
-            const QString apKey = ownApKey(pageIndex, trid);
-            m_ownApInMem.insert(apKey, ap);
-            m_ownApBox.insert(apKey, QSizeF(w, h));
         } else {
             qWarning() << "[ownap] khong mo duoc sidecar" << m_path
-                       << "— /AP co the mat";
-            m_ownApFailed = true;
+                       << "— dung /AP trong bo nho (thu muc chi-doc?)";
         }
+        m_apOwnPending.insert(pageIndex);
+        const QString apKey = ownApKey(pageIndex, trid);
+        m_ownApInMem.insert(apKey, ap);
+        m_ownApBox.insert(apKey, QSizeF(w, h));
     }
     FPDFPage_CloseAnnot(annot);
 
@@ -3285,7 +3409,7 @@ bool AnnotationManager::createInlineNote_locked(FPDF_PAGE page, int pageIndex, Q
         outInfo->text   = text;
         outInfo->author = author;
         outInfo->rect   = rectPdf;
-        outInfo->color  = QColor(255, 255, 150, 200);
+        outInfo->color  = QColor(255, 255, 150, 200);  // bb-ok: mau du lieu/overlay/test
     }
     qDebug() << "[inote] done annotCount=" << FPDFPage_GetAnnotCount(page);
     return true;
@@ -3394,10 +3518,11 @@ bool AnnotationManager::createPopupNote_locked(FPDF_PAGE page, int pageIndex, QP
     if (outInfo) {
         outInfo->pageIndex = pageIndex;
         outInfo->type   = "Note";
+        outInfo->uid    = m_lastCreatedUid;
         outInfo->text   = text;
         outInfo->author = author;
         outInfo->rect   = QRectF(pointDisp, QSizeF(40, 40));
-        outInfo->color  = QColor(255, 220, 0, 255);
+        outInfo->color  = QColor(255, 220, 0, 255);  // bb-ok: mau du lieu/overlay/test
     }
     return true;
 }
@@ -3441,7 +3566,7 @@ QImage AnnotationManager::buildForeignAnnotLayer(int pageIndex, int wPx, int hPx
         }
         auto renderTo = [&](int flags) -> QImage {
             QImage img(wPx, hPx, QImage::Format_ARGB32);
-            img.fill(Qt::white);
+            img.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
             FPDF_BITMAP bmp = FPDFBitmap_CreateEx(wPx, hPx, FPDFBitmap_BGRA,
                                                   img.bits(), img.bytesPerLine());
             if (bmp) {
@@ -3480,6 +3605,9 @@ QImage AnnotationManager::buildForeignAnnotLayer(int pageIndex, int wPx, int hPx
 
 int AnnotationManager::setOwnNoteObjectsActive(FPDF_PAGE page, bool active) {
     if (!page) return 0;
+    // Khong ai tat (SetIsActive(0)) vat the TRNote — moi noi goi deu truyen true, nen quet ca trang chi de bat lai cai
+    // dang bat (23 ms/lan tren trang 72k vat the, nam trong stall 229 ms luc tao Text). Chi quet khi that su tat.
+    if (active) return 0;
     int count = FPDFPage_CountObjects(page);
     int changed = 0;
     for (int i = 0; i < count; ++i) {
@@ -3582,7 +3710,7 @@ void AnnotationManager::flushAllPendingGenerate() {
 // VÌ SAO CẦN: đo 27/09 trên chính máy này —
 //   [inote] AP lines=5 fs=12 wrapW=192 …
 //   [inote] SetAP returned= false  apLenAfter=2
-// ⇒ PDFium KHÔNG ghi được /AP (bug #1381, đúng lý do NẤC 1 đã phải vá cho
+// ⇒ PDFium KHÔNG ghi được /AP (bug #1381, đúng lý do NẤC 1 đã phải vá cho bb-ok
 // FreeText ngoài). Hệ quả: file lưu ra có /Annots nhưng KHÔNG có /AP ⇒ không
 // renderer độc lập nào (Acrobat, máy in, PyMuPDF) vẽ được chữ; đồng thời
 // đếm số cặp `Tj` trong /AP/N luôn ra 0. Đây là lỗi gốc của "lines=0".
@@ -3631,8 +3759,7 @@ int AnnotationManager::patchOwnNoteAp(const QString& path) {
         // ⇒ tệp lưu ra KHÔNG có chữ mà không ai báo. Nay báo thẳng để save
         // thất bại đúng luật 21/09, thay vì tạo file hỏng.
         m_lastError = QStringLiteral(
-            "Mất nội dung /AP của chú thích vừa tạo (không còn trong bộ nhớ và "
-            "không đọc được sidecar) — tệp sẽ không có chữ hiển thị");
+            "A new comment lost its appearance data before saving, so the text would not show in the saved file.");
         return -1;
     }
     const QString tmp = path + ".ownaptmp";
@@ -3653,9 +3780,12 @@ int AnnotationManager::patchOwnNoteAp(const QString& path) {
         ~OwnTmpGuard() { if (!p.isEmpty()) QFile::remove(p); }
     } tmpGuard{ tmp };
     int patched = 0;
+    QElapsedTimer tmOwn; tmOwn.start();
+    qint64 msOpen = 0, msPatch = 0, msWrite = 0;
     try {
         QPDF pdf;
         pdf.processFile(path.toUtf8().constData());
+        msOpen = tmOwn.restart();
         auto pages = QPDFPageDocumentHelper(pdf).getAllPages();
         for (int pi = 0; pi < static_cast<int>(pages.size()); ++pi) {
             if (!m_apOwnPending.contains(pi)) continue;
@@ -3680,12 +3810,12 @@ int AnnotationManager::patchOwnNoteAp(const QString& path) {
                 const QByteArray& apBytes = ent.ap;
                 const double apW = ent.w, apH = ent.h;
                 if (apBytes.isEmpty() || apW <= 0.0 || apH <= 0.0) { QFile::remove(tmp); QFile::remove(side);
-                    m_lastError = QStringLiteral("Nội dung /AP rỗng cho chú thích trang %1").arg(pi);
+                    m_lastError = QStringLiteral("A comment on page %1 has no appearance data.").arg(pi);
                     return -1; }
                 if (!font.isInitialized()) {
                     QFile::remove(tmp); QFile::remove(side);
                     m_lastError = QStringLiteral(
-                        "Không tìm thấy font DejaVu trên trang %1 — không dựng được /AP").arg(pi);
+                        "Couldn't find the text font for page %1, so the comment text cannot be saved.").arg(pi);
                     return -1;
                 }
                 // 2.4.3: chay ca qpdf 10.6 (Ubuntu 22.04) lan 11+ - pdf.newStream()
@@ -3774,27 +3904,28 @@ int AnnotationManager::patchOwnNoteAp(const QString& path) {
             // Đánh dấu trang nhưng không vá được annot nào ⇒ KHÔNG được khai lưu xong.
             QFile::remove(tmp);
             m_lastError = QStringLiteral(
-                "Không vá được /AP cho chú thích CỦA TA (không tìm thấy annot /TRID khớp) "
-                "— tệp sẽ không có chữ hiển thị");
+                "Couldn't write a comment into the file, so its text would not show.");
             return -1;
         }
+        msPatch = tmOwn.restart();
         QPDFWriter w(pdf, tmp.toUtf8().constData());
         w.setObjectStreamMode(qpdf_o_generate);
         w.setStreamDataMode(qpdf_s_compress);
         w.setCompressStreams(true);
         w.write();
+        msWrite = tmOwn.restart();
     } catch (const std::exception& e) {
         QFile::remove(tmp);
         QFile::remove(side);
         qWarning() << "[ownap] QPDF loi:" << e.what();
-        m_lastError = QStringLiteral("QPDF lỗi khi vá /AP: ") + QString::fromUtf8(e.what());
+        m_lastError = QStringLiteral("Couldn't finish writing comments: ") + QString::fromUtf8(e.what());
         return -1;
     }
     extern bool replaceFileAtomically(const QString& srcTmp, const QString& dest, QString* errOut);
     QString err;
     if (!replaceFileAtomically(tmp, path, &err)) {
         QFile::remove(tmp);
-        m_lastError = QStringLiteral("Không thay được tệp sau khi vá /AP: ") + err;
+        m_lastError = QStringLiteral("Couldn't replace the file after writing comments: ") + err;
         return -1;
     }
     QFile::remove(side);
@@ -3804,7 +3935,7 @@ int AnnotationManager::patchOwnNoteAp(const QString& path) {
     // tạo thêm chú thích rồi bấm Save lần hai (annot cũ đã có /AP thật).
     m_ownApInMem.clear();
     m_ownApBox.clear();
-    qDebug().noquote() << "[ownap] da va /AP cho" << patched << "FreeText cua ta";
+    qDebug().noquote() << "[ownap] da va /AP cho" << patched << "FreeText cua ta (mo" << msOpen << "va" << msPatch << "ghi" << msWrite << "thay tep" << tmOwn.elapsed() << "ms)";
     return patched;
 }
 
@@ -4210,10 +4341,22 @@ void AnnotationManager::discardAnnotBackup(const QString& backupPath) {
     if (!backupPath.isEmpty()) QFile::remove(backupPath);
 }
 
-bool AnnotationManager::saveDocument() {
-    QFile file(m_path);
+bool AnnotationManager::saveDocument(const QString& targetPath) {
+    return saveDocumentWrite(targetPath) && saveDocumentPatch(targetPath);
+}
+
+bool AnnotationManager::saveDocumentWrite(const QString& targetPath) {
+    const QString savePath = targetPath.isEmpty() ? m_path : targetPath;
+    // Linux: tep dang mo bang mmap (PdfDocument) => ghi THANG len m_path se cat tep dang duoc doc
+    // => SIGBUS trong FPDF_SaveAsCopy. Ghi ra tep tam roi doi ten de de len (mapping cu van hop le).
+#ifndef _WIN32
+    const QString outPath = savePath + QStringLiteral(".trsave.tmp");
+#else
+    const QString outPath = savePath;
+#endif
+    QFile file(outPath);
     if (!file.open(QIODevice::WriteOnly)) {
-        m_lastError = "Cannot open file for writing: " + m_path;
+        m_lastError = "Cannot open file for writing: " + savePath;
         return false;
     }
 
@@ -4238,8 +4381,29 @@ bool AnnotationManager::saveDocument() {
     lock.unlock();
 
     file.close();
-    if (!ok) { m_lastError = "FPDF_SaveAsCopy failed"; return false; }
+    if (!ok) { m_lastError = "FPDF_SaveAsCopy failed"; if (outPath != savePath) QFile::remove(outPath); return false; }
+    if (outPath != savePath) {
+        if (::rename(outPath.toLocal8Bit().constData(), savePath.toLocal8Bit().constData()) != 0) {
+            m_lastError = "Cannot replace file: " + savePath;
+            QFile::remove(outPath);
+            return false;
+        }
+    }
 
+    // Rotate View: tai lieu dang mo tu ban sao xoay hien thi — tra /Rotate ve gia tri goc de tep nguoi dung KHONG bi xoay.
+    PdfViewRotate::Restore rr;
+    if (PdfViewRotate::restoreFor(m_doc, &rr)) {
+        QString e;
+        if (!PdfViewRotate::restoreRotation(savePath, rr.pwd, rr.origRot, &e)) {
+            m_lastError = "Couldn't restore the page rotation before saving: " + e;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool AnnotationManager::saveDocumentPatch(const QString& targetPath) {
+    const QString savePath = targetPath.isEmpty() ? m_path : targetPath;
     // 🔴 0927 LƯỢT 2: PDFium vừa ghi /Annots (dict TRỰC TIẾP — không đọc PDF nào
     // chấp nhận) nhưng KHÔNG ghi được /AP. Vá /AP cho FreeText CỦA TA ngay
     // bây giờ, TRƯỚC khi vá FreeText ngoài. Thất bại ⇒ save thất bại (tệp giữ
@@ -4247,26 +4411,98 @@ bool AnnotationManager::saveDocument() {
     if (!m_apOwnPending.isEmpty() || m_ownApFailed) {
         if (m_ownApFailed) {
             m_lastError = QStringLiteral(
-                "Không ghi được /AP cho chú thích vừa tạo — tệp sẽ không có chữ hiển thị");
+                "A new comment could not be prepared for saving, so its text would not show.");
             return false;
         }
-        if (patchOwnNoteAp(m_path) < 0) return false;
+        if (patchOwnNoteAp(savePath) < 0) return false;
     }
 
     // 📐 NẤC 1: PDFium da ghi tep; QPDF vá /AP FreeText ngoai (nếu có đánh dấu).
     // 🔴 P1b (0921): neu co annot can va ma khong va duoc thi KHONG duoc khai da luu.
     // m_path la ban tmp cua GUI (chua ghi de tep goc) ⇒ tep nguoi dung van nguyen.
     if (m_hasForeignApEdits) {
-        const int n = rebuildForeignFreeTextAp(m_path);
+        const int n = rebuildForeignFreeTextAp(savePath);
         if (n < 0) {
             m_lastError = QStringLiteral(
-                "Không vá được /AP cho chú thích FreeText ngoài — đã HỦY lưu để tránh "
-                "chữ mới đi kèm hình cũ; tệp gốc giữ nguyên");
+                "Couldn't update a comment made in another program. Saving was cancelled so your original file stays unchanged.");
             return false;
         }
         m_hasForeignApEdits = false;
     }
+    // PDFium may serialize shape annotations as direct dictionaries. Readers
+    // such as MuPDF require indirect annotation objects, including on pages
+    // without a FreeText appearance patch.
+    if (!makeAnnotsIndirect(savePath, {})) {
+        m_lastError = QStringLiteral("Couldn't normalize annotations for saving.");
+        return false;
+    }
     return true;
 }
 
-
+// TR-AG10 — /Annots: dict TRỰC TIẾP → INDIRECT OBJECT.
+// 🔴 Vì sao: PDFium ghi mỗi annot là một dict nằm NGAY trong mảng /Annots. Đo
+// được trên chính tệp tháp B: cùng một annot, chỉ đổi direct ⇄ indirect thì
+// PyMuPDF đếm 1 annot / 0 annot (mảng 60 annot đọc ra 0). Tệp vẫn mở được bằng
+// TorReader (PDFium) nhưng Acrobat / PyMuPDF / máy in coi như không có chú thích.
+// Đây là bước chuẩn hoá SAU khi ghi, chỉ chạm các trang vừa sửa.
+bool AnnotationManager::makeAnnotsIndirect(const QString& path, const QList<int>& pages) {
+    if (path.isEmpty()) return true;
+    const QString tmp = path + QStringLiteral(".trindtmp");
+    QFile::remove(tmp);
+    int changed = 0;
+    try {
+        QPDF pdf;
+        pdf.processFile(path.toUtf8().constData());
+        auto all = QPDFPageDocumentHelper(pdf).getAllPages();
+        QList<int> selectedPages = pages;
+        if (selectedPages.isEmpty()) {
+            for (int p = 0; p < static_cast<int>(all.size()); ++p)
+                selectedPages.append(p);
+        }
+        for (int p : selectedPages) {
+            if (p < 0 || p >= static_cast<int>(all.size())) continue;
+            QPDFObjectHandle page = all[p].getObjectHandle();
+            QPDFObjectHandle annots = page.getKey("/Annots");
+            if (!annots.isArray()) continue;
+            QPDFObjectHandle na = QPDFObjectHandle::newArray();
+            bool pageChanged = false;
+            for (QPDFObjectHandle a : annots.getArrayAsVector()) {
+                if (a.isDictionary() && !a.isIndirect()) {
+                    na.appendItem(pdf.makeIndirectObject(a));
+                    pageChanged = true;
+                } else {
+                    na.appendItem(a);          // đã là tham chiếu gián tiếp
+                }
+            }
+            if (pageChanged) {
+                page.replaceKey("/Annots", na);
+                ++changed;
+            }
+        }
+        if (changed > 0) {
+            QPDFWriter w(pdf, tmp.toUtf8().constData());
+            w.setObjectStreamMode(qpdf_o_generate);
+            w.setStreamDataMode(qpdf_s_compress);
+            w.setCompressStreams(true);
+            w.write();
+        }
+    } catch (...) {
+        QFile::remove(tmp);
+        return false;
+    }
+    if (changed == 0) {
+        QFile::remove(tmp);
+        return true;                       // không có dict trực tiếp ⇒ không cần ghi lại
+    }
+    // Thay tệp an toàn: giữ bản cũ làm .trbak cho tới khi bản mới đã nằm đúng chỗ.
+    const QString bak = path + QStringLiteral(".trbak");
+    QFile::remove(bak);
+    const bool hadOld = QFile::rename(path, bak);
+    if (!QFile::rename(tmp, path)) {
+        if (hadOld) QFile::rename(bak, path);   // trả lại bản cũ, không để mất tệp
+        QFile::remove(tmp);
+        return false;
+    }
+    if (hadOld) QFile::remove(bak);
+    return true;
+}

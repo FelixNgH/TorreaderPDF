@@ -7,6 +7,7 @@
 #include <fpdf_edit.h>
 #include <QtConcurrent>
 #include <QElapsedTimer>
+#include <QThread>
 #include <QByteArray>
 
 extern QMutex s_pdfiumMutex;
@@ -136,6 +137,10 @@ void PdfLinks::requestPage(FPDF_DOCUMENT doc, int pageIndex) {
     QtConcurrent::run([task = std::move(task), doc, pageIndex, k, ep] {
         QVector<PdfLink> links;
         PdfLinks::PageInfo info;
+        // 1028 (6.5): tai lieu lon dang cho khung dau & trang chua o dem -> de luong ve nap trang (6 s), khong
+        // phai luong link giu khoa PDFium them mot lan nap. Het cua so (khung dau / 25 s) thi chay nhu cu.
+        for (int w = 0; w < 1250 && !task.cancelled() && PageCache::bigOpenPending() && !PageCache::tryAcquire(doc, pageIndex); ++w)
+            QThread::msleep(20);
         {
             // Giu s_pdfiumMutex de doc->close() (cung giu mutex nay) khong the
             // giai phong doc trong luc LoadPage.

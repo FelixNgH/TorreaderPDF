@@ -1,4 +1,5 @@
 #include "UpdateBanner.h"
+#include "BrandTheme.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -17,7 +18,7 @@ UpdateBanner::UpdateBanner(QWidget* parent) : QFrame(parent) {
     auto* shadow = new QGraphicsDropShadowEffect(this);
     shadow->setBlurRadius(24);
     shadow->setOffset(0, 4);
-    shadow->setColor(QColor(0, 0, 0, 60));
+    shadow->setColor(QColor(0, 0, 0, 60)); // bb-ok: bong do (mau hieu ung, khong phai mau giao dien)
     setGraphicsEffect(shadow);
 
     auto* root = new QVBoxLayout(this);
@@ -104,33 +105,26 @@ void UpdateBanner::showUpdate(const QString& version, const QString& title,
 }
 
 void UpdateBanner::applyTheme(bool dark) {
-    if (dark) {
-        setStyleSheet(
-            "QFrame#updateCard  { background:#1E293B; border:1px solid #334155;"
-            "                     border-radius:12px; }"
-            "QLabel#updateTitle { color:#F1F5F9; }"
-            "QLabel#updateMsg   { color:#94A3B8; }"
-            "QLabel#updateBody { color:#94A3B8; font-size:12px; }"
-            "QPushButton#updateDl { background:#1AEBFF; color:#000000; border:1px solid #1AEBFF;"
-            "  border-radius:6px; font-size:12px; font-weight:600; }"
-            "QPushButton#updateDl:hover { border:1px solid #F38518; }"
-            "QPushButton#updateClose { background:transparent; color:#64748B;"
-            "  border:none; border-radius:4px; font-size:14px; font-weight:bold; }"
-            "QPushButton#updateClose:hover { background:#334155; color:#F1F5F9; }"
-        );
-    } else {
-        setStyleSheet(
-            "QFrame#updateCard  { background:white; border:1px solid #E2E8F0;"
-            "                     border-radius:12px; }"
-            "QLabel#updateTitle { color:#1E293B; }"
-            "QLabel#updateMsg   { color:#64748B; }"
-            "QLabel#updateBody { color:#64748B; font-size:12px; }"
-            "QPushButton#updateDl { background:#0F4A85; color:#FFFFFF; border:1px solid #0F4A85;"
-            "  border-radius:6px; font-size:12px; font-weight:600; }"
-            "QPushButton#updateDl:hover { border:1px solid #006BB3; }"
-            "QPushButton#updateClose { background:transparent; color:#94A3B8;"
-            "  border:none; border-radius:4px; font-size:14px; font-weight:bold; }"
-            "QPushButton#updateClose:hover { background:#F1F5F9; color:#1E293B; }"
-        );
-    }
+    Q_UNUSED(dark);
+    const ThemeTokens& t = BrandTheme::tokens();
+    setStyleSheet(QStringLiteral(
+        "QFrame#updateCard  { background:%1; border:1px solid %2;"
+        "                     border-radius:12px; }"
+        "QLabel#updateTitle { color:%3; }"
+        "QLabel#updateMsg   { color:%4; }"
+        "QLabel#updateBody { color:%4; font-size:12px; }"
+        "QPushButton#updateDl { background:%5; color:%6; border:1px solid %5;"
+        "  border-radius:6px; font-size:12px; font-weight:600; }"
+        "QPushButton#updateDl:hover { border:1px solid %7; }"
+        "QPushButton#updateClose { background:transparent; color:%4;"
+        "  border:none; border-radius:4px; font-size:14px; font-weight:bold; }"
+        "QPushButton#updateClose:hover { background:%8; color:%3; }")
+        .arg(BrandTheme::qssColor(t.bgAlt),
+             BrandTheme::qssColor(t.border),
+             BrandTheme::qssColor(t.fg),
+             BrandTheme::qssColor(t.fgDim),
+             BrandTheme::qssColor(t.cBtn),
+             BrandTheme::qssColor(t.cOn),
+             BrandTheme::qssColor(t.cRing),
+             BrandTheme::qssColor(t.hoverBg)));
 }

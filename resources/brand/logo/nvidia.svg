@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <!-- NVIDIA: ô xanh thương hiệu + dấu "eye" màu trắng (vẽ lại bằng hình học,
+       không nhúng tệp logo gốc của hãng). -->
+  <rect x="0" y="0" width="32" height="32" rx="8.5" fill="#76B900"/>
+  <g fill="none" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round">
+    <path d="M5.6 21.1C5.6 12.6 12.9 7.4 21.1 8.3c5.6.6 6.6 4.6 5.6 7.6"/>
+    <path d="M26.7 15.9c-.7 3.1-4.1 4.9-7.3 4.4-3.2-.5-4.9-3.3-3.9-5.9"/>
+  </g>
+</svg>

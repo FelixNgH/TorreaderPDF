@@ -10,17 +10,36 @@
 #include <QRunnable>
 #include <QAtomicInt>
 #include <QThreadPool>
+#include <QTimer>
 #include <memory>
 #include <functional>
 #include <atomic>
 #include <vector>
 #include <QElapsedTimer>
+#include <QDateTime>
 #include <QList>
 #include <QPair>
 #include <fpdf_progressive.h>
 #include "DocTaskGate.h"
+#include "PageCache.h"
+#include "PdfiumLock.h"   // TR-AG4: g_pdfiumUrgentPage/Deadline (nhịp tim nhường thumbnail)
 #include "PdfDocument.h"
 #include "TileCacheFile.h"
+
+// Ve Widget (chu ky, truong form) len bitmap: PDFium bo qua chung khi render FPDF_ANNOT.
+// GIU s_pdfiumMutex, trang con mo. No-op neu tai lieu khong co form. x,y = goc ve (nhu RenderPageBitmap).
+void drawFormWidgets(FPDF_DOCUMENT doc, FPDF_PAGE page, FPDF_BITMAP bmp,
+                     int w, int h, bool annots, int pageIndex, int x = 0, int y = 0);
+
+// UX35-vang 01/11 (owner bao 4 thao tac deu VANG tren Windows): moi truong form fill
+// cua PDFium thiet ke DAI HAN — 1 env / tai lieu, song den khi dong tai lieu. Truoc day
+// drawFormWidgets tao–pha env tung lan ve (Init→FFLDraw→Exit) ⇒ moi lan doi theme /
+// fullscreen / keo panel deu sinh–huy env 3–4 lan (do 25 lan [formdraw] trong 1 phien
+// tren tep co chu ky). Env bay gio duoc cache theo FPDF_DOCUMENT (map, chi cham khi
+// DANG GIU s_pdfiumMutex — ca 5 noi goi drawFormWidgets va cac duong dong doc deu giu
+// khoa nay). formEnvForgetDocument goi trong duong dong doc (PdfDocument::close, pool)
+// TRUOC FPDF_CloseDocument.
+void formEnvForgetDocument(FPDF_DOCUMENT doc);
 
 struct RenderRequest {
     int    pageIndex;
@@ -58,6 +77,7 @@ struct ProgressivePauseCtx {
     QElapsedTimer timer;
     static int sliceMsFromEnv();
     int sliceMs = sliceMsFromEnv();
+    int urgentShares = 0;
     // 0928 LƯỢT 23 (DO): PDFium khong bao tien do ve. Mot lan NeedToPauseNow = mot
     // ranh gioi object cua page, nen so lan dem = luong object lat do "an" xong.
     // Duoc [lat] in ra de so lap 1 vs lap 2 tren CUNG mot trang.
@@ -67,6 +87,23 @@ struct ProgressivePauseCtx {
 inline FPDF_BOOL ProgressiveNeedToPauseNow(IFSDK_PAUSE* pThis) {
     auto* ctx = static_cast<ProgressivePauseCtx*>(pThis->user);
     ++ctx->checks;
+    // Exclude this render's own priority; queued edits must get the next lock slot.
+    if (pdfiumUrgentPendingBeyond(ctx->urgentShares)) return true;
+    // ── TR-AG4 (08/11/2026): NHỊP TIM của lượt vẽ ⇒ GIA HẠN cửa sổ nhường ──────
+    // Trần nhường 5 s của thumbnail (ContinuousView ghi `g_pdfiumUrgentPageDeadline
+    // = now + 5000` lúc trang chính BẮT ĐẦU chờ ảnh) là trần TÍNH TỪ LÚC BẮT ĐẦU,
+    // không biết trang nặng bao nhiêu. Trang nặng hơn 5 s ⇒ hết trần, thumbnail
+    // GIÀNH khoá PDFium giữa lúc trang chính đang vẽ: đo được `[lockwait] ms= 3964`
+    // của thumbnail + `[lockhold] ms= 5616 cpu= 46` của trang chính, cả hai đứng
+    // chờ nhau ⇒ mở trang 9,7 s (log TR-AG2).
+    // Nay mỗi ranh giới object của PDFium (hàm này) = một nhịp "trang chính CÒN
+    // đang vẽ" ⇒ đẩy mốc hết hạn ra 5 s nữa. Nhờ vậy trần chỉ còn tác dụng ĐÚNG
+    // như thiết kế cũ: chống ĐÓI khi trang chính KHÔNG vẽ nữa (trang chỉ có vector,
+    // vẽ lỗi, view đã chuyển trang) — lúc đó không còn nhịp tim, 5 s sau thumbnail
+    // tự vẽ. Không đụng thứ tự ưu tiên, không đụng hàng đợi.
+    if (g_pdfiumUrgentPage().load(std::memory_order_acquire) >= 0)
+        g_pdfiumUrgentPageDeadline().store(QDateTime::currentMSecsSinceEpoch() + 5000,
+                                           std::memory_order_release);
     return ctx->timer.elapsed() >= ctx->sliceMs;
 }
 
@@ -226,8 +263,21 @@ void cancelPending();
     // `delete` TRÊN UI ⇒ hết cảnh ~QObject ở nền đua giao event trên UI (UAF).
     void shutdownHeavy();
     bool isClosing() const { return m_closing.load(std::memory_order_acquire); }
+    // 1027 (muc 1.6/6.5): tai lieu LON (>= 12 MB) vua mo va chua co khung hinh nao ve ra — viec phu
+    // (vung net, v.v.) phai nhuong trang chinh, vi moi lenh nap trang quai vat giu khoa PDFium 3–6 s.
+    // Het hieu luc khi co ban ve dau tien (noteFirstFrame) hoac sau 25 s.
+    bool bigDocAwaitingFirstFrame() const;
+    void noteFirstFrame() { m_firstFrame.store(true, std::memory_order_release); PageCache::setBigOpenUntil(0); }
     void clearStalePending();
     void clearCache();
+    // Tab nen lau khong dung: tra anh raster/tile/vung (khong dung toi the he, annot, so vat the). Dung lai se dung lai tu .torcache/dung hinh.
+    void trimImageCaches();
+    void releasePageImage(int pageIndex);
+    void schedulePageCacheCleanup() { m_pageCacheIdle.start(); }
+    // RAM M10: dong cac doc pool RANH (moi doc ~40 MB noi bo PDFium) khi tab nam nen; pool dung lai lazily. Chay o m_mainPool (~PdfRenderer cho pool).
+    void trimIdlePool();
+    qint64 regionCacheBytes() const { return m_regionCacheBytes; }   // 1027 (7.4): cache vung/tile trong RAM cua tab
+    int probeContinuousRunning() const { return m_continuousRunning.load(); }
     void invalidatePage(int pageIndex);
     void setCurrentPage(int page);
     // 🔴 LƯỢT 31 (A3 + B5 — reviewer bắt): cửa sổ TRANG ĐANG HIỂN trong Continuous
@@ -235,10 +285,7 @@ void cancelPending();
     // m_currentPage) và đuổi theo KHOẢNG CÁCH tới cửa sổ. Single: view gọi
     // setCurrentPage (window = [page,page]). Continuous: ContinuousView gọi đây mỗi
     // lần cuộn. Mặc định (-1,-1) = chưa biết → fallback m_currentPage.
-    void setViewportRange(int first, int last) {
-        m_vpFirst.store(first, std::memory_order_relaxed);
-        m_vpLast.store(last,   std::memory_order_relaxed);
-    }
+    void setViewportRange(int first, int last);
     // 0928: trang nào đang có quyền ưu tiên khoá PDFium (đọc được từ luồng nền).
     int urgentPage() const { return m_urgentPage.load(std::memory_order_acquire); }
     void setTileCache(std::shared_ptr<TileCacheFile> cache);
@@ -290,7 +337,8 @@ void cancelPending();
     void setPageAnnotRender(int page, bool on) { m_pageAnnotRender[page] = on; }
     void setPageAnnotOverlay(int page, bool on) { m_pageAnnotOverlay[page] = on; }
     int pageAnnotRenderOf(int page) const  { return m_pageAnnotRender.value(page, true) ? 1 : 0; }
-    int pageAnnotOverlayOf(int page) const { return m_pageAnnotOverlay.value(page, false) ? 1 : 0; }
+    // The first raster precedes the visual scan; owned overlays must already be hidden.
+    int pageAnnotOverlayOf(int page) const { return m_pageAnnotOverlay.value(page, true) ? 1 : 0; }
 
     // VIỆC THUMBNAIL SONG SONG: public wrapper để ThumbnailWorker mượn/trả pool handle
     // true = pool handle chi-doc dang san sang => thumbnail KHONG con tranh s_pdfiumMutex,
@@ -367,6 +415,8 @@ signals:
     void continuousPageReady(int pageIndex, QImage image, double renderedScale);
     void pagePartial(int pageIndex, double scale, QImage image);
     void regionReady(int pageIndex, double scale, QRect regionPx, QImage img);
+    // DB-ZOOMNET: luot ve vung bi huy/loi (anh rong). Rieng cho ContinuousView xin lai ngay — KHONG di qua regionReady (Single view khong nhan anh rong).
+    void regionFailed(int pageIndex, double scale, QRect regionPx);
     void tileReady(int page, double scale, int col, int row, QImage img);
     void objectCountReady(int pageIndex, int count);
 
@@ -430,6 +480,7 @@ private:
     std::shared_ptr<QAtomicInt> m_tileGeneration;
     QThreadPool                 m_thumbPool;
     QThreadPool                 m_mainPool;
+    QTimer                      m_pageCacheIdle;
     // Ngan sach cache anh trang, DUNG CHUNG cho MOI tab (khong phai moi tab 1.5GB).
     // 1 trang 4000x2825 ARGB = 43 MB. Ngan sach tinh THEO RAM may luc khoi dong:
     // 12% tong RAM vat ly, kep trong [512 MB, 2 GB]; khong lay duoc RAM thi mac dinh 1 GB.
@@ -456,12 +507,17 @@ private:
     QRect          m_regionInFlightRect;
     std::shared_ptr<TileCacheFile> m_tileCache;
     QSet<int>                   m_writingCache;      // pages currently being written to disk cache
+    QSet<int>                   m_diskDecodePendingSingle; // requestPage: trang dang giai ma .torcache o luong nen
+    bool                        m_skipDiskRead = false;     // dat trong luc requestPage goi lai sau khi entry dia hong
+    QSet<int>                   m_diskDecodePending; // trang dang giai ma tu .torcache o luong nen (requestFromCacheOnlyForContinuous)
+    std::atomic<bool>           m_firstFrame{true};  // 1027: false = tai lieu lon dang cho khung dau
+    std::atomic<qint64>         m_openMs{0};
     std::atomic<bool>           m_closing{false};    // L22b: prepareForClose đã chạy — đừng post thêm
     bool                        m_heavyShutdown = false;  // L33h: shutdownHeavy đã chạy (idempotent)
 
     // Tile cache for light pages (heavy pages skip tiles entirely)
     static constexpr int        kTileSize       = 512;
-    static constexpr qint64     kMaxTileBytes   = 150LL * 1024 * 1024;
+    static constexpr qint64     kMaxTileBytes   = 32LL * 1024 * 1024;
     QHash<TileKey, QImage>      m_tileCacheInMem;
     qint64                      m_tileCacheBytes = 0;
     QSet<TileKey>               m_pendingTiles;
@@ -469,7 +525,7 @@ private:
     // Region render cache — caches rendered regions (QRect + QImage) per page/scale.
     // Key: TileKey with col/row snapped to kRegionGrid (512px) grid.
     static constexpr int      kRegionGrid = 512;
-    static constexpr qint64   kMaxRegionCacheBytes = 256LL * 1024 * 1024;
+    static constexpr qint64   kMaxRegionCacheBytes = 96LL * 1024 * 1024;
     QHash<TileKey, RegionEntry> m_regionCache;
     QList<TileKey>            m_regionOrder;   // insertion order for LRU eviction
     qint64                    m_regionCacheBytes = 0;

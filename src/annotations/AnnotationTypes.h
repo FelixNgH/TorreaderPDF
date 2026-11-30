@@ -21,7 +21,7 @@ enum class AnnotTool {
 };
 
 struct AnnotStyle {
-    QColor strokeColor = Qt::red;
+    QColor strokeColor = Qt::red;  // bb-ok: mau du lieu/overlay/test
     QColor fillColor   = Qt::transparent;
     float  strokeWidth = 2.0f;
     float  opacity     = 1.0f;

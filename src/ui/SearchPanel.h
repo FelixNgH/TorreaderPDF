@@ -40,11 +40,16 @@ signals:
     void searchCleared();
 
 
+protected:
+    void changeEvent(QEvent* e) override;   // doi theme => ve lai icon huy hieu
 private:
+    void paintHintBadge();
     QLineEdit*   m_input             = nullptr;
     QPushButton* m_searchBtn         = nullptr;
     QListWidget* m_results           = nullptr;
     QLabel*      m_countLabel        = nullptr;
+    QWidget*     m_hint              = nullptr;
+    QLabel*      m_hintBadge         = nullptr;
     QCheckBox*   m_matchDiacritics   = nullptr;
     int          m_count             = 0;
 };

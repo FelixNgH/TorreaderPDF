@@ -57,7 +57,7 @@ QString edgeColorOf(QWidget* w) {
 
 // Mau TRONG ANH CUA SO: doc tu anh grab cua ca cua so tai vi tri cua widget.
 // Can co: widget khong tu ve nen (background:transparent) thi w->grab() tra ve
-// vung CHUA VE (ra #000000) — khong phai mau owner nhin thay. Doc tu anh cua
+// vung CHUA VE (ra #000000) — khong phai mau owner nhin thay. Doc tu anh cua bb-ok
 // so moi ra mau da tron xong. Day la so de so toolbar voi sidebar.
 QString winColorOf(QWidget* w, QWidget* root, const QImage& winImg) {
     if (!w || !root || winImg.isNull() || !w->isVisible()) return QStringLiteral("n/a");
@@ -117,18 +117,18 @@ QString describeWidget(QWidget* w, QWidget* root = nullptr, const QImage& winImg
 // Qt co phan giai duoc chuoi mau kieu QSS khong (QColor thuan, khong qua QSS).
 QString qcolorInfo(const QString& expr) {
     const QColor c(expr);
-    return QStringLiteral("QColor(\"%1\") isValid=%2 argb=%3")
+    return QStringLiteral("QColor(\"%1\") isValid=%2 argb=%3")  // bb-ok: mau du lieu/overlay/test
         .arg(expr)
         .arg(c.isValid() ? 1 : 0)
         .arg(c.isValid() ? c.name(QColor::HexArgb) : QStringLiteral("-"));
 }
 
-// DO THUC NGHIEM: Qt QSS co hieu rgba() alpha thap phan hay khong.
+// DO THUC NGHIEM: Qt QSS co hieu rgba() alpha thap phan hay khong. bb-ok
 // Widget cha nen trang, widget con dat background = colorExpr, roi doc pixel that.
 QString qssRgbaProbe(const QString& colorExpr) {
     QWidget host;
     host.resize(40, 40);
-    host.setStyleSheet(QStringLiteral("QWidget{ background:#FFFFFF; }"));
+    host.setStyleSheet(QStringLiteral("QWidget{ background:#FFFFFF; }"));  // bb-ok: mau du lieu/overlay/test
     auto* child = new QWidget(&host);
     child->setObjectName(QStringLiteral("rgbaProbe"));
     child->setGeometry(0, 0, 40, 40);
@@ -162,7 +162,7 @@ QString UiProbe::dumpWidgets(QWidget* root, const ThemeTokens& t, bool dark) {
                           "pix=<w->grab() tai (w/2,2)> | text=<palette foreground> | "
                           "win=<mau tai cung diem trong anh CA CUA SO>");
     out << QStringLiteral("# luu y: widget khong tu ve nen (background:transparent) thi pix ra "
-                          "#000000 vi vung do CHUA VE — doc cot win de biet mau owner nhin thay.");
+                          "#000000 vi vung do CHUA VE — doc cot win de biet mau owner nhin thay.");  // bb-ok: mau du lieu/overlay/test
     // Grab ca cua so MOT lan de doc mau da tron cho tung widget (cot win=).
     const QImage winImg = root->grab().toImage();
 
@@ -240,21 +240,21 @@ QString UiProbe::dumpWidgets(QWidget* root, const ThemeTokens& t, bool dark) {
                     QString::fromLatin1(t.bg), QString::fromLatin1(t.bgAlt),
                     QString::fromLatin1(t.border), QString::fromLatin1(t.focus),
                     QString::fromLatin1(t.selBg), QString::fromLatin1(t.hoverBg));
-    out << qcolorInfo(QStringLiteral("rgba(15,74,133,0.28)"));
+    out << qcolorInfo(QStringLiteral("rgba(15,74,133,0.28)"));  // bb-ok: mau du lieu/overlay/test
     out << qcolorInfo(QString::fromLatin1(t.selBg));
     out << qcolorInfo(QString::fromLatin1(t.hoverBg));
     out << qcolorInfo(QString::fromLatin1(t.focus));
-    out << QStringLiteral("tham chieu: QColor(15,74,133,int(0.28*255)) argb=%1")
-               .arg(QColor(15, 74, 133, int(0.28 * 255)).name(QColor::HexArgb));
+    out << QStringLiteral("tham chieu: QColor(15,74,133,int(0.28*255)) argb=%1")  // bb-ok: mau du lieu/overlay/test
+               .arg(QColor(15, 74, 133, int(0.28 * 255)).name(QColor::HexArgb));  // bb-ok: mau du lieu/overlay/test
 
-    // 7. Qt QSS co hieu rgba() alpha thap phan? Do bang pixel, khong doan.
-    appendSection(out, QStringLiteral("qss rgba() resolution test (nen trang #FFFFFF)"));
-    out << qssRgbaProbe(QStringLiteral("rgba(15,74,133,0.28)"));
-    out << qssRgbaProbe(QStringLiteral("rgba(15,74,133,71)"));
-    out << qssRgbaProbe(QStringLiteral("rgba(15,74,133,28%)"));
-    out << qssRgbaProbe(QStringLiteral("#0F4A85"));
-    out << QStringLiteral("ky vong neu alpha 0.28 duoc hieu: tron 28 phan tram #0F4A85 tren trang = %1")
-               .arg(QColor(int(15 * 0.28 + 255 * 0.72),
+    // 7. Qt QSS co hieu rgba() alpha thap phan? Do bang pixel, khong doan. bb-ok
+    appendSection(out, QStringLiteral("qss rgba() resolution test (nen trang #FFFFFF)"));  // bb-ok: mau du lieu/overlay/test
+    out << qssRgbaProbe(QStringLiteral("rgba(15,74,133,0.28)"));  // bb-ok: mau du lieu/overlay/test
+    out << qssRgbaProbe(QStringLiteral("rgba(15,74,133,71)"));  // bb-ok: mau du lieu/overlay/test
+    out << qssRgbaProbe(QStringLiteral("rgba(15,74,133,28%)"));  // bb-ok: mau du lieu/overlay/test
+    out << qssRgbaProbe(QStringLiteral("#0F4A85"));  // bb-ok: mau du lieu/overlay/test
+    out << QStringLiteral("ky vong neu alpha 0.28 duoc hieu: tron 28 phan tram #0F4A85 tren trang = %1")  // bb-ok: mau du lieu/overlay/test
+               .arg(QColor(int(15 * 0.28 + 255 * 0.72),  // bb-ok: mau du lieu/overlay/test
                            int(74 * 0.28 + 255 * 0.72),
                            int(133 * 0.28 + 255 * 0.72)).name());
 

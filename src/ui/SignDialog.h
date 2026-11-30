@@ -35,6 +35,6 @@ private:
     QPushButton* m_fillColorBtn = nullptr;
     QPushButton* m_okBtn        = nullptr;
     bool         m_valid        = false;
-    QColor       m_textColor    = Qt::black;
-    QColor       m_fillColor    = QColor(255, 245, 200);
+    QColor       m_textColor    = Qt::black; // bb-ok: mau du lieu nguoi dung chon
+    QColor       m_fillColor    = QColor(255, 245, 200); // bb-ok: mau du lieu nguoi dung chon
 };

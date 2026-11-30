@@ -12,7 +12,7 @@
 #include "KeylogProbe.h"
 
 // 🔴 0927 LUOT 6 / VIEC 2 - HOP NHAP THEO MAU APP.
-// Truoc day hinh nay EP NEN TOI (#3C3F41) bang setStyleSheet cua rieng no,
+// Truoc day hinh nay EP NEN TOI (mau 3C3F41) bang setStyleSheet cua rieng no,
 // nen app o che do SANG (mac dinh) bat len lai den hop TOI. Nay hinh lay DUNG
 // bang mau chung cua MainWindow (ThemeTokens), dung chung voi buildQss().
 //
@@ -57,15 +57,17 @@ NoteInputDialog::NoteInputDialog(const QString& initialText, QWidget* parent, bo
         m_plainEdit->setPlainText(initialText);
         m_plainEdit->setTabChangesFocus(true);
         installKeylogProbe(m_plainEdit);
-        layout->addWidget(m_plainEdit, 1);
+        m_plainEdit->setMinimumHeight(112);
+        m_plainEdit->setMaximumHeight(160);
+        layout->addWidget(m_plainEdit);
         m_plainEdit->setFocus();
 
         // Gợi ý nhỏ + nút OK tắt theo (Ctrl+Enter cũng OK).
         // 🔴 0927 LUOT 6: mau CHỮ lay tu t.fgDim (ma mo) cua theme dang
         // chay — chu nen phai DOC DUOC o ca hai theme. O theme sang fgDim =
-        // #292929 tren nen #FFFFFF (tuong phan ~11:1); o theme toi fgDim =
-        // #D6D6DD tren nen #000000 (~15:1).
-        auto* hint = new QLabel("Enter = xuống dòng   •   Ctrl+Enter = OK");
+        // mau 292929 tren nen mau FFFFFF (tuong phan ~11:1); o theme toi fgDim =
+        // mau D6D6DD tren nen mau 000000 (~15:1).
+        auto* hint = new QLabel("Enter = new line   •   Ctrl+Enter = OK");
         hint->setObjectName("noteHint");
         layout->addWidget(hint);
     }
@@ -84,7 +86,25 @@ NoteInputDialog::NoteInputDialog(const QString& initialText, QWidget* parent, bo
     // sẽ chèn dòng nên không tới ô nhận. QShortcut bắt được ở mức cửa sổ,
     // chạy cả khi focus nằm trong ô hay nút.
     m_okShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Return), this);
+    m_okShortcut->setKeys({QKeySequence(Qt::CTRL | Qt::Key_Return),
+                           QKeySequence(Qt::CTRL | Qt::Key_Enter)});
     connect(m_okShortcut, &QShortcut::activated, this, &QDialog::accept);
+    if (m_plainEdit) m_plainEdit->installEventFilter(this);
+    if (m_lineEdit) m_lineEdit->installEventFilter(this);
+    m_author->installEventFilter(this);
+}
+
+bool NoteInputDialog::eventFilter(QObject* watched, QEvent* event) {
+    if (event->type() == QEvent::KeyPress) {
+        const auto* key = static_cast<QKeyEvent*>(event);
+        // The editor may receive Ctrl+Enter before native window activation enables QShortcut.
+        if ((key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter)
+            && (key->modifiers() & ~Qt::KeypadModifier) == Qt::ControlModifier) {
+            accept();
+            return true;
+        }
+    }
+    return QDialog::eventFilter(watched, event);
 }
 
 QString NoteInputDialog::text()   const { return m_singleLine ? m_lineEdit->text() : m_plainEdit->toPlainText(); }

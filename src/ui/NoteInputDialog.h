@@ -20,6 +20,9 @@ public:
     QString text()   const;
     QString author() const;
 
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
+
 private:
     QTextEdit*     m_textEdit  = nullptr;   // giu lai: mode 2 dong cu
     QPlainTextEdit* m_plainEdit = nullptr;  // 0927: mode nhieu dong (FreeText)

@@ -19,6 +19,8 @@
 #include <QPair>
 #include <QVector>
 #include <QKeyEvent>
+#include <QStringList>
+#include <functional>
 
 #include "annotations/AnnotationTypes.h"
 #include "annotations/AnnotationManager.h"
@@ -34,6 +36,8 @@ class QMouseEvent;
 // GPU-accelerated PDF page viewer with viewport tiling.
 // Renders the page as a low-res full-page background texture plus a grid of
 // sharp 512×512 tile textures for the visible viewport region.
+class PageSizeBadge;
+
 class PdfGpuView : public QOpenGLWidget, protected QOpenGLFunctions {
     Q_OBJECT
 public:
@@ -70,7 +74,7 @@ public:
     qint64 bytesHeldImages() const {
         auto B = [](const QImage& i){ return qint64(i.sizeInBytes()); };
         return B(m_lastImage) + B(m_pendingImage) + B(m_pendingPartImg)
-             + B(m_sharpImage) + B(m_placeholder) + B(m_fgnRegImg);
+             + B(m_sharpImage) + B(m_placeholder) + B(m_fgnRegImg) + B(m_loadPreview);
     }
     qint64 bytesVectorLayer() const;
 
@@ -101,6 +105,10 @@ public:
     void clearPendingMarkups();
     void setSelectedAnnot(const QRectF& rectPdf);
     void clearSelectedAnnot();
+    // Chon khung (lead 02/11): nhom markup dang chon -> ve khung net dut tung cai; uid de keo ca nhom theo chuot.
+    void setSelectedGroup(const QList<QRectF>& rectsDisp, const QStringList& uids);
+    // MainWindow cho biet diem (toa do hien thi) co nam tren markup nao khong (de Select tool uu tien markup hon chu).
+    void setMarkupHitTester(std::function<bool(int, const QPointF&)> f) { m_markupHit = std::move(f); }
     // Insert Image (SPEC_INSERT_IMAGE_2026-08-30): cho phep co gian bang 4 tay nam
     // goc. Goi tu MainWindow khi annot dang chon la Stamp cua TorReader.
     void setSelectResizable(bool on);
@@ -124,11 +132,13 @@ public:
     // Accept a sharp region overlay rendered at true zoom (reuses PdfRenderer::requestRegion path).
     void setRegion(int page, double scale, QRect regionPx, const QImage& img);
     void invalidateSharp();
+    void probeReleaseGl();   // probe-only (bang ke RAM 7.4): tra FBO/texture/VBO cua view de do RIENG tut = bo nho phia driver GL
     void invalidateTiles();
     void invalidateTileTextures();
 
     // Show a blurred placeholder (thumbnail) while the full render loads.
     void setPlaceholder(const QImage& img);
+    void setLoadPreview(const QImage& img);  // 1.6: chi ve khi chua co anh that
 
     QSize currentPageImageSize() const;
     QSizeF pageSizePt() const { return m_pageSizePt; }
@@ -175,6 +185,8 @@ signals:
     // Insert Image (SPEC_INSERT_IMAGE_2026-08-30): ket thuc keo tay nam goc.
     // newRectDisp o toa do hien thi (Y-down). MainWindow chuyen sang /Rect PDF.
     void annotationResizeRequested(int pageIndex, QRectF newRectDisp);
+    // Keo khung tren vung trong (tool Select): rectDisp o toa do hien thi; mods = Marquee::Mods.
+    void annotationMarqueeRequested(int pageIndex, QRectF rectDisp, int mods);
     void signatureRectPicked(int pageIndex, QRectF rectPt);
     void freehandCommitRequested(int pageIndex, const QVector<QPointF>& points);
     // Chon chu theo chi so ky tu (SPEC_TEXTSEL_ADOBE). MainWindow ghi vao
@@ -250,6 +262,15 @@ private:
     // ve o kSS lan, blit LINEAR xuong man hinh de giu net mong hon 1px.
     QOpenGLFramebufferObject* m_ssFbo = nullptr;
     QSize m_ssFboSize;
+    quint64 m_ssLayerUid = 0;
+    quint32 m_ssTilesGeneration = 0;
+    double m_ssZoom = 0.0;
+    qreal m_ssDpr = 0.0;
+    QPointF m_ssOrigin;
+    int m_ssNextStroke = 0;
+    int m_ssNextImage = 0, m_ssNextText = 0;
+    QPointF m_ssDragNoteOffset;
+    QRectF m_ssDragNoteRect;
     int     m_ssFboLastW = -1, m_ssFboLastH = -1;   // viewport cua lan ve gan nhat
     QOpenGLShaderProgram* m_vecProg = nullptr;
     int     m_vecMvpLoc = -1;
@@ -264,11 +285,17 @@ private:
     QVector<GLuint> m_tileTexText;
     QVector<GLuint> m_tileTexImg;
     quint32 m_tileTexGen = 0xFFFFFFFFu;
+    // 1027 (6.3): tao texture tile chu/anh ton ~170 ms o khung dau cua trang CAD (~2000 tile) = dung hinh.
+    // Moi khung chi tao them trong ngan sach; tile con thieu hien o khung ke tiep. Tat khi dung vao anh xuat (thumbnail).
+    QElapsedTimer m_tileClock;
+    int  m_tileUploaded = 0;
+    bool m_tilePending = false;
+    bool m_tileNoBudget = false;
     quint64 m_tileTexUid = 0;   // uid cua VectorLayer da nap texture — doi lop la phai cap lai
     GLuint m_tileVao = 0;
     bool    shouldUseVectorOverlay() const;
     // Mau nen ban cua GL clear — dung chung cho cho xoa nen truoc khi ve chu (W3).
-    QColor  deskBgColor() const { return m_darkMode ? QColor(30, 30, 30) : QColor(80, 80, 80); }
+    QColor  deskBgColor() const;  // DB-01: lay theo token mat ban (cung ContinuousView)
     // "Trang co noi dung de thao tac" — KHONG dong nghia voi "co anh raster".
     // Trang thuan vector (R2 + cache .torvec) co noi dung day du ma m_hasImage van false.
     // Dung cho cac CONG TUONG TAC (chuot, cong cu ve, chon chu, link).
@@ -283,11 +310,13 @@ private:
     // 🔴 PHAI goi tren LUONG GIAO DIEN — can GL context cua widget.
 public:
     QImage  renderVectorThumbnail(double scale);
+    bool probeHasPageContent() const { return hasPageContent(); }
 private:
     void    drawVectorOverlay();
     // Ban CO THAM SO: ve lop vector vao viewport bat ky (cua so HOAC framebuffer rieng).
     // Tach ra tu drawVectorOverlay() de dung lai cho thumbnail GPU (R3).
-    void    drawVectorContent(int vpW, int vpH, double zoom, QPointF orig, qreal dprIn);
+    void    drawVectorContent(int vpW, int vpH, double zoom, QPointF orig, qreal dprIn,
+                             int* nextStroke = nullptr);
     void    drawPageBase(bool pureVector);
     void    drawSharpRegion(QPainter& p, const QPointF& orig, bool pureVector);
     void    drawForeignAnnotLayers(QPainter& p, const QPointF& orig, double pw, double ph, bool pureVector);
@@ -310,11 +339,14 @@ private:
     QPointF m_pageBoxOrigin;   // (0,0) voi PDF thong thuong
     double  m_zoom        = 1.0;
     QPointF m_panOffset;
+    // B3 (SPEC_DC): badge kich thuoc trang hien khi re chuot (goc duoi-trai)
+    PageSizeBadge* m_sizeBadge = nullptr;
     double  m_flipAccum = 0.0;
     QElapsedTimer m_flipCooldown;
     QImage  m_lastImage;
     int     m_lastImagePage = -1;
     QImage  m_placeholder;  // thumbnail shown while full render loads
+    QImage  m_loadPreview;  // 1.6 (C/D): anh xem truoc tu cache dia / thumbnail he thong, ve luc dang tai (xoa khi co anh that)
     bool    m_hasImage    = false;
     bool    m_loading     = false;
     bool    m_darkMode    = false;
@@ -334,6 +366,15 @@ private:
     bool    m_selecting  = false;
     QPointF m_selStart;
     QPointF m_selEnd;
+
+    // Chon khung (tool Select)
+    bool    m_marquee = false;
+    QPointF m_marqStart, m_marqEnd;      // toa do widget
+    int     m_marqMods = 0;
+    QList<QRectF> m_groupRects;          // toa do hien thi
+    QSet<QString> m_groupUids;
+    std::function<bool(int, const QPointF&)> m_markupHit;
+    bool tryBeginAnnotDrag(const QPointF& widgetPos);
 
     // Annotation selection rect (markup move/resize)
     QRectF m_selRect;

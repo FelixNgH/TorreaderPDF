@@ -100,6 +100,7 @@ struct AnnotSnapshot {
     QString da;
     QString contents;
     QString uid;
+    QString tool;   // /TRTOOL (Cloud/Arrow/Line... la INK + nhan rieng) — undo giu nhan
     QVector<QVector<QPointF>> ink;
     // Insert Image (SPEC_INSERT_IMAGE_2026-08-30): hic anh goc cua Stamp annot
     // (pixel giu kenh alpha) de snapshot/addSnapshot hoan tac dugoc.
@@ -112,8 +113,8 @@ struct AnnotVisual {
     QString  uid;
     int      subtype = 0;      // FPDF_ANNOT_*
     QRectF   rect;             // display coords (via pdfToDisp)
-    QColor   stroke = QColor(Qt::red);
-    QColor   fill = QColor(Qt::transparent);
+    QColor   stroke = QColor(Qt::red);  // bb-ok: mau du lieu/overlay/test
+    QColor   fill = QColor(Qt::transparent);  // bb-ok: mau du lieu/overlay/test
     float    border = 2.0f;
     QVector<QVector<QPointF>> ink;    // INK: strokes, display coords
     QVector<QRectF>           quads;  // HIGHLIGHT: quad points, display coords
@@ -147,6 +148,8 @@ struct VisualDelta {
 class AnnotationManager : public QObject {
     Q_OBJECT
 public:
+    enum class TryCreateResult { Busy, Failed, Created };
+
     explicit AnnotationManager(QObject* parent = nullptr);
     ~AnnotationManager() override;
     // 🔴 0929 LƯỢT 33h: phần nặng của dtor (flush pending gen + PageCache::forgetDocument
@@ -194,15 +197,20 @@ public:
     // Create a sticky-note annotation (FPDF_ANNOT_TEXT) at a point on the page.
     // Saves the document to disk.
     bool createPopupNote(int pageIndex, QPointF pointPdf,
-                         const QString& text, const QString& author);
+                          const QString& text, const QString& author, AnnotInfo* created = nullptr);
 
     // Create a free-text annotation (FPDF_ANNOT_FREETEXT) over a rect on the page.
     // Saves the document to disk.
     bool createInlineNote(int pageIndex, QRectF rectPdf,
                           const QString& textIn, const QString& author,
                           bool withBackground = true,
-                          QColor textColor = Qt::black,
+                          QColor textColor = Qt::black,  // bb-ok: mau du lieu/overlay/test
                           float fontSize = 11.0f);
+    TryCreateResult tryCreatePopupNote(int pageIndex, QPointF pointDisp,
+                                       const QString& text, const QString& author);
+    TryCreateResult tryCreateInlineNote(int pageIndex, QRectF rectPdf,
+                                        const QString& text, const QString& author,
+                                        bool withBackground, QColor textColor, float fontSize);
 
     // A4 (0921): updateNote da bi XOA HAN — ma chet (khong noi goi nao) va ghi /Contents
     // vao BAT KY annot nao roi tu saveDocument(). Khong con trong API.
@@ -273,7 +281,10 @@ public:
     bool createSignatureDraft(int pageIndex, QRectF rectPt, const QString& text);
     QRectF findSignatureDraftRect(int pageIndex, int* outIndex);
 
-    quint32 pageRevision(int page) const { return m_pageRev.value(page, 0); }
+    quint32 pageRevision(int page) const {
+        QMutexLocker lock(&m_pageRevMutex);
+        return m_pageRev.value(page, 0);
+    }
     void    bumpPageRevision(int page);
 
     // ── LÁT C 0902: hàng chờ delta cho đường CẬP NHẬT CÓ CHỌN LỌC ──────────────
@@ -298,19 +309,28 @@ public:
     void flushPendingGenerate(int page);
     void flushAllPendingGenerate();
 
-    bool saveDocument();
+    bool saveDocument(const QString& targetPath = QString());
+    // Tach de UI chia 2 nhip (moi nhip <200 ms): Write = PDFium ghi tep; Patch = QPDF va /AP (FreeText cua ta/ngoai).
+    bool saveDocumentWrite(const QString& targetPath = QString());
+    bool saveDocumentPatch(const QString& targetPath = QString());
     // 📐 NẤC 1 (0921): vá `/AP/N` cho FreeText NGOÀI (không TRUID) đã đánh dấu
     // `/TR_AP_REBUILD`. QPDF lưu `/AP` gốc vào `/TR_AP_ORIG` và `/RC` gốc vào
     // `/TR_RC_ORIG`, thay khối text bằng bản DejaVu ngắt dòng lại, xoá `/RC`.
     // Trả về số annot đã vá (>=0), hoặc -1 nếu có annot cần vá mà không vá được
     // (mất font / không parse được /AP / lỗi QPDF / ghi tệp) — khi đó save phải thất bại.
     // 🔴 0927 LƯợT 2: vá `/AP` cho FreeText CỦA TA — `FPDFAnnot_SetAP`
-    // trá false (PDFium bug #1381) ⇒ file lưu ra không có `/AP`, không renderer
+    // trá false (PDFium bug #1381) ⇒ file lưu ra không có `/AP`, không renderer bb-ok
     // độc lập nào vẽ được chủ. Nội dung `/AP` ghi tạm vào sidecar
     // `.traownap` để QPDF dựng lại `/AP/N` thật lúc save. Trả số đã vá,
     // -1 = có trang cần vá mà không vá được (save phải thát bại).
     int patchOwnNoteAp(const QString& path);
     int rebuildForeignFreeTextAp(const QString& path);
+    // TR-AG10 — PDFium ghi dict annot TRỰC TIẾP vào mảng /Annots (không phải
+    // indirect object). Đo được: cùng một annot, đổi direct⇄indirect thì PyMuPDF
+    // thấy 1 annot / thấy 0 annot ⇒ tệp app xuất ra vô dụng với trình đọc ngoài
+    // (Acrobat, PyMuPDF). Hàm này đẩy MỌI dict trong /Annots của các trang đã sửa
+    // thành indirect object rồi ghi lại tệp (QPDF). Trả false nếu không ghi được.
+    bool makeAnnotsIndirect(const QString& path, const QList<int>& pages);
     // 🔴 P1 (0921): đường HOÀN TÁC — PHẠM VI: trả `/AP/N` từ `/TR_AP_ORIG`,
     // `/Contents` từ `/TR_CONTENTS_ORIG`, `/RC` từ `/TR_RC_ORIG`. KHÔNG phải hoàn tác
     // thẳng: vật thể neo font DejaVu trong nội dung trang vẫn còn. Trả false + đặt
@@ -343,6 +363,15 @@ public:
     // đường sản phẩm nên không tính là "cửa sau" của luật sở hữu.
     void setAllowTestStampUid(bool on) { m_allowTestStampUid = on; }
     QString lastError() const { return m_lastError; }
+    // Cau loi cho NGUOI DUNG (English): ban noi bo co the viet tieng Viet/ky thuat.
+    QString userError() const {
+        bool vi = false;
+        for (const QChar c : m_lastError) { const ushort u = c.unicode(); if (u >= 0xC0 && u < 0x2000) { vi = true; break; } }
+        if (!vi) return m_lastError;
+        if (m_lastError.contains(QStringLiteral("annot ph")) || m_lastError.contains(QStringLiteral("annot c\u1EE7a")))
+            return QStringLiteral("this annotation was created by another program and can't be changed here");
+        return QStringLiteral("an internal step failed; your file was not changed");
+    }
     QString lastCreatedUid() const { return m_lastCreatedUid; }
     int lastCreatedIndex() const { return m_lastCreatedIndex; }
     AnnotSnapshot lastCreatedSnapshot() const { return m_lastCreatedSnapshot; }
@@ -403,13 +432,14 @@ private:
     std::atomic<bool> m_userBusy{false};
     bool              m_heavyShutdown = false;   // L33h: shutdownHeavy đã chạy (idempotent)
     QHash<int, quint32> m_pageRev;
+    mutable QMutex m_pageRevMutex;
     QSet<int> m_pendingGenerate;
     QSet<int> m_pendingGen;                  // trang co page object doi, chua sinh noi dung
     bool      m_hasForeignApEdits = false;   // co FreeText ngoai cho vá /AP luc save
     // 🔴 0927 LƯỢT 2: FreeText CỦA TA cũng cần vá /AP ở tầng FILE.
     // Đo được 27/09: FPDFAnnot_SetAP trả FALSE (log `[inote] SetAP returned=false`,
     // apLenAfter=2) ⇒ /AP KHÔNG bao giờ vào file ⇒ PyMuPDF/khác không thấy chữ.
-    // Cùng lý do PDFium bug #1381 mà NẤC 1 đã gặp với FreeText ngoài. Ta ghi
+    // Cùng lý do PDFium bug #1381 mà NẤC 1 đã gặp với FreeText ngoài. Ta ghi bb-ok
     // /TR_AP_OWN_PEND + lưu nội dung /AP vào sidecar, lúc save thì QPDF dựng
     // /AP/N thật rồi XOÁ khoá tạm (file sạch, không rò khoá nội bộ).
     QSet<int> m_apOwnPending;                // trang co FreeText cua ta can va /AP

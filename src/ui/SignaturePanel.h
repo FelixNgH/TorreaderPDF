@@ -15,13 +15,24 @@ class SignaturePanel : public QWidget {
 public:
     explicit SignaturePanel(QWidget* parent = nullptr);
 
+    void clearSignatures();
+
+signals:
+    void verifyRequested();
+
 public slots:
     // Nhận danh sách các chữ ký để hiển thị
     void showSignatures(const QList<SignatureInfo>& sigs);
 
+protected:
+    void changeEvent(QEvent* e) override;
+
 private:
+    void paintBadge();
     QLabel*      m_title    = nullptr;
     QListWidget* m_list     = nullptr;
+    QWidget*     m_empty    = nullptr;
+    QLabel*      m_emptyBadge = nullptr;
     QPushButton* m_verifyBtn = nullptr;
     QTextEdit*   m_detail   = nullptr;
 

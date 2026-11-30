@@ -18,6 +18,8 @@ public:
     void setAnnotationManager(AnnotationManager* mgr) { m_annotMgr = mgr; }
     void commitAnnotation(int pageIndex, AnnotTool tool, const AnnotStyle& style,
                           QPointF start, QPointF end, const QVector<QPointF>& freehand);
+    bool tryCommitAnnotation(int pageIndex, AnnotTool tool, const AnnotStyle& style,
+                             QPointF start, QPointF end, const QVector<QPointF>& freehand);
     // Insert Image (SPEC_INSERT_IMAGE_2026-08-30): chen PNG trong suot thanh Stamp
     // annot. rectDisp o toa do hien thi. Tra TRUID neu xong, rong neu that bai.
     QString insertStampImage(int pageIndex, const QImage& image, QRectF rectDisp);
@@ -30,6 +32,8 @@ signals:
     void annotVisualAdded(int page, const AnnotVisual& av);
 
 private:
+    void commitAnnotationLocked(int pageIndex, AnnotTool tool, const AnnotStyle& style,
+                                QPointF start, QPointF end, const QVector<QPointF>& freehand);
     FPDF_DOCUMENT m_doc = nullptr;
     AnnotationManager* m_annotMgr = nullptr;
     QString m_lastCreatedUid;

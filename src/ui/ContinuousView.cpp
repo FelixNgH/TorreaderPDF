@@ -1,6 +1,11 @@
 #include "ContinuousView.h"
+#include "annotations/MarqueeSelect.h"
+#include "ImageDown.h"
+#include "core/EarlyOpen.h"
+#include "PageSizeBadge.h"
 #include "LoadingBadge.h"
 #include "ThemeTokens.h"
+#include "BrandTheme.h"
 #include "../core/PdfDocument.h"
 #include "../core/PdfRenderer.h"
 #include "../core/PdfiumLock.h"
@@ -54,6 +59,9 @@ ContinuousView::ContinuousView(QWidget* parent)
     corner->setObjectName("contCorner");
     setCornerWidget(corner);
     viewport()->setMouseTracking(true);
+
+    // B3 (SPEC_DC): badge "216 x 279 mm" goc duoi-trai khi re chuot
+    m_sizeBadge = new PageSizeBadge(this);
 
     // Link tinh xong o background: cap nhat con tro/hover ngay (SPEC_NO_SYNC_PAGELOAD).
     connect(PdfLinks::notifier(), &PdfLinksNotifier::linksReady, this,
@@ -134,12 +142,40 @@ ContinuousView::ContinuousView(QWidget* parent)
         // An toan: ensureVectorLayers() la ham dong bo khong cham m_contSettleTimer, va da co
         // chot m_vecBuilding/m_vecStore chan xep lich trung.
         const auto veLai = qScopeGuard([this] { ensureVectorLayers(); });
+        // 🔴 DB-ZOOMNET (C): sau zoom m_primaryPage = -1 — tu tinh tu trang giua, khong bo cuoc.
+        if (m_primaryPage < 0 && m_renderer && m_pageCount > 0) {
+            const int pc = pageAtCenter();
+            if (pc >= 0 && pc < m_pageSizePt.size()) {
+                m_primaryPage = pc;
+                m_primaryRequested = false;
+                m_lastRequestZoom = m_zoom;
+                m_retryTimer->setProperty("tries", 0);
+                syncUrgentPrimary();
+            }
+        }
         if (m_primaryPage < 0 || !m_renderer) {
             qDebug() << "[perf] cont settle SKIP reason=noPrimaryPage";
             return;
         }
+        // 🔴 TR-AG4: TÀI LIỆU CHƯA GẮN XONG thì đừng đốt lượt "vẽ ngay". Đo được
+        // (log_ab_after_3): settle bắn khi renderer chưa có doc ⇒ "cont SKIP page= 0
+        // reason=noDoc" — lượt vẽ THẬT rơi vào nhịp RETRY 300 ms sau ⇒ mở trang 595 ms.
+        // Nay hẹn lại 20 ms (tối đa 50 nhịp = 1 s) cho tới khi doc mở xong.
+        if (m_firstRasterPending && (!m_doc || !m_doc->isOpen()) && m_firstRasterWait < 50) {
+            ++m_firstRasterWait;
+            m_contSettleTimer->start(20);
+            return;
+        }
         // Skip re-render if we already have a full-quality image (tran = fullQCapPx).
         auto zit = m_pageImageZoom.constFind(m_primaryPage);
+        if (zit != m_pageImageZoom.constEnd()
+            && m_pageImages.contains(m_primaryPage)
+            && zit.value() >= m_zoom - 1e-9 && zit.value() <= m_zoom * 1.6) {
+            qDebug() << "[perf] cont settle SKIP reason=anhDungZoom page=" << m_primaryPage
+                     << "scale=" << zit.value() << "zoom=" << m_zoom;
+            requestNeighborPages();
+            return;
+        }
         if (zit != m_pageImageZoom.constEnd()) {
             double maxDim = qMax(m_pageSizePt[m_primaryPage].width(), m_pageSizePt[m_primaryPage].height());
             double maxResZoom = m_renderer->fullQCapPx(m_primaryPage, maxDim) / qMax(maxDim, 1.0);
@@ -152,6 +188,8 @@ ContinuousView::ContinuousView(QWidget* parent)
             }
         }
         qDebug() << "[perf] cont settle timeout — rendering primary page=" << m_primaryPage;
+        m_firstRasterPending = false;   // TR-AG4: trang đầu đã tới lượt — hạ cờ Ở ĐÂY
+        m_firstRasterWait    = 0;
         if (vectorWillRender(m_primaryPage)) {
             qDebug() << "[cont] skip raster request (vector lo) page=" << m_primaryPage;
         } else {
@@ -164,7 +202,11 @@ ContinuousView::ContinuousView(QWidget* parent)
      // page when zoom is high enough that the base page image is being upscaled.
      m_sharpTimer = new QTimer(this);
      m_sharpTimer->setSingleShot(true);
-     m_sharpTimer->setInterval(180);
+     m_sharpTimer->setInterval(60);   // DB-ZOOMNET: 180 -> 60 ms (> nhip lan 40-60 ms: khong ve giua 2 nac)
+     m_fullRegionTimer = new QTimer(this);
+     m_fullRegionTimer->setSingleShot(true);
+     m_fullRegionTimer->setInterval(2500);   // chot an toan: loi giua mat tich (khong ve ve, khong tra rong) ⇒ van xin ca vung. KHONG ngan hon: ca vung moi huy loi dang ve ⇒ may tai nang lam net cham gap doi
+     connect(m_fullRegionTimer, &QTimer::timeout, this, [this] { requestFullRegionNow(); });
      connect(m_sharpTimer, &QTimer::timeout, this, [this]() {
            if (!m_renderer || m_pageCount == 0) {
                qDebug() << "[perf] cont sharp request SKIP reason=chuaCoTaiLieu";
@@ -185,10 +227,9 @@ ContinuousView::ContinuousView(QWidget* parent)
                return;
            }
            if (m_primaryPage < 0) m_primaryPage = pgPrimary;
-           // VUNG SAC NET CHU THICH NGOAI: lam TRUOC nhanh lam net anh NEN duoi day, vi
-           // nhanh do tu bo qua khi anh nen "da du" (dung ca khi nen la VECTOR — lop vector
-           // khong chua annotation nen no khong biet lop bu dang nhoe). Xem requestForeignAnnotRegion.
-           requestForeignAnnotRegion();
+           // (TR-AG4) `requestForeignAnnotRegion()` đã dời xuống DƯỚI chốt hoãn: nếu để
+           // nguyên chỗ này thì mỗi nhịp hoãn 60 ms lại xin vùng chú thích ngoài một lần
+           // (tới 40 lần) — đúng loại tranh khoá mà chốt hoãn sinh ra để tránh.
            const double longSidePt = qMax(m_pageSizePt[m_primaryPage].width(),
                                           m_pageSizePt[m_primaryPage].height());
            const double dpr        = devicePixelRatioF();
@@ -210,13 +251,48 @@ ContinuousView::ContinuousView(QWidget* parent)
            // Ban cu doi chieu voi CONG THUC ly thuyet (zoom * 1.15 * khoGiay) — tuc gia dinh anh
            // luon duoc ve o dung zoom hien tai. Sai: anh dang giu la anh cua zoom CU.
            // ⇒ Doi chieu voi ANH THAT dang co. Thieu pixel that thi moi ve lai.
-           double nenCoPx = qMin(m_zoom * 1.15 * longSidePt, PdfRenderer::kFullRenderMaxPx);
+           // 🔴 DB-ZOOMNET (B): TRUOC day coi nenCoPx = cong thuc ly thuyet khi trang CHUA co anh nen
+           // (cache miss sau zoom) ⇒ tuong "anh nen da du" ⇒ BO lam net ⇒ trang chi la thumbnail phong to
+           // ~1,3 s. Khong co anh that va khong co lop vector thi phai coi la THIEU (nenCoPx = 0).
+           double nenCoPx = 0.0;
            {
                auto it = m_pageImages.constFind(m_primaryPage);
-               if (it != m_pageImages.constEnd() && !it->isNull())
+               if (it != m_pageImages.constEnd() && !it->isNull()) {
                    nenCoPx = qMax(it->width(), it->height());
+               } else {
+                   auto vit = m_vecStore->constFind(m_primaryPage);
+                   const bool hasVector = (vit != m_vecStore->constEnd() && *vit && (*vit)->isReady()
+                                           && (*vit)->isComplete() && !rasterOnlyApplies(m_primaryPage));
+                   if (hasVector)   // lop vector la nen sac net vo han ⇒ khong can vung net
+                       nenCoPx = qMin(m_zoom * 1.15 * longSidePt, PdfRenderer::kFullRenderMaxPx);
+               }
            }
            const double canCoPx = longSidePt * m_zoom * dpr;
+           // ══════════════════════════════════════════════════════════════════
+           // 🔴🔴 TR-AG4 (08/11/2026) — HOÃN VÙNG NÉT KHI TRANG CHÍNH CHƯA CÓ ẢNH.
+           // Đo `--perf-open-probe` (log_ab_after_2): đồng hồ vùng nét bắn 60 ms sau
+           // khi đổi trang, tức TRƯỚC khi lượt vẽ trang chính kịp chạy. Task vùng nét
+           // (RegionRenderTask) giữ `s_pdfiumMutex` tới **6 925 ms** (`[lockhold] ms=
+           // 6925 at RegionRenderTask::Start`) trong lúc nó chỉ chờ `PageCache::s_mutex`
+           // — và lượt vẽ TRANG CHÍNH xếp sau nó ⇒ mở trang 22 s dù việc vẽ chỉ 45 ms.
+           // Vùng nét là lớp phụ (ảnh nền đã đủ nét thì hàm này còn tự bỏ qua ở dưới);
+           // trang chính mới là đường tới hạn. Nay: chưa có ảnh nền + đã xin vẽ trang
+           // chính ⇒ HẸN LẠI 60 ms, tối đa 40 nhịp (2,4 s) rồi cứ xin như cũ — trang
+           // chỉ có vector / vẽ lỗi vẫn có vùng nét, không đói.
+            if (nenCoPx <= 0.0
+                && (m_renderer->isContinuousPageActive(pgPrimary)
+                    || ((m_primaryRequested || m_contSettleTimer->isActive()) && m_sharpDefer < 40))) {
+               ++m_sharpDefer;
+               qDebug() << "[perf] cont sharp HOAN — chua co anh trang chinh, defer="
+                        << m_sharpDefer;
+               m_sharpTimer->start();
+               return;
+           }
+           m_sharpDefer = 0;
+           // VUNG SAC NET CHU THICH NGOAI: lam TRUOC nhanh lam net anh NEN duoi day, vi
+           // nhanh do tu bo qua khi anh nen "da du" (dung ca khi nen la VECTOR — lop vector
+           // khong chua annotation nen no khong biet lop bu dang nhoe). Xem requestForeignAnnotRegion.
+           requestForeignAnnotRegion();
            if (nenCoPx >= canCoPx * 1.02) {
     m_sharpPage = -1;
     m_sharpPixmap = {};
@@ -226,8 +302,8 @@ ContinuousView::ContinuousView(QWidget* parent)
          }
          int scrollX = horizontalScrollBar()->value();
          int scrollY = verticalScrollBar()->value();
-         int vpW = viewport()->width();
-         int vpH = viewport()->height();
+    int vpW = viewport()->width();
+    int vpH = viewport()->height();
          int pg = m_primaryPage;
          int pL = pageLeftX(pg);
          int pT = pageTopY(pg);
@@ -240,8 +316,25 @@ ContinuousView::ContinuousView(QWidget* parent)
              return;
          }
          QRect regionPx(visL - pL, visT - pT, visR - visL, visB - visT);
+         // Da co vung net cung trang/ti le bao tron vung nhin ⇒ khong lam lai.
+         if (m_sharpPage == pg && qAbs(m_sharpScale - m_zoom) < 1e-9 && !m_sharpPixmap.isNull()
+             && m_sharpRegion.contains(regionPx)) {
+             qDebug() << "[perf] cont sharp request SKIP reason=vungNetDaBaoTrum";
+             return;
+         }
          qDebug() << "[perf] cont sharp request page=" << pg << "scale=" << m_zoom << "region=" << regionPx;
-         emit regionNeeded(pg, m_zoom, regionPx);
+         // DB-ZOOMNET (D): vung lon ⇒ xin LOI GIUA truoc (render ~38% dien tich), ca vung sau khi loi xong.
+         if (qint64(regionPx.width()) * regionPx.height() > 600000) {
+             const int cw = regionPx.width() * 62 / 100, ch = regionPx.height() * 62 / 100;
+             const QRect core(regionPx.center().x() - cw / 2, regionPx.center().y() - ch / 2, cw, ch);
+             m_pendFullPage = pg; m_pendFullScale = m_zoom; m_pendFullRect = regionPx; m_pendCoreRect = core;
+             m_fullRegionTimer->start();
+             qDebug() << "[perf] cont sharp request LOI GIUA page=" << pg << "core=" << core;
+             emit regionNeeded(pg, m_zoom, core);
+         } else {
+             m_pendFullPage = -1;
+             emit regionNeeded(pg, m_zoom, regionPx);
+         }
      });
 
      // Retry timer for primary page when rendering is skipped due to maxConcurrent limit.
@@ -330,9 +423,18 @@ ContinuousView::ContinuousView(QWidget* parent)
      });
 
      m_vecPool.setMaxThreadCount(1);
+     m_vecPool.setThreadPriority(QThread::LowPriority);   // DB-ZOOMNET: nhuong UI (xem PdfRenderer ctor)
      m_vecPool.setExpiryTimeout(30000);
 
-     setViewport(new QOpenGLWidget(this));
+     if (auto* glvp = new QOpenGLWidget(this)) {
+         // my thuat vong 42: vung cuoi viewport GL bi sot sau resize (FBO cu con
+         // song) → khong dung partial update, moi khung ve TOAN BO FBO.
+         glvp->setUpdateBehavior(QOpenGLWidget::NoPartialUpdate);
+         setViewport(glvp);
+     }
+     // B3: viewport moi thay o tren phai bat lai mouse tracking (setMouseTracking
+     // o dau ctor chi tac dung tren viewport MAC DINH truoc khi bi thay).
+     viewport()->setMouseTracking(true);
 }
 
 ContinuousView::~ContinuousView()
@@ -358,10 +460,24 @@ if (m_vgrInit) {
 
  // ── Public API ────────────────────────────────────────────────────────────────
 
+void ContinuousView::probeReleaseGl()
+{
+    if (!m_vgrInit) return;
+    auto* glw = qobject_cast<QOpenGLWidget*>(viewport());
+    if (!glw) return;
+    glw->makeCurrent();
+    m_vgr.release();
+    m_vgrInit = false;
+    if (glw->context()) glw->context()->functions()->glFinish();   // Windows: GL 1.0 khong link truc tiep
+    glw->doneCurrent();
+}
+
 void ContinuousView::setDocument(PdfDocument* doc, PdfRenderer* renderer,
                                  const QHash<int, QList<AnnotVisual>>* visualsSrc,
                                  QHash<int, std::shared_ptr<VectorLayer>>* vecStore)
 {
+    m_drawPage = -1;
+    m_drawPoints.clear();
     // Clear any text selection when document changes
     m_selecting = false;
     m_selStart  = m_selEnd = QPoint();
@@ -389,6 +505,7 @@ void ContinuousView::setDocument(PdfDocument* doc, PdfRenderer* renderer,
     m_rasterOnlyPages.clear();
     m_thumbRequested.clear();
     m_pageLowRes.clear();
+    m_pagePreview.clear(); m_pagePreviewMs.clear(); m_pagePreviewInk.clear();
     if (m_retryTimer) m_retryTimer->stop();
     m_pickCandidate = false;
     m_pickPage = -1;
@@ -406,6 +523,7 @@ void ContinuousView::setDocument(PdfDocument* doc, PdfRenderer* renderer,
     if (m_renderer) {
         disconnect(m_continuousPageReadyConn);
         disconnect(m_regionReadyConn);
+        disconnect(m_regionFailedConn);
         disconnect(m_regionNeededConn);
     }
 
@@ -425,24 +543,12 @@ void ContinuousView::setDocument(PdfDocument* doc, PdfRenderer* renderer,
         m_regionReadyConn = connect(
             m_renderer, &PdfRenderer::regionReady,
             this, [this](int pageIndex, double scale, QRect regionPx, QImage img) {
-                if (img.isNull()) {
-                    qDebug() << "[perf] cont SKIP regionReady page=" << pageIndex << "reason=nullImage";
-                    return;
-                }
-                int curPage = pageAtCenter();
-                if (pageIndex != curPage) {
-                    qDebug() << "[perf] cont SKIP regionReady page=" << pageIndex << "reason=notCenterPage center=" << curPage;
-                    return;
-                }
-                if (qAbs(scale - m_zoom) > 1e-9) {
-                    qDebug() << "[perf] cont SKIP regionReady page=" << pageIndex << "reason=zoomMismatch scale=" << scale << "zoom=" << m_zoom;
-                    return;
-                }
-                m_sharpPage = pageIndex;
-                m_sharpScale = scale;
-                m_sharpRegion = regionPx;
-                m_sharpPixmap = QPixmap::fromImage(img);
-                viewport()->update();
+                onRegionReady(pageIndex, scale, regionPx, img);
+            });
+        m_regionFailedConn = connect(
+            m_renderer, &PdfRenderer::regionFailed,
+            this, [this](int pageIndex, double scale, QRect regionPx) {
+                onRegionReady(pageIndex, scale, regionPx, QImage());
             });
         m_regionNeededConn = connect(this, &ContinuousView::regionNeeded,
                                      m_renderer, &PdfRenderer::requestRegion);
@@ -451,6 +557,8 @@ void ContinuousView::setDocument(PdfDocument* doc, PdfRenderer* renderer,
         // (log: "downscale page= 1 from= 3999 to= 821"); do NET thuc su den tu lop phu
         // m_sharpPixmap. Ban cu vut lop phu do moi lan quay lai => trang tut ve ban thu nho => MO.
         // Giu lai la AN TOAN: cho ve da co chot `m_sharpScale == m_zoom`, zoom khac thi tu khong ve.
+        // Re-entering after cancellation must recheck even an unchanged page/zoom.
+        m_primaryPage = -1;
         requestVisiblePages();
         viewport()->update();
         return;
@@ -462,6 +570,7 @@ void ContinuousView::setDocument(PdfDocument* doc, PdfRenderer* renderer,
     // trang dau cua tab vua mo la uu tien cao nhat, khong co cuoc cuon nao de
     // debounce: cache-miss lech settle 400 ms ⇒ ve ngay sau 30 ms.
     m_freshDocument = true;
+    m_firstRasterPending = true;   // TR-AG4: trang đầu của tài liệu mới vẽ NGAY
 if (m_vgrInit) {
          auto* glw = qobject_cast<QOpenGLWidget*>(viewport());
          if (glw) {
@@ -498,6 +607,11 @@ if (m_vgrInit) {
     m_lastEmittedPage = -1;
     // LOI 2 (0921): tai lieu moi => cho phep canh giua lai mot lan (khong giu moc range cua tab cu).
     m_lastHRange = 0;
+    m_lastVpW = -1;   // GIAO-DIEN-ADOBE: moc vpW cua tai lieu truoc khong con dung
+    // tai lieu doi => buoc requestVisiblePages coi la 'trang chinh doi'
+    m_primaryPage = -1;
+    m_lastRequestZoom = -1.0;
+    m_primaryRequested = false;
 
     if (!m_doc || !m_doc->isOpen()) {
         m_pageCount = 0;
@@ -522,24 +636,12 @@ if (m_vgrInit) {
         m_regionReadyConn = connect(
             m_renderer, &PdfRenderer::regionReady,
             this, [this](int pageIndex, double scale, QRect regionPx, QImage img) {
-                if (img.isNull()) {
-                    qDebug() << "[perf] cont SKIP regionReady page=" << pageIndex << "reason=nullImage";
-                    return;
-                }
-                int curPage = pageAtCenter();
-                if (pageIndex != curPage) {
-                    qDebug() << "[perf] cont SKIP regionReady page=" << pageIndex << "reason=notCenterPage center=" << curPage;
-                    return;
-                }
-                if (qAbs(scale - m_zoom) > 1e-9) {
-                    qDebug() << "[perf] cont SKIP regionReady page=" << pageIndex << "reason=zoomMismatch scale=" << scale << "zoom=" << m_zoom;
-                    return;
-                }
-                m_sharpPage = pageIndex;
-                m_sharpScale = scale;
-                m_sharpRegion = regionPx;
-                m_sharpPixmap = QPixmap::fromImage(img);
-                viewport()->update();
+                onRegionReady(pageIndex, scale, regionPx, img);
+            });
+        m_regionFailedConn = connect(
+            m_renderer, &PdfRenderer::regionFailed,
+            this, [this](int pageIndex, double scale, QRect regionPx) {
+                onRegionReady(pageIndex, scale, regionPx, QImage());
             });
 
         m_regionNeededConn = connect(this, &ContinuousView::regionNeeded,
@@ -549,9 +651,68 @@ if (m_vgrInit) {
     rebuildLayout();
     // Scroll to top. Canvas hep hon khung nhin ⇒ can giua ngang (LOI 2).
     verticalScrollBar()->setValue(0);
-    horizontalScrollBar()->setValue(m_canvasW <= viewport()->width()
-                                        ? (m_canvasW - viewport()->width()) / 2 : 0);
+    if (m_pageCount == 0) {
+        horizontalScrollBar()->setValue(0);
+    } else if (m_canvasW <= viewport()->width()) {
+        horizontalScrollBar()->setValue((m_canvasW - viewport()->width()) / 2);
+    } else {
+        centerPageHorizontally(0);
+    }
     requestVisiblePages();
+}
+
+void ContinuousView::requestFullRegionNow()
+{
+    if (m_fullRegionTimer) m_fullRegionTimer->stop();
+    if (m_pendFullPage < 0 || m_pendFullRect.isEmpty() || !m_renderer) { m_pendFullPage = -1; return; }
+    const int pg = m_pendFullPage; const double sc = m_pendFullScale; const QRect r = m_pendFullRect;
+    m_pendFullPage = -1; m_pendCoreRect = QRect(); m_pendFullRect = QRect();
+    if (qAbs(sc - m_zoom) > 1e-9 || pg != pageAtCenter()) return;   // da doi zoom/trang: bo
+    emit regionNeeded(pg, sc, r);
+}
+
+void ContinuousView::onRegionReady(int pageIndex, double scale, QRect regionPx, QImage img)
+{
+    if (img.isNull()) {
+        qDebug() << "[perf] cont SKIP regionReady page=" << pageIndex << "reason=nullImage";
+        // Loi giua tra rong (loi/huy do luot khac) nhung van la loi dang cho ⇒ xin ca vung nhin ngay.
+        if (m_pendFullPage == pageIndex && regionPx == m_pendCoreRect)
+            requestFullRegionNow();
+        return;
+    }
+    int curPage = pageAtCenter();
+    if (pageIndex != curPage) {
+        qDebug() << "[perf] cont SKIP regionReady page=" << pageIndex << "reason=notCenterPage center=" << curPage;
+        m_pendFullPage = -1;
+        return;
+    }
+    if (qAbs(scale - m_zoom) > 1e-9) {
+        qDebug() << "[perf] cont SKIP regionReady page=" << pageIndex << "reason=zoomMismatch scale=" << scale << "zoom=" << m_zoom;
+        m_pendFullPage = -1;
+        return;
+    }
+    // Cung trang + cung ti le thi noi dung pixel trung nhau ⇒ vung nho nam TRONG vung da co khong can thay.
+    const bool daCoBaoTrum = (m_sharpPage == pageIndex && qAbs(m_sharpScale - scale) < 1e-9
+                              && !m_sharpPixmap.isNull() && m_sharpRegion.contains(regionPx));
+    if (!daCoBaoTrum) {
+        m_sharpPage = pageIndex;
+        m_sharpScale = scale;
+        m_sharpRegion = regionPx;
+        m_sharpPixmap = QPixmap::fromImage(img);
+        viewport()->update();
+    }
+    // Loi giua ve xong ⇒ xin tiep ca vung nhin.
+    if (m_pendFullPage == pageIndex && regionPx == m_pendCoreRect)
+        requestFullRegionNow();
+}
+
+void ContinuousView::centerPageHorizontally(int page)
+{
+    if (page < 0 || page >= m_pageCount) return;
+    if (m_canvasW <= viewport()->width()) { m_autoCenterPage = -1; return; }
+    horizontalScrollBar()->setValue(qMax(0, pageLeftX(page) + pageW(page) / 2 - viewport()->width() / 2));
+    m_autoCenterPage = page;
+    m_autoCenterX    = horizontalScrollBar()->value();
 }
 
 void ContinuousView::clearDocument()
@@ -604,9 +765,57 @@ void ContinuousView::setPageLowRes(int pageIndex, const QImage& img)
     // goi o MOI duong co anh (raster day du lan thumbnail tu MainWindow), nen day la chot chung.
     m_vecTriedNoCache.remove(pageIndex);
     QImage lowres = (img.width() >= img.height())
-        ? img.scaledToWidth(qMin(320, img.width()), Qt::SmoothTransformation)
-        : img.scaledToHeight(qMin(320, img.height()), Qt::SmoothTransformation);
+        ? downscaleToWidth(img, qMin(320, img.width()))
+        : downscaleToHeight(img, qMin(320, img.height()));
     m_pageLowRes.insert(pageIndex, QPixmap::fromImage(lowres));
+}
+
+// Dem mau luoi 96x64 khac trang (do "muc" cua anh, khong phu thuoc do phan giai nhieu). 0 neu khong phai anh 32 bit.
+static int inkSample(const QImage& img)
+{
+    if (img.isNull() || img.depth() != 32) return 0;
+    int n = 0;
+    for (int y = 0; y < 64; ++y) {
+        const QRgb* row = reinterpret_cast<const QRgb*>(img.constScanLine(y * img.height() / 64));
+        for (int x = 0; x < 96; ++x)
+            if ((row[x * img.width() / 96] & 0xFFFFFF) != 0xFFFFFF) ++n;
+    }
+    return n;
+}
+
+void ContinuousView::setCachedPagePreview(int pageIndex, const QImage& img)
+{
+    if (img.isNull() || pageIndex < 0 || pageIndex >= m_pageCount) return;
+    if (m_pageImages.contains(pageIndex) || m_pageLowRes.contains(pageIndex)) return;   // da co hinh that/thumbnail: khong de len
+    m_pagePreview.insert(pageIndex, QPixmap::fromImage(img));
+    m_pagePreviewInk.insert(pageIndex, inkSample(img));
+    qDebug().noquote() << "[preview] cache page=" << pageIndex << "w=" << img.width();
+    if (pageVisible(pageIndex)) viewport()->update();
+}
+
+void ContinuousView::setPagePartialPreview(int pageIndex, const QImage& img)
+{
+    if (img.isNull() || img.depth() != 32 || pageIndex < 0 || pageIndex >= m_pageCount) return;
+    if (m_pageImages.contains(pageIndex) || m_pageLowRes.contains(pageIndex)) return;   // da co gi do de nhin
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (now - m_pagePreviewMs.value(pageIndex, 0) < 400) return;   // toi da ~2 ban/giay: tu nho + tao pixmap tren UI
+    // Ban do dang ban dau con trang tron (chua ve duoc net nao) ⇒ de nguyen "Loading..." (trang trang
+    // khong co chu bao la te hon). Lay mau luoi thua, can >= 3 diem khac trang.
+    const int nonWhite = inkSample(img);
+    if (nonWhite < 3) return;
+    // 1.6: da co anh tam / anh cache that cua trang nay ⇒ chi doi khi ban do dang da co muc >= 60% (net mong o do phan giai cao
+    // ra it diem hon): tranh chuyen tu mot ban ve day du sang cac cham thua roi lap lai ve tu dau.
+    if (m_pagePreviewInk.value(pageIndex, 0) > 0 && nonWhite * 10 < m_pagePreviewInk.value(pageIndex) * 6) return;
+    m_pagePreviewInk.insert(pageIndex, nonWhite);
+    m_pagePreviewMs.insert(pageIndex, now);
+    const QImage prevImg = img.format() == QImage::Format_ARGB32 || img.format() == QImage::Format_ARGB32_Premultiplied
+                             || img.format() == QImage::Format_RGB32
+        ? ((img.width() >= img.height()) ? img.scaledToWidth(qMin(1024, img.width()), Qt::FastTransformation)
+                                         : img.scaledToHeight(qMin(1024, img.height()), Qt::FastTransformation))
+        : img;
+    m_pagePreview.insert(pageIndex, QPixmap::fromImage(prevImg));
+    qDebug().noquote() << "[preview] ban ve do dang page=" << pageIndex << "w=" << prevImg.width();
+    if (pageVisible(pageIndex)) viewport()->update();
 }
 
 // 🔴 LƯỢT 36 (mục 2) — handler continuousPageReady gom về một chỗ, VIỆC NẶNG xuống nền.
@@ -627,19 +836,29 @@ void ContinuousView::acceptContinuousImage(int idx, QImage img, double renderedS
         qDebug() << "[perf] cont SKIP continuousPageReady idx=" << idx << "reason=outOfRange count=" << m_pageCount;
         return;
     }
+    if (!pageVisible(idx)) {
+        m_continuousRequested.remove(idx);
+        setPageLowRes(idx, img);
+        return;
+    }
     // Accept any image — even zoom-mismatched — as a temporary placeholder.
     // The settle timer will request a zoom-matched render if needed.
     const double needW = pageSizePt(idx).width() * m_zoom * devicePixelRatioF();
     const bool phaiNho = needW > 1.0 && img.width() > needW * 1.5;
+    // 🔴 UX31-04 (Sol31, 3FL nhập trang 1→5: cacheProbe NEIGHBOR 313 ms): ảnh ARGB32 ~43 MB đổi
+    // premultiplied + thu lowres chạy đồng bộ trên UI cho trang LÁNG GIỀNG. Láng giềng hoặc ảnh >4 Mpx
+    // ⇒ đi đường nền như phaiNho (UI chỉ gán pixmap đã premultiplied sẵn).
+    // shortcut: trang láng giềng đang hiện sẽ thấy lowres/ảnh tạm ~vài chục ms trước khi ảnh nét về.
+    const bool nang = !phaiNho && (idx != m_primaryPage || qint64(img.width()) * img.height() > 4000000);
     m_vecTriedNoCache.remove(idx);   // 2026-09-20: anh day du ve ⇒ xoa dau (xem setPageLowRes)
     m_thumbRequested.remove(idx);    // BAC 2: da co raster, khong can thumbnail nua
     // ⚠️ KHONG dat nhan vao m_pageImageZoom o day neu anh con do lai nen: settle timer
     // doc no de quyet "alreadyFullQuality" — nhan som = anh 357px mang nhan 4000px
     // ⇒ bo ve lai ⇒ KET MO (chinh cai bẫy 31b). Nhan chi ghi khi ANH THAT da nam trong store.
-    if (!phaiNho) m_pageImageZoom[idx] = renderedScale;
+    if (!phaiNho && !nang) m_pageImageZoom[idx] = renderedScale;
     qDebug() << "[perf] cont ACCEPT continuousPageReady idx=" << idx
              << "imgW=" << img.width() << "renderedScale=" << renderedScale
-             << (phaiNho ? "nhoNen=background" : "");
+             << (phaiNho ? "nhoNen=background" : nang ? "nang=background" : "");
     { static const bool dump = qEnvironmentVariableIsSet("TORREADER_DUMP");
       if (dump) {
           const QString fn = QString("contview_dump_p%1.png").arg(idx);
@@ -647,6 +866,9 @@ void ContinuousView::acceptContinuousImage(int idx, QImage img, double renderedS
           qDebug() << "[dump] saved" << fn << "w=" << img.width() << "h=" << img.height();
       } }
     m_continuousRequested.remove(idx);
+    // U2 (flicker CR9 Windows: anh tam -> TRANG TRANG ~280 ms -> anh net): anh se thu nho o nen thi GIU anh tam
+    // toi khi ban thu nho ve (lambda duoi go no), khong go ngay roi de trang trang trong luc cho.
+    if (!phaiNho && !nang) { m_pagePreview.remove(idx); m_pagePreviewMs.remove(idx); m_pagePreviewInk.remove(idx); }
     syncUrgentPrimary();   // L18: trang nay da co anh => tha cho thumbnail
     needAnnotVisuals(idx); // noi dung da san — lay lop bu neu bi DEFER lan 1
     if (idx == m_primaryPage) {
@@ -655,7 +877,7 @@ void ContinuousView::acceptContinuousImage(int idx, QImage img, double renderedS
     }
     const quint64 gen = ++m_contStoreGen[idx];
     const quint64 docGen = m_contDocGen;   // LƯỢT 37: dinh danh tai lieu luc phat hanh thu nhỏ
-    if (!phaiNho) {
+    if (!phaiNho && !nang) {
         m_pageImages[idx] = QPixmap::fromImage(img);
         setPageLowRes(idx, img);
         if (pageVisible(idx))
@@ -673,22 +895,25 @@ void ContinuousView::acceptContinuousImage(int idx, QImage img, double renderedS
         // LƯỢT 37 (reviewer lỗi 1): bỏ bản cũ nếu TÀI LIỆU đã đổi (docGen) HOẶC ảnh mới hơn cùng
         // trang đã về (gen). Trước đây chỉ chặn gen ⇒ đổi tab/đóng tab giữa chừng ghi ảnh tài liệu
         // CŨ vào kho tài liệu MỚI + dán nhãn zoom giả ⇒ trang sai vĩnh viễn (settle không vẽ lại).
-        if (m_contDocGen != docGen || m_contStoreGen.value(idx, 0) != gen) {
+        if (m_contDocGen != docGen || m_contStoreGen.value(idx, 0) != gen || !pageVisible(idx)) {
             ++m_contStaleDrops;
             return;
         }
         if (!res.first.isNull()) {
             m_pageImages[idx] = QPixmap::fromImage(res.first);
             m_pageImageZoom[idx] = renderedScale;          // ghi nhan CUNG LUC voi anh (xem canh o tren)
+            // The view owns its display pixels; release the oversized source bitmap.
+            if (m_renderer) m_renderer->releasePageImage(idx);
         }
         if (!res.second.isNull())
             m_pageLowRes.insert(idx, QPixmap::fromImage(res.second));
+        m_pagePreview.remove(idx); m_pagePreviewMs.remove(idx); m_pagePreviewInk.remove(idx);
         qDebug().noquote() << "[cont] downscale-xong page=" << idx
                            << "to=" << res.first.width();
         if (pageVisible(idx))
             viewport()->update();
     });
-    w->setFuture(QtConcurrent::run([img, needW]() -> QPair<QImage,QImage> {
+    w->setFuture(QtConcurrent::run([img, needW, phaiNho]() -> QPair<QImage,QImage> {
         // LƯỢT 37 bước O (probe-only, env TORREADER_PROBE_DOWNSCALE_DELAY, mặc định 0 ⇒ không ảnh
         // hưởng sản xuất): kéo dài cửa sổ "thu nhỏ đang bay" để probe ĐỔI TAB đúng giữa chừng và
         // chứng minh guard docGen bỏ bản cũ. Đây là cách duy nhất test deterministic một race bất đồng bộ.
@@ -697,6 +922,8 @@ void ContinuousView::acceptContinuousImage(int idx, QImage img, double renderedS
         QImage lowres = (img.width() >= img.height())
             ? img.scaledToWidth(qMin(320, img.width()), Qt::SmoothTransformation)
             : img.scaledToHeight(qMin(320, img.height()), Qt::SmoothTransformation);
+        if (!phaiNho)   // chỉ đổi định dạng ở nền để QPixmap::fromImage trên UI khỏi sao chép
+            return { img.convertToFormat(QImage::Format_ARGB32_Premultiplied), lowres };
         return { img.scaledToWidth(int(needW), Qt::SmoothTransformation), lowres };
     }));
 }
@@ -786,11 +1013,12 @@ void ContinuousView::setZoom(double scale)
     // new renders arrive. Clearing here would cause a blank-page flash.
     zoomAnchored(newZoom, QPointF(viewport()->width() / 2.0, viewport()->height() / 2.0));
 
-    m_sharpPage = -1;
-    m_sharpPixmap = {};
+    // L4: Khong xoa m_sharpPixmap ngay de giu ban mo phong to trong luc cho render vung net moi
     clearForeignAnnotRegion();   // zoom moi => vung sac net cu het hieu luc
     m_primaryPage = -1;
-    m_lastRequestZoom = -1.0;
+    // 🔴 DB-ZOOMNET (A): xem chu thich o wheelEvent — huy render zoom cu ngay, KHONG de -1 lai.
+    if (m_renderer) m_renderer->cancelContinuous();
+    m_lastRequestZoom = m_zoom;
     m_primaryRequested = false;
     m_contSettleTimer->stop();
     // GOC3: don't clear m_continuousRequested — let in-flight renders finish
@@ -810,6 +1038,7 @@ void ContinuousView::setZoom(double scale)
     //   cho moi trang dang nhin thay.
     m_vecBuildArmed = false;
     m_vecTriedNoCache.clear();
+    m_contSettleTimer->setInterval(120);   // DB-ZOOMNET (C): zoom lenh/ nut — ve ngay, khong cho 400 ms
     m_contSettleTimer->start();
 viewport()->update();
  m_zoomTimer->start();
@@ -822,6 +1051,35 @@ viewport()->update();
 void ContinuousView::setDarkMode(bool dark)
 {
     m_darkMode = dark;
+    // 🔴 Spec DC "dải trắng đáy vùng đọc (Tối)": QSS toàn cục KHÔNG ăn vào
+    // scrollbar của QAbstractScrollArea dùng viewport QOpenGLWidget (kiểm chứng
+    // probe magenta — track vẫn 243,243,243). Style TRỰC TIẾP từng scrollbar
+    // theo token của mode hiện tại.
+    const ThemeTokens& t = dark ? BrandTheme::tokensFor(BrandTheme::Mode::Dark)
+                                : BrandTheme::tokensFor(BrandTheme::Mode::Light);
+    // DB-GD (R3/C3): dai cuon MANH 8px, track cung mau mat ban (deskBg) — thumb noi len tren mat ban
+    // thay vi mot dai xam rieng ke sat tay cam splitter (dai nay tung bi nham la "vach" cua tay cam).
+    const QString desk = dark ? QString::fromLatin1(darkHC().deskBg) : QString::fromLatin1(lightHC().deskBg);
+    const QString bar = QStringLiteral(
+        "QScrollBar { background:%1; border:none; padding:0; margin:0; }"
+        "QScrollBar:horizontal { background:%1; height:10px; border:none; }"
+        "QScrollBar::groove:horizontal { background:%1; border:none; }"
+        "QScrollBar::sub-page:horizontal, QScrollBar::add-page:horizontal { background:%1; border:none; }"
+        "QScrollBar::handle:horizontal { background:%2; min-width:24px; margin:2px 0; border-radius:3px; }"
+        "QScrollBar::handle:horizontal:hover { background:%3; margin:1px 0; }"
+        "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width:0; }"
+        "QScrollBar:vertical { background:%1; width:10px; border:none; }"
+        "QScrollBar::groove:vertical { background:%1; border:none; }"
+        "QScrollBar::sub-page:vertical, QScrollBar::add-page:vertical { background:%1; border:none; }"
+        "QScrollBar::handle:vertical { background:%2; min-height:24px; margin:0 2px; border-radius:3px; }"
+        "QScrollBar::handle:vertical:hover { background:%3; margin:0 1px; }"
+        "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }"
+        "QWidget#contCorner { background:%1; border:none; }")
+        .arg(desk, BrandTheme::qssColor(t.sliderBg), BrandTheme::qssColor(t.sliderHover));
+    horizontalScrollBar()->setStyleSheet(bar);
+    verticalScrollBar()->setStyleSheet(bar);
+    if (QWidget* corner = cornerWidget()) corner->setStyleSheet(
+        QStringLiteral("QWidget#contCorner { background:%1; border:none; }").arg(desk));
     viewport()->update();
 }
 
@@ -844,6 +1102,27 @@ int ContinuousView::scrollY() const
     return verticalScrollBar()->value();
 }
 
+ContinuousView::TopAlign ContinuousView::captureTopAlign() const
+{
+    TopAlign a;
+    if (m_pageCount == 0) return a;
+    const int y = verticalScrollBar()->value();
+    a.y = y;
+    if (y > 0) {
+        for (int i = 0; i < m_pageCount; ++i)
+            if (qAbs(pageTopY(i) - y) <= 2) { a.page = i; break; }
+        if (a.page < 0) a.y = -1;   // dang giua trang: de zoomAnchored neo theo tam nhu cu
+    }
+    return a;
+}
+
+void ContinuousView::restoreTopAlign(const TopAlign& a)
+{
+    if (m_pageCount == 0 || a.y < 0) return;
+    if (a.y == 0) verticalScrollBar()->setValue(0);
+    else if (a.page >= 0 && a.page < m_pageCount) verticalScrollBar()->setValue(pageTopY(a.page));
+}
+
 void ContinuousView::restoreScrollY(int y)
 {
     if (m_pageCount == 0) return;
@@ -851,6 +1130,10 @@ void ContinuousView::restoreScrollY(int y)
     qDebug().noquote() << "[cont-scroll] restoreScrollY" << y
                        << "primary=" << m_primaryPage;
     verticalScrollBar()->setValue(qMax(0, y));   // setValue tu clamp theo maximum
+    // Muc 2.1/3.5: vao lai Fast tren cung trang/zoom (Quality->ve markup->Fast) thi primary KHONG doi
+    // nen requestVisiblePages() khong xin gi, trong khi anh raster cua trang da bi bo (markup doi noi dung)
+    // => "Loading..." mai. Buoc danh gia lai de nhu mot lan cuon moi vao trang (cache van trung ngay).
+    m_primaryPage = -1;
     // Khong de vung xem TRANG: xin anh ngay cac trang vuot vao khung nhin sau khi
     // dat lai offset, va bao view ve (setDocument o tren moi reset ve dinh + clear anh).
     requestVisiblePages();
@@ -931,6 +1214,27 @@ void ContinuousView::rebuildLayout()
                 return;
             }
 
+    if (m_twoUp) {
+        // TR-T2 — two-up: trang 1&2, 3&4, … cung mot hang.
+        int maxPairW = 0;
+        for (int i = 0; i < m_pageCount; i += 2) {
+            const int w = pageW(i) + ((i + 1 < m_pageCount) ? kPairGap + pageW(i + 1) : 0);
+            if (w > maxPairW) maxPairW = w;
+        }
+        m_canvasW = maxPairW + kHPad;
+
+        int y = kVPad;
+        for (int i = 0; i < m_pageCount; i += 2) {
+            const int h = qMax(pageH(i), (i + 1 < m_pageCount) ? pageH(i + 1) : 0);
+            m_pageTopY_cache[i] = y;
+            if (i + 1 < m_pageCount) m_pageTopY_cache[i + 1] = y;
+            y += h + kGap;
+        }
+        m_canvasH = (m_pageCount > 0) ? y - kGap + kVPad : 0;
+        updateScrollBars();
+        return;
+    }
+
     // Find widest rendered page for canvas width
     int maxPageW = 0;
     for (int i = 0; i < m_pageCount; ++i) {
@@ -940,14 +1244,14 @@ void ContinuousView::rebuildLayout()
     m_canvasW = maxPageW + kHPad;
 
 // Stack pages top-to-bottom
-            int y = 0;
+            int y = kVPad;  // DB-01: le tren
             QElapsedTimer timerLoop; timerLoop.start();
             for (int i = 0; i < m_pageCount; ++i) {
                 m_pageTopY_cache[i] = y;
                 y += pageH(i) + kGap;
             }
     // Remove the trailing gap after the last page
-    m_canvasH = (m_pageCount > 0) ? y - kGap : 0;
+    m_canvasH = (m_pageCount > 0) ? y - kGap + kVPad : 0;
 
     updateScrollBars();
 }
@@ -956,8 +1260,9 @@ void ContinuousView::updateScrollBars()
 {
     int vpW = viewport()->width();
     int vpH = viewport()->height();
+    const int hv0 = horizontalScrollBar()->value();
 
-    // 🔴 LOI 2 (0921): khi canvas HEP hon khung nhin (trang nho / zoom thap), ban cu
+// 🔴 LOI 2 (0921): khi canvas HEP hon khung nhin (trang nho / zoom thap), ban cu
     // range ngang 0..0 ⇒ scrollX=0, trang dinh MEP TRAI va gian sang phai khi zoom.
     // Vung zoom do dung HANG NGAY (A4 cua so 1500px: zoom < ~245%) nen trieu chung
     // "hay nhay" chua het. Nay: cho range ngang xuong AM — do la luong dem can de
@@ -965,6 +1270,9 @@ void ContinuousView::updateScrollBars()
     //   viewport_x = canvasX - scrollX
     // (paintEvent + moi ham pageLeftX/pageTopY dung chung quy uoc nay; chi scrollX
     //  duoc phep AM). Mac dinh dat GIUA khung nhin khi ca trang lot trong.
+    // UI4-01: refit/zoom-neo de lai lech vai px so voi tam ly thuong; "==" chinh xac lam trang
+    // troi tam sau resize 1280->1600. shortcut: 12px co dinh, neu nguoi dung keo < 12px cung bi canh giua lai.
+    constexpr int kCentreTol = 12;
     const bool fitsW = (m_canvasW <= vpW);
     const int hRange = m_canvasW - vpW;
 
@@ -974,7 +1282,7 @@ void ContinuousView::updateScrollBars()
     // (vd canvas 635 trong vpW 1369: -367; dong sidebar cho vpW 1620 => lech ~125px).
     // Chup TRUOC setRange: "chua keo" = gia tri cu == tam range cu (m_lastHRange/2).
     const bool wasCentred = (m_lastHRange < 0) &&
-                            (horizontalScrollBar()->value() == m_lastHRange / 2);
+                            (qAbs(horizontalScrollBar()->value() - m_lastHRange / 2) <= kCentreTol);
 
     // 🔴 LOI 1 (0921): Qt hien thanh cuon khi min < max; range am ([hRange,0]) nen thanh
     // LUON hien, ke ca khi khong co gi de cuon — an mat ~17px chieu cao o dung truong hop
@@ -1015,6 +1323,26 @@ void ContinuousView::updateScrollBars()
     if (fitsW && (m_lastHRange >= 0 || wasCentred))
         horizontalScrollBar()->setValue(hRange / 2);   // trang giua khung nhin
     m_lastHRange = hRange;
+    if (fitsW) m_autoCenterPage = -1;
+    // dung sai 2px (truoc day so sanh bang) vi tryInitialFit/refit nudges zoom lam lech
+    // moc 1-2 px ma van la "nguoi dung chua keo" — khong nen tat auto-center vi vay.
+    else if (m_autoCenterPage >= 0 && qAbs(hv0 - m_autoCenterX) <= 2) centerPageHorizontally(m_autoCenterPage);
+
+    // GIAO-DIEN-ADOBE (F4/F9, loi verifier vong 8 "trang khong canh giua khi doi panel"):
+    // vpW DOI (dong/mo Navigation pane F4, Tools pane F9, keo splitter, doi co cua so)
+    // thi canh giua lai MIEN la nguoi dung chua tu keo ngang lech tam (hv0 khac tam
+    // canvas tinh theo vpW CU). Truoc day chi co 2 duong phu — recenter khi canvas LOT
+    // trong, va centerPageHorizontally qua moc m_autoCenterX de bi stale sau fit nudges —
+    // nen 3FL (canvas WIDE hon viewport vi co trang ngang) khong duoc canh giua lai.
+    // So sanh TRUC TIEP voi tam canvas cua vpW cu dung cho ca range am lan duong.
+    // Zoom khong doi vpW nen khong roi vao nhanh nay (zoomAnchored tu giu vi tri cu).
+    if (m_lastVpW >= 0 && vpW != m_lastVpW && m_pageCount > 0) {
+        const int cOld = (m_canvasW - m_lastVpW) / 2;   // tam canvas voi viewport CU
+        const int cNew = (m_canvasW - vpW) / 2;         // tam canvas voi viewport MOI
+        if (qAbs(hv0 - cOld) <= kCentreTol)
+            horizontalScrollBar()->setValue(cNew);
+    }
+    m_lastVpW = vpW;
 }
 
 // ── Coordinate helpers ────────────────────────────────────────────────────────
@@ -1029,7 +1357,90 @@ int ContinuousView::pageLeftX(int i) const
 {
     // Center each page horizontally inside the canvas
     int center = m_canvasW / 2;
-    return center - pageW(i) / 2;
+    if (!m_twoUp) return center - pageW(i) / 2;
+
+    // Two-up: can giua CA CAP, trang le nam ben trai, trang chan ben phai.
+    const int a = (i / 2) * 2;
+    const int b = a + 1;
+    const int wa = pageW(a);
+    const int hasB = (b < m_pageCount) ? 1 : 0;
+    const int wb = hasB ? pageW(b) : 0;
+    const int total = hasB ? (wa + kPairGap + wb) : wa;
+    const int left = center - total / 2;
+    return (i == a) ? left : left + wa + kPairGap;
+}
+
+void ContinuousView::setTwoUp(bool on)
+{
+    if (m_twoUp == on) return;
+    m_twoUp = on;
+    rebuildLayout();
+    viewport()->update();
+    updateScrollBars();
+}
+
+QString ContinuousView::probeTwoUpGeometry() const
+{
+    QString s;
+    const int n = qMin(m_pageCount, 4);
+    for (int i = 0; i < n; ++i)
+        s += QStringLiteral("p%1=(%2,%3) ").arg(i + 1).arg(pageLeftX(i)).arg(pageTopY(i));
+    s += QStringLiteral("canvasW=%1").arg(m_canvasW);
+    return s.trimmed();
+}
+
+// TR-T2 — ảnh dựng lại khung nhìn cho probe.
+// Vì sao cần: ở chế độ Fast, viewport là QOpenGLWidget; cửa sổ chạy ẩn thì
+// grabFramebuffer() trả khung trắng (không có GL context thật để đọc lại),
+// nên ảnh chụp two-up ra trống dù view đã vẽ. Hàm này vẽ lại y hệt lớp RASTER
+// mà paintEvent vẽ (nền → nền trắng trang → pixmap trang đang giữ → viền),
+// dùng đúng pageLeftX()/pageTopY()/pageW()/pageH() và đúng vị trí cuộn, nên
+// vị trí hai trang trong ảnh là vị trí thật của view. Lớp vector (GL) bị bỏ.
+QImage ContinuousView::probeSnapshotViewport(int* pagesDrawn, int* pagesWithPixmap) const
+{
+    if (pagesDrawn) *pagesDrawn = 0;
+    if (pagesWithPixmap) *pagesWithPixmap = 0;
+    if (!viewport() || m_pageCount == 0) return QImage();
+
+    const int vpW = viewport()->width();
+    const int vpH = viewport()->height();
+    if (vpW <= 0 || vpH <= 0) return QImage();
+
+    QImage img(vpW, vpH, QImage::Format_ARGB32_Premultiplied);
+    img.fill(m_darkMode ? QColor(darkHC().deskBg) : QColor(lightHC().deskBg));
+
+    QPainter p(&img);
+    p.setRenderHint(QPainter::SmoothPixmapTransform);
+    const int scrollX = horizontalScrollBar()->value();
+    const int scrollY = verticalScrollBar()->value();
+
+    int drawn = 0;
+    int withPix = 0;
+    for (int i = 0; i < m_pageCount; ++i) {
+        const int cx = pageLeftX(i);
+        const int cy = pageTopY(i);
+        const int cw = pageW(i);
+        const int ch = pageH(i);
+        if (cy + ch <= scrollY || cy >= scrollY + vpH) continue;
+        if (cx + cw <= scrollX || cx >= scrollX + vpW) continue;
+
+        const int vx = cx - scrollX;
+        const int vy = cy - scrollY;
+        p.fillRect(vx, vy, cw, ch, Qt::white);   // bb-ok: mau giay
+        const QPixmap px = m_pageImages.value(i);
+        if (!px.isNull() && !px.size().isEmpty()) {
+            p.drawPixmap(QRect(vx, vy, cw, ch), px, px.rect());
+            ++withPix;
+        }
+        p.setPen(m_darkMode ? QColor(255, 255, 255, 46) : QColor(15, 30, 60, 28));  // bb-ok: vien
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(vx - 1, vy - 1, cw + 1, ch + 1);
+        ++drawn;
+    }
+    p.end();
+    if (pagesDrawn) *pagesDrawn = drawn;
+    if (pagesWithPixmap) *pagesWithPixmap = withPix;
+    return img;
 }
 
 int ContinuousView::pageW(int i) const
@@ -1478,9 +1889,18 @@ if (primaryChanged) {
                     qDebug() << "[perf] cont primary cache miss page=" << primary
                              << "— starting 400ms settle";
                     m_vecBuildArmed = false;   // dang cuon => cam dung vector
-                    // 🔴 LƯỢT 33d (J): tab vua mo (doc moi gan) — khong co cuoc cuon
-                    // nao de debounce ⇒ trang dau ve sau 1 ms thay vi 400 ms.
-                    if (m_freshDocument) {
+                    // ── TR-AG4 (08/11/2026): TRANG ĐẦU CỦA TÀI LIỆU MỚI VẼ NGAY ──
+                    // Không có thao tác cuộn nào để debounce; settle chỉ làm chậm
+                    // 120–400 ms (đo TR-AG2 §4.1: 126 ms). Ép interval về 0 thay vì
+                    // tin `m_contSettleTimer` đang mang interval nào (setZoom đã đổi
+                    // nó thành 120 ms). Các lượt sau vẫn debounce như cũ.
+                    if (m_firstRasterPending) {
+                        // KHÔNG hạ cờ ở đây: đồng hồ có thể bắn khi tài liệu CHƯA
+                        // gắn xong ("cont SKIP page=… reason=noDoc") ⇒ hạ sớm là mất
+                        // tác dụng. Cờ chỉ hạ ở handler settle, lúc THẬT SỰ đặt lệnh vẽ.
+                        qDebug() << "[perf] cont settle NON ly do=trang-dau page=" << primary;
+                        m_contSettleTimer->start(0);
+                    } else if (m_freshDocument) {
                         m_freshDocument = false;
                         qDebug() << "[perf] cont settle NON ly do=doc-moi page=" << primary;
                         m_contSettleTimer->start(1);
@@ -1506,7 +1926,7 @@ if (primaryChanged) {
                 // Chi giu vung nhin +-1 trang. Trang A1 render o 4000 px ton ~43 MB/anh, giu +-4
                 // la ~450 MB chi rieng kho nay => tien trinh phinh qua 2 GB va Windows bat dau trao
                 // bo nho ra dia, do chinh la cai "Not Responding" khi cuon.
-                const int kKeepMargin = 1;
+                const int kKeepMargin = 0;
                 int keepFirst = qMax(0, first - kKeepMargin);
                 int keepLast  = qMin(m_pageCount - 1, last + kKeepMargin);
                 for (auto it = m_pageImages.begin(); it != m_pageImages.end(); ) {
@@ -1534,9 +1954,18 @@ if (primaryChanged) {
                                             && (*m_vecStore->constFind(i))->isReady()
                                             && (*m_vecStore->constFind(i))->isComplete()
                                             && !rasterOnlyApplies(i));
-                    const bool hasLow = m_pageLowRes.contains(i);
-                    if (!hasImg && !hasVector && !hasLow)
-                        emit needThumbnail(i);
+                    bool hasLow = m_pageLowRes.contains(i);
+                    if (!hasImg && !hasVector && !hasLow) {
+                        if (m_renderer) {
+                            const QImage bc = m_renderer->bestCachedForPage(i);
+                            if (!bc.isNull()) {
+                                setPageLowRes(i, bc);
+                                hasLow = true;
+                            }
+                        }
+                        if (!hasLow)
+                            emit needThumbnail(i);
+                    }
                 }
         const qint64 _m=_e.elapsed(); if(_m>20) qDebug().noquote()<<"[scrollms] requestVisiblePages ms="<<_m;
         }
@@ -1557,6 +1986,7 @@ void ContinuousView::requestNeighborPages()
     int pages[] = {m_primaryPage - 1, m_primaryPage + 1};
     for (int i : pages) {
         if (i < 0 || i >= m_pageCount) continue;
+        if (!pageVisible(i)) continue;
         if (vectorWillRender(i)) {
             qDebug() << "[cont] skip raster request (vector lo) page=" << i;
             continue;
@@ -1636,21 +2066,12 @@ void ContinuousView::requestContinuousRender(int page, double scale)
 
 bool ContinuousView::vectorWillRender(int pg) const
 {
-    // Trang chi ve raster (markup khong overlay duoc): lop vector khong duoc giu
-    // chan raster, mac du buildPrimaryVectorLayer co the da dung lai lop do.
-    if (!rasterOnlyApplies(pg))
-        return false;
-    // Lop DA san sang → chac chan ve bang vector.
-    auto it = m_vecStore->constFind(pg);
-    if (it != m_vecStore->constEnd() && *it && (*it)->isReady() && (*it)->isComplete())
-        return true;
-    // Dang dung → chi duoc bo raster trong mot HAN NGAN. Qua han thi PHAI cho raster
-    // chay, khong duoc cho vo han (day chinh la loi lam Continuous trang tron).
-    const auto bs = m_vecBuildStart.constFind(pg);
-    if (bs != m_vecBuildStart.constEnd()) {
-        const qint64 age = QDateTime::currentMSecsSinceEpoch() - *bs;
-        if (age < kVectorGraceMs) return true;
-    }
+    // Muc 2.1/3.5 (nghiem thu 27/10): ban cu tra true khi trang LA raster-only (rasterOnlyApplies)
+    // ma lop vector da san sang -> bo yeu cau raster, trong khi paintEvent KHONG ve vector cho trang
+    // raster-only => o trang "Loading..." mai (vd: xem trang co comment ngoai o Fast, sang Quality ve markup, tro lai Fast).
+    // Trang KHONG raster-only thi ban cu da tra false (raster van duoc xin nhu bay gio) => hanh vi
+    // cua moi trang khac KHONG doi. Raster luon duoc xin.
+    (void)pg;
     return false;
 }
 
@@ -1807,7 +2228,13 @@ for (int pg = lo; pg <= hi; ++pg) {
             w->deleteLater();
             m_vecBuilding.remove(pg);
             m_vecBuildStart.remove(pg);
-            if (w->result()) { m_vecStore->insert(pg, layer); m_vecTriedNoCache.remove(pg); }
+            const auto current = m_vecStore->value(pg);
+            if (w->result()) {
+                // A layer may have arrived from MainWindow while this cache read was in flight.
+                if (!current || !current->isReady() || !current->isComplete())
+                    m_vecStore->insert(pg, layer);
+                m_vecTriedNoCache.remove(pg);
+            }
             else { m_vecTriedNoCache.insert(pg); }
             qDebug().noquote() << "[cont] vecLayer" << (w->result() ? "READY" : "SKIP")
                                << "page=" << pg << "cached=" << m_vecStore->size();
@@ -1933,7 +2360,9 @@ void ContinuousView::buildPrimaryVectorLayer()
         m_vecBuilding.remove(pg);
         m_vecBuildStart.remove(pg);
         if (w->result() && pg == m_primaryPage) {
-            m_vecStore->insert(pg, layer);
+            const auto current = m_vecStore->value(pg);
+            if (!current || !current->isReady() || !current->isComplete())
+                m_vecStore->insert(pg, layer);
             qDebug().noquote() << "[contvec] BUILD-PRIMARY READY pg=" << pg;
             needAnnotVisuals(pg);
             viewport()->update();
@@ -1979,6 +2408,8 @@ void ContinuousView::buildPrimaryVectorLayer()
 
 void ContinuousView::setTool(PdfGpuView::ViewTool tool) {
     m_tool = tool;
+    m_drawPage = -1;
+    m_drawPoints.clear();
     m_selecting = false;   // huy vung chon dang keo khi doi cong cu
     m_selDragging = false;
     stopAutoScroll();
@@ -1991,7 +2422,9 @@ void ContinuousView::setTool(PdfGpuView::ViewTool tool) {
         clearDragTarget();
     }
     viewport()->setCursor(tool == PdfGpuView::ViewTool::SelectText
-                              ? Qt::IBeamCursor : Qt::ArrowCursor);
+                              ? Qt::IBeamCursor : tool == PdfGpuView::ViewTool::Pan
+                              ? Qt::ArrowCursor : Qt::CrossCursor);
+    viewport()->update();
 }
 
 void ContinuousView::setAllHighlights(const QHash<int, QList<QRectF>>& byPage,
@@ -2272,7 +2705,20 @@ void ContinuousView::setSelectResizable(bool on) {
     viewport()->update();
 }
 
+void ContinuousView::startMarquee(int page, const QPoint& widgetPos) {
+    m_marquee = true;
+    m_marqPage = page;
+    m_marqStartCanvas = m_marqEndCanvas = widgetPos + QPoint(horizontalScrollBar()->value(), verticalScrollBar()->value());
+    viewport()->update();
+}
+
+void ContinuousView::setSelectedGroup(const QList<QRectF>& rectsDisp) {
+    m_groupRects = rectsDisp;
+    viewport()->update();
+}
+
 void ContinuousView::clearSelectedAnnot() {
+    m_groupRects.clear();
     m_hasSel = false;
     m_selPage = -1;
     m_selResizable = false;
@@ -2407,6 +2853,19 @@ void ContinuousView::probeSimulatePickDrag(int page, const QPointF& pressDisp, c
     }
 }
 
+void ContinuousView::prewarmGl()
+{
+    auto* glw = qobject_cast<QOpenGLWidget*>(viewport());
+    if (!glw || glw->isValid() || isVisible()) return;
+    QElapsedTimer t; t.start();
+    m_warmDraw = true;
+    show();                        // khong processEvents giua show/hide => khong ve ra man hinh
+    const QImage img = glw->grabFramebuffer();
+    hide();
+    m_warmDraw = false;
+    qDebug().noquote() << "[glwarm] ContinuousView prewarm ms=" << t.elapsed() << "valid=" << glw->isValid() << "img=" << img.size();
+}
+
 // ── QAbstractScrollArea overrides ─────────────────────────────────────────────
 
 void ContinuousView::scrollContentsBy(int /*dx*/, int /*dy*/)
@@ -2445,13 +2904,16 @@ void ContinuousView::paintEvent(QPaintEvent* /*event*/)
 
     QElapsedTimer paintTimer;
     paintTimer.start();
+    qint64 pfShadow = 0, pfVec = 0, pfFgn = 0, pfPix = 0, pfRest = 0, pfT = 0; int pfPages = 0;   // DB-ZOOMNET: do paint
+    QElapsedTimer pfClock; pfClock.start();
 
     QPainter p(viewport());
+    if (pfClock.elapsed() > 30) qDebug().noquote() << "[paintprof] QPainter begin ms=" << pfClock.elapsed();   // DB-ZOOMNET2
     p.setRenderHint(QPainter::SmoothPixmapTransform);
 
     // Background
-    // Mau nen ban (sau to giay) theo theme HC: dark => #000000, light => bgAlt.
-    QColor bg = m_darkMode ? QColor(darkHC().deskBg) : QColor(lightHC().deskBg);
+    // Mau nen ban (sau to giay) theo theme HC: dark => #000000, light => bgAlt. bb-ok
+    QColor bg = m_darkMode ? QColor(darkHC().deskBg) : QColor(lightHC().deskBg);  // bb-ok: mau du lieu/overlay/test
     p.fillRect(viewport()->rect(), bg);
 
     if (m_pageCount == 0) {
@@ -2460,6 +2922,11 @@ void ContinuousView::paintEvent(QPaintEvent* /*event*/)
         // => chu be/bien dang (owner bao r33h). Man chao bay gio la tab "Welcome"
         // (PdfView widget thuong, ve bang CPU) — MainWindow an ContinuousView khi
         // khong con tai lieu nao. Chi giu nen ban.
+        if (m_warmDraw) {   // DB-ZOOMNET2: nap texture lon 1 lan de driver khoi tao duong ve anh
+            QImage im(1234, 872, QImage::Format_ARGB32_Premultiplied); im.fill(Qt::white);
+            const QPixmap px = QPixmap::fromImage(im);
+            p.drawPixmap(viewport()->rect(), px, px.rect());
+        }
         return;
     }
 
@@ -2467,6 +2934,14 @@ void ContinuousView::paintEvent(QPaintEvent* /*event*/)
     int scrollY = verticalScrollBar()->value();
     int vpW     = viewport()->width();
     int vpH     = viewport()->height();
+
+    // 🔍 Z2-TAMTHOI: do CV thuc su ve voi zoom/viewport nao (chan 200ms/lan).
+    { static QElapsedTimer sTh; if (!sTh.isValid() || sTh.elapsed() > 200) {
+        sTh.start();
+        qDebug().noquote() << "[z2dbg] CV paint zoom=" << m_zoom << "vp=" << vpW << "x" << vpH
+                           << "canvasW=" << m_canvasW << "pages=" << m_pageCount
+                           << "pageW0=" << pageW(0);
+    } }
 
     // Nghiem thu bang so (SPEC_SEARCH_STATE_R3): dem highlight duoc ve.
     int hlTotalPages = 0;
@@ -2490,12 +2965,31 @@ void ContinuousView::paintEvent(QPaintEvent* /*event*/)
         int vx = cx - scrollX;
         int vy = cy - scrollY;
 
+        ++pfPages; pfT = pfClock.nsecsElapsed();
         // Drop shadow (offset 4 px, semi-transparent)
-        p.fillRect(vx + kShadow, vy + kShadow, cw, ch, QColor(0, 0, 0, 80));
+        // DB-01: bong mem nhieu lop (truoc: khoi den cung lech kShadow)
+        // DB-ZOOMNET: bong chi nhin thay o VIEN NGOAI trang (trang duoc to trang de len) ⇒ chi to phan
+        // nam ngoai trang, giam fill-rate 8 lop x ca khoi; hinh anh y het.
+        {
+            const QRect pageRect(vx, vy, cw, ch);
+            const QColor shadowCol = m_darkMode ? QColor(0, 0, 0, 34) : QColor(15, 30, 60, 12);  // bb-ok: mau du lieu/overlay/test
+            for (int li = 1; li <= 8; ++li) {
+                const QRect layer(vx - li + 1, vy - li + 5, cw + 2 * li - 2, ch + 2 * li - 2);
+                const QRegion ring = QRegion(layer).subtracted(QRegion(pageRect));
+                for (const QRect& rr : ring)
+                    p.fillRect(rr, shadowCol);
+            }
+        }
+
+        // DB-01: vien 1px tach trang khoi nen (sang: xam mo; toi: sang mo)
+        p.setPen(m_darkMode ? QColor(255, 255, 255, 46) : QColor(15, 30, 60, 28));  // bb-ok: mau du lieu/overlay/test
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(vx - 1, vy - 1, cw + 1, ch + 1);
 
         // White page background
-        p.fillRect(vx, vy, cw, ch, Qt::white);
+        p.fillRect(vx, vy, cw, ch, Qt::white);  // bb-ok: mau du lieu/overlay/test
 
+        pfShadow += pfClock.nsecsElapsed() - pfT; pfT = pfClock.nsecsElapsed();
         // Vector overlay
         bool drewVector = false;
         auto vit = m_vecStore->constFind(i);
@@ -2563,6 +3057,8 @@ void ContinuousView::paintEvent(QPaintEvent* /*event*/)
 QElapsedTimer _dt; _dt.start();
                     m_vgr.draw(*(*vit), mvp, QSize(vpW, vpH), pxPerPt);
                     const qint64 _dms = _dt.elapsed(); if (_dms > 30) qDebug().noquote() << "[contpaint] vgr.draw page=" << i << " ms=" << _dms;
+                    if (m_vgr.takePendingUploads())   // tile chu con thieu texture ⇒ ve tiep khung sau, KHONG dung hinh
+                        QMetaObject::invokeMethod(viewport(), "update", Qt::QueuedConnection);
                     
                     if (prevOn)
                         gl->glScissor(prevBox[0], prevBox[1], prevBox[2], prevBox[3]);
@@ -2576,6 +3072,7 @@ QElapsedTimer _dt; _dt.start();
             }
         }
 
+        pfVec += pfClock.nsecsElapsed() - pfT; pfT = pfClock.nsecsElapsed();
         // Lop bu foreign annot (C1): ve DE LEN lop vector ngay sau khi lop vector xong
         // (cho drewVector == true), lam GIONG PdfGpuView::drawForeignAnnotLayers — dung
         // he toa do (vx, vy, cw, ch) cua trang i trong ContinuousView.
@@ -2603,35 +3100,93 @@ QElapsedTimer _dt; _dt.start();
             }
         }
 
+        pfFgn += pfClock.nsecsElapsed() - pfT; pfT = pfClock.nsecsElapsed();
         // Page content — skip raster + sharp region when vector layer is present
         if (!drewVector) {
             if (m_pageImages.contains(i)) {
                 const QPixmap& px = m_pageImages[i];
-                p.drawPixmap(QRect(vx, vy, cw, ch), px, px.rect());
-                if (i == m_sharpPage && qAbs(m_sharpScale - m_zoom) < 1e-9 && !m_sharpPixmap.isNull()) {
-                    p.drawPixmap(QPoint(vx + m_sharpRegion.x(), vy + m_sharpRegion.y()), m_sharpPixmap);
+                {   // DB-ZOOMNET: do rieng tung lenh ve anh nen (lan dau cua moi pixmap = nap texture GL)
+                    static QSet<qint64> sSeen; const qint64 ck = px.cacheKey();
+                    const bool lanDau = !sSeen.contains(ck); if (lanDau) { if (sSeen.size() > 256) sSeen.clear(); sSeen.insert(ck); }
+                    QElapsedTimer dt; dt.start();
+                    p.drawPixmap(QRect(vx, vy, cw, ch), px, px.rect());
+                    if (dt.elapsed() > 30)
+                        qDebug().noquote() << "[paintprof] drawPixmap nen page=" << i << "px=" << px.width() << "x" << px.height()
+                                           << "ms=" << dt.elapsed() << (lanDau ? "LAN-DAU" : "lai");
+                }
+                if (i == m_sharpPage && !m_sharpPixmap.isNull()) {
+                    if (qAbs(m_sharpScale - m_zoom) < 1e-9) {
+                        QElapsedTimer dt2; dt2.start();
+                        p.drawPixmap(QPoint(vx + m_sharpRegion.x(), vy + m_sharpRegion.y()), m_sharpPixmap);
+                        if (dt2.elapsed() > 30)
+                            qDebug().noquote() << "[paintprof] drawPixmap vungnet ms=" << dt2.elapsed() << m_sharpPixmap.size();
+                    } else if (m_sharpScale > 1e-6) {
+                        const double ratio = m_zoom / m_sharpScale;
+                        const QRect targetR(vx + qRound(m_sharpRegion.x() * ratio),
+                                            vy + qRound(m_sharpRegion.y() * ratio),
+                                            qMax(1, qRound(m_sharpPixmap.width() * ratio)),
+                                            qMax(1, qRound(m_sharpPixmap.height() * ratio)));
+                        p.drawPixmap(targetR, m_sharpPixmap, m_sharpPixmap.rect());
+                    }
                 }
             } else if (m_pageLowRes.contains(i)) {
                 // Chua co anh full va chua co lop vector: ve ban THO keo gian ra,
                 // giong PaintTile(renderMissing) cua SumatraPDF. Mo nhung CO HINH —
                 // tuyet doi khong de trang trang.
-                p.fillRect(vx, vy, cw, ch, m_darkMode ? QColor(45, 45, 45) : Qt::white);
+                p.fillRect(vx, vy, cw, ch, m_darkMode ? QColor(45, 45, 45) : Qt::white);  // bb-ok: mau du lieu/overlay/test
                 const QPixmap& lo = m_pageLowRes[i];
                 p.drawPixmap(QRect(vx, vy, cw, ch), lo, lo.rect());
+                // 🔴 DB-ZOOMNET (D): chua co anh nen toan trang ⇒ de VUNG NET (dung do phan giai
+                // man hinh, ve nhanh) len thumbnail — vung dang nhin nét ngay thay vi cho ca to 4000 px.
+                if (i == m_sharpPage && !m_sharpPixmap.isNull()) {
+                    if (qAbs(m_sharpScale - m_zoom) < 1e-9) {
+                        p.drawPixmap(QPoint(vx + m_sharpRegion.x(), vy + m_sharpRegion.y()), m_sharpPixmap);
+                    } else if (m_sharpScale > 1e-6) {
+                        const double ratio = m_zoom / m_sharpScale;
+                        const QRect targetR(vx + qRound(m_sharpRegion.x() * ratio),
+                                            vy + qRound(m_sharpRegion.y() * ratio),
+                                            qMax(1, qRound(m_sharpPixmap.width() * ratio)),
+                                            qMax(1, qRound(m_sharpPixmap.height() * ratio)));
+                        p.drawPixmap(targetR, m_sharpPixmap, m_sharpPixmap.rect());
+                    }
+                }
                 qDebug().noquote() << "[bac2] ve bang thumbnail page=" << i;
+            } else if (m_pagePreview.contains(i)) {
+                // 1027: trang nang (CAD hang trieu object) — ban ve DO DANG cua lat progressive hien truoc,
+                // thay vi "Loading..." suot 10–20 s. Mo/thieu nhung CO HINH; anh that ve toi se de len.
+                p.fillRect(vx, vy, cw, ch, m_darkMode ? QColor(45, 45, 45) : Qt::white);  // bb-ok: mau du lieu/overlay/test
+                const QPixmap& pv = m_pagePreview[i];
+                p.drawPixmap(QRect(vx, vy, cw, ch), pv, pv.rect());
+                { static bool once = false; if (!once) { once = true; qDebug().noquote() << "[preview] VE LAN DAU (ContinuousView) page=" << i << "t_ms=" << EarlyOpen::sinceProcessStartMs(); } }
             } else {
-                // Khong co gi de ve — nen tron + bao "Loading" de user khong tuong
-                // treo roi bam chong lam app Not Responding (owner 30/08). Chu bien
-                // mat khi co noi dung (vector/raster/lowres) ve de len.
-                p.fillRect(vx, vy, cw, ch, m_darkMode ? QColor(45, 45, 45) : Qt::white);
-                // LUOT 42 (30/09): chu Loading ve qua QImage CPU, khong qua glyph
-                // cache GL (viewport la QOpenGLWidget, xem LoadingBadge.h).
-                const QColor loadingColor = m_darkMode ? QColor(190, 190, 190) : QColor(150, 150, 150);
-                const QImage badge = loadingBadgeImage(QStringLiteral("Loading..."), 11, false,
-                                                        loadingColor, devicePixelRatioF());
-                drawLoadingBadge(p, QRectF(vx, vy, cw, ch * 0.9), badge);
+                // L3: Thu lay ban mo tu cache muc thap (bestCachedForPage) truoc khi buoc phai ve Loading
+                QImage fallback;
+                if (m_renderer) {
+                    fallback = m_renderer->bestCachedForPage(i);
+                }
+                if (!fallback.isNull()) {
+                    setPageLowRes(i, fallback);
+                    p.fillRect(vx, vy, cw, ch, m_darkMode ? QColor(45, 45, 45) : Qt::white);  // bb-ok: mau du lieu/overlay/test
+                    const QPixmap& lo = m_pageLowRes[i];
+                    p.drawPixmap(QRect(vx, vy, cw, ch), lo, lo.rect());
+                } else {
+                    // Khong co gi de ve — nen tron + bao "Loading" de user khong tuong
+                    // treo roi bam chong lam app Not Responding (owner 30/08). Chu bien
+                    // mat khi co noi dung (vector/raster/lowres) ve de len.
+                    p.fillRect(vx, vy, cw, ch, m_darkMode ? QColor(45, 45, 45) : Qt::white);  // bb-ok: mau du lieu/overlay/test
+                    // LUOT 42 (30/09): chu Loading ve qua QImage CPU, khong qua glyph
+                    // cache GL (viewport la QOpenGLWidget, xem LoadingBadge.h).
+                    const QColor loadingColor = m_darkMode ? QColor(190, 190, 190) : QColor(150, 150, 150);  // bb-ok: mau du lieu/overlay/test
+                    const QImage badge = loadingBadgeImage(QStringLiteral("Loading..."), 11, false,
+                                                            loadingColor, devicePixelRatioF());
+                    drawLoadingBadge(p, QRectF(vx, vy, cw, ch * 0.9), badge);
+                }
             }
         }
+
+        pfPix += pfClock.nsecsElapsed() - pfT; pfT = pfClock.nsecsElapsed();
+        // DB-01: che do Toi — ha do chay cua giay trang (~10%) de khong choi tren nen toi; net ve giu nguyen.
+        if (m_darkMode) p.fillRect(vx, vy, cw, ch, QColor(0, 0, 0, 12));  // bb-ok: mau du lieu/overlay/test
 
         // Search highlights cua trang nay — chi ve trang dang trong vung nhin.
         auto hit = m_highlightsByPage.constFind(i);
@@ -2647,11 +3202,13 @@ QElapsedTimer _dt; _dt.start();
                 double hw = nr.width() / pwPt * cw;
                 double hh = nr.height() / phPt * ch;
                 if (i == m_highlightCurrentPage && hi == m_highlightCurrentIdx) {
-                    p.fillRect(QRectF(hx, hy, hw, hh), QColor(255, 140, 0, 220));
-                    p.setPen(QPen(QColor(200, 80, 0, 240), 2.0));
+                    // Vong 18 (Z4): match hien hanh MO trong suot kieu Adobe (truoc
+                    // day cam dac 220 — gop y "highlight cam đạc" vong 18).
+                    p.fillRect(QRectF(hx, hy, hw, hh), QColor(255, 140, 0, 110));  // bb-ok: mau du lieu/overlay/test
+                    p.setPen(QPen(QColor(200, 80, 0, 170), 1.5));  // bb-ok: mau du lieu/overlay/test
                     p.drawRect(QRectF(hx, hy, hw, hh));
                 } else {
-                    p.fillRect(QRectF(hx, hy, hw, hh), QColor(255, 220, 0, 90));
+                    p.fillRect(QRectF(hx, hy, hw, hh), QColor(255, 220, 0, 90));  // bb-ok: mau du lieu/overlay/test
                 }
                 ++hlDrawnRects;
             }
@@ -2671,7 +3228,7 @@ QElapsedTimer _dt; _dt.start();
                 double hy = vy + nr.y() / phPt * ch;
                 double hw = nr.width() / pwPt * cw;
                 double hh = nr.height() / phPt * ch;
-                p.fillRect(QRectF(hx, hy, hw, hh), QColor(0, 102, 204, 89));  // rgba(0,102,204,0.35)
+                p.fillRect(QRectF(hx, hy, hw, hh), QColor(0, 102, 204, 89));  // rgba(0,102,204,0.35) bb-ok
             }
         }
 
@@ -2685,13 +3242,14 @@ QElapsedTimer _dt; _dt.start();
             double fw = m_flashRect.width()  / (pwPt > 0 ? pwPt : 1.0) * cw;
             double fh = m_flashRect.height() / (phPt > 0 ? phPt : 1.0) * ch;
             double fade = qBound(0.0, 1.0 - m_flashClock.elapsed() / 1000.0, 1.0);
-            p.setPen(QPen(QColor(255, 120, 0, int(255 * fade)),
+            p.setPen(QPen(QColor(255, 120, 0, int(255 * fade)),  // bb-ok: mau du lieu/overlay/test
                           qMax(1.5, 2.0 * m_zoom)));
             p.setBrush(Qt::NoBrush);
             p.drawRect(QRectF(fx, fy, fw, fh));
         }
     }
 
+    const qint64 pfLoopEnd = pfClock.nsecsElapsed();
     // ── BAC 2 (SPEC_SMOOTH_123 31/08): yeu cau thumbnail cho trang visible chua co noi dung ─
     for (int i = 0; i < m_pageCount; ++i) {
         int cx = pageLeftX(i), cy = pageTopY(i), cw2 = pageW(i), ch2 = pageH(i);
@@ -2763,6 +3321,12 @@ QElapsedTimer _dt; _dt.start();
         }
     }
     if (m_visualsSrc && !m_visualsSrc->isEmpty()) {
+        // GL without multisampling ignores path antialiasing; rasterize just the viewport overlay.
+        QImage overlay(viewport()->size() * viewport()->devicePixelRatioF(), QImage::Format_ARGB32_Premultiplied);
+        overlay.setDevicePixelRatio(viewport()->devicePixelRatioF());
+        overlay.fill(Qt::transparent);
+        {
+        QPainter p(&overlay);
         p.setRenderHint(QPainter::Antialiasing, true);
         for (int i = 0; i < m_pageCount; ++i) {
             auto vit = m_visualsSrc->constFind(i);
@@ -2790,7 +3354,7 @@ QElapsedTimer _dt; _dt.start();
                 if (isDragged) { p.save(); p.translate(m_dragPixelDelta); }
                 QPointF dOrig(vx + av.rect.x() * m_zoom, vy + av.rect.y() * m_zoom);
                 QRectF dRect(dOrig, QSizeF(av.rect.width() * m_zoom, av.rect.height() * m_zoom));
-                QPen strokePen(av.stroke.isValid() ? av.stroke : QColor(Qt::red), qMax(1.0, av.border * m_zoom));
+                QPen strokePen(av.stroke.isValid() ? av.stroke : QColor(Qt::red), qMax(1.0, av.border * m_zoom));  // bb-ok: mau du lieu/overlay/test
                 p.setPen(strokePen);
                 p.setBrush(av.fill.isValid() && av.fill.alpha() > 0 ? QBrush(av.fill) : Qt::NoBrush);
 
@@ -2814,14 +3378,14 @@ QElapsedTimer _dt; _dt.start();
                         break;
                     case FPDF_ANNOT_HIGHLIGHT: {
                         if (!av.quads.isEmpty()) {
-                            p.setBrush(QColor(255, 255, 0, 90));
+                            p.setBrush(QColor(255, 255, 0, 90));  // bb-ok: mau du lieu/overlay/test
                             p.setPen(Qt::NoPen);
                             for (const QRectF& qr : av.quads) {
                                 QPointF qo(vx + qr.x() * m_zoom, vy + qr.y() * m_zoom);
                                 p.drawRect(QRectF(qo, QSizeF(qr.width() * m_zoom, qr.height() * m_zoom)));
                             }
                         } else {
-                            p.setBrush(QColor(255, 255, 0, 90));
+                            p.setBrush(QColor(255, 255, 0, 90));  // bb-ok: mau du lieu/overlay/test
                             p.setPen(Qt::NoPen);
                             p.drawRect(dRect);
                         }
@@ -2850,7 +3414,7 @@ QElapsedTimer _dt; _dt.start();
                         if (av.hasFill && av.fill.isValid() && av.fill.alpha() > 0)
                             p.fillRect(dRect, av.fill);
                         if (av.border > 0.0f) {
-                            p.setPen(QPen(av.stroke.isValid() ? av.stroke : QColor(Qt::black),
+                            p.setPen(QPen(av.stroke.isValid() ? av.stroke : QColor(Qt::black),  // bb-ok: mau du lieu/overlay/test
                                           qMax(1.0, av.border * m_zoom)));
                             p.setBrush(Qt::NoBrush);
                             p.drawRect(dRect);
@@ -2871,10 +3435,10 @@ QElapsedTimer _dt; _dt.start();
                     }
                     case FPDF_ANNOT_TEXT: {
                         QRectF badge(dRect.center().x() - 14, dRect.center().y() - 14, 28, 28);
-                        p.setBrush(QColor(245, 158, 11, 220));
-                        p.setPen(QColor(180, 100, 0, 200));
+                        p.setBrush(QColor(245, 158, 11, 220));  // bb-ok: mau du lieu/overlay/test
+                        p.setPen(QColor(180, 100, 0, 200));  // bb-ok: mau du lieu/overlay/test
                         p.drawRoundedRect(badge, 6, 6);
-                        p.setPen(Qt::white);
+                        p.setPen(Qt::white);  // bb-ok: mau du lieu/overlay/test
                         QFont fnt = p.font(); fnt.setPointSize(10); fnt.setBold(true); p.setFont(fnt);
                         p.drawText(badge, Qt::AlignCenter, "N");
                         break;
@@ -2884,6 +3448,29 @@ QElapsedTimer _dt; _dt.start();
                 if (isDragged) p.restore();
             }
         }
+        }
+        p.drawImage(QPointF(0, 0), overlay);
+    }
+
+    if (m_drawPage >= 0 && !m_drawPoints.isEmpty()) {
+        p.save();
+        p.setPen(QPen(Qt::blue, 2, Qt::DashLine)); // bb-ok: drawing preview
+        p.setBrush(Qt::NoBrush);
+        const QPointF origin(pageLeftX(m_drawPage) - scrollX, pageTopY(m_drawPage) - scrollY);
+        const QPointF a = origin + m_drawPoints.first() * m_zoom;
+        const QPointF b = origin + m_drawPoints.last() * m_zoom;
+        if (m_tool == PdfGpuView::ViewTool::Freehand) {
+            QPolygonF points;
+            for (const auto& point : m_drawPoints) points << origin + point * m_zoom;
+            p.drawPolyline(points);
+        } else if (m_tool == PdfGpuView::ViewTool::Line || m_tool == PdfGpuView::ViewTool::Arrow) {
+            p.drawLine(a, b);
+        } else if (m_tool == PdfGpuView::ViewTool::Ellipse) {
+            p.drawEllipse(QRectF(a, b).normalized());
+        } else {
+            p.drawRect(QRectF(a, b).normalized());
+        }
+        p.restore();
     }
 
     // Khung chon markup (SPEC_CONTINUOUS_MARKUP_EDIT): giong PdfGpuView —
@@ -2896,11 +3483,11 @@ QElapsedTimer _dt; _dt.start();
         wr = wr.adjusted(-3, -3, 3, 3);
         p.setRenderHint(QPainter::Antialiasing, false);
         p.setBrush(Qt::NoBrush);
-        p.setPen(QPen(QColor(0, 120, 215), 1.5, Qt::DashLine));
+        p.setPen(QPen(QColor(0, 120, 215), 1.5, Qt::DashLine));  // bb-ok: mau du lieu/overlay/test
         p.drawRect(wr);
         // Insert Image: 4 tay nam goc khi Stamp dang chon.
         if (m_selResizable) {
-            p.setBrush(QColor(0, 120, 215));
+            p.setBrush(QColor(0, 120, 215));  // bb-ok: mau du lieu/overlay/test
             p.setPen(Qt::NoPen);
             for (int c = 0; c < 4; ++c) {
                 QPointF hp(sx + selHandlePos(c).x() * m_zoom,
@@ -2910,11 +3497,35 @@ QElapsedTimer _dt; _dt.start();
         }
     }
 
+    // Chon khung: khung tung markup trong nhom + khung dang keo (net dut xanh).
+    if (m_selPage >= 0 && m_selPage < m_pageCount) {
+        p.setRenderHint(QPainter::Antialiasing, false);
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(QColor(0, 120, 215), 1.5, Qt::DashLine));  // bb-ok: mau du lieu/overlay/test
+        const int gx = pageLeftX(m_selPage) - scrollX, gy = pageTopY(m_selPage) - scrollY;
+        for (const QRectF& gr : m_groupRects)
+            p.drawRect(QRectF(gx + gr.x() * m_zoom, gy + gr.y() * m_zoom, gr.width() * m_zoom, gr.height() * m_zoom)
+                           .adjusted(-3, -3, 3, 3));
+    }
+    if (m_marquee) {
+        const QPoint sc(scrollX, scrollY);
+        const QRectF mr = QRectF(m_marqStartCanvas - sc, m_marqEndCanvas - sc).normalized();
+        p.setRenderHint(QPainter::Antialiasing, false);
+        p.setBrush(QColor(0, 120, 215, 40));  // bb-ok: mau du lieu/overlay/test
+        p.setPen(QPen(QColor(0, 120, 215), 1.5, Qt::DashLine));  // bb-ok: mau du lieu/overlay/test
+        p.drawRect(mr);
+    }
+
     // Draw Alt+drag selection rect on top of all pages
     if (m_selecting || m_selStart != m_selEnd)
         drawSelection(p);
 
     qint64 paintMs = paintTimer.elapsed();
+    if (paintMs > 50)
+        qDebug().noquote() << "[paintprof] total=" << paintMs << "pages=" << pfPages << "shadow/bg=" << pfShadow / 1000000
+                           << "vec=" << pfVec / 1000000 << "fgn=" << pfFgn / 1000000 << "pix=" << pfPix / 1000000
+                           << "restLoop=" << (pfLoopEnd - pfShadow - pfVec - pfFgn - pfPix) / 1000000
+                           << "postLoop=" << (pfClock.nsecsElapsed() - pfLoopEnd) / 1000000;
     if (paintMs > 16)
         qDebug() << "[perf] cont paint ms=" << paintMs;
 }
@@ -2943,7 +3554,12 @@ void ContinuousView::wheelEvent(QWheelEvent* event)
                     m_sharpPixmap = {};
                     clearForeignAnnotRegion();   // zoom moi => vung sac net cu het hieu luc
                     m_primaryPage = -1;
-                    m_lastRequestZoom = -1.0;
+                    // 🔴 DB-ZOOMNET (A): TRUOC day dat m_lastRequestZoom=-1 o day ⇒ 350 ms sau nac cuoi,
+                    // m_zoomTimer goi requestVisiblePages thay "zoom doi" GIA ⇒ cancelContinuous() giet
+                    // luot render DA BAT DAU dung zoom (log "huy HET — zoomDoi" lan 2 + genMismatchMid,
+                    // mat ~0,8 s). Nay: huy render zoom cu NGAY luc doi zoom, roi ghi nhan zoom da xu ly.
+                    if (m_renderer) m_renderer->cancelContinuous();
+                    m_lastRequestZoom = m_zoom;
                     m_primaryRequested = false;
                     m_contSettleTimer->stop();
                     m_pendingRenderScale.clear();
@@ -2952,6 +3568,10 @@ void ContinuousView::wheelEvent(QWheelEvent* event)
                     m_cacheProbed.clear();
                     viewport()->update();
                     m_zoomTimer->start();
+                    // 🔴 DB-ZOOMNET (C): cache miss sau zoom ⇒ ve ngay khi nguoi dung dung lan (120 ms
+                    // yen), khong cho settle 400 ms + retry 300 ms. Lan dang chay thi timer bi dat lai.
+                    m_contSettleTimer->setInterval(120);
+                    m_contSettleTimer->start();
                     m_sharpTimer->start();
                     event->accept();
                 } else {
@@ -2965,11 +3585,29 @@ void ContinuousView::wheelEvent(QWheelEvent* event)
 const qint64 _m=_e.elapsed(); if(_m>20) qDebug().noquote()<<"[scrollms] wheelEvent ms="<<_m;
 }}
 
+QPointF ContinuousView::drawingPoint(const QPointF& position) const {
+    const QSizeF size = pageSizePt(m_drawPage);
+    return {qBound(0.0, (position.x() + horizontalScrollBar()->value() - pageLeftX(m_drawPage)) / m_zoom, size.width()),
+            qBound(0.0, (position.y() + verticalScrollBar()->value() - pageTopY(m_drawPage)) / m_zoom, size.height())};
+}
+
 void ContinuousView::mousePressEvent(QMouseEvent* event)
 {
+    if (event->button() == Qt::LeftButton && m_tool != PdfGpuView::ViewTool::Pan
+        && m_tool != PdfGpuView::ViewTool::SelectText && !(event->modifiers() & Qt::ControlModifier)) {
+        int page = -1; QPointF point;
+        if (resolvePageDisplayPos(event->pos(), &page, &point) && probeHasPageContent(page)) {
+            if (m_tool == PdfGpuView::ViewTool::PlaceNote) emit noteRequested(page, point);
+            else { m_drawPage = page; m_drawPoints = {point, point}; }
+        }
+        event->accept();
+        return;
+    }
     // Ctrl+Left drag = text selection for translation (giu nguyen, SPEC phan 2).
+    // Rieng tool Select: Ctrl+keo = khung chon markup cong them (xuong nhanh Select ben duoi).
     if ((event->modifiers() & Qt::ControlModifier)
-        && event->button() == Qt::LeftButton)
+        && event->button() == Qt::LeftButton
+        && m_tool != PdfGpuView::ViewTool::SelectText)
     {
         m_selecting = true;
         m_selStart  = event->pos();
@@ -2995,6 +3633,21 @@ void ContinuousView::mousePressEvent(QMouseEvent* event)
             // khong con quet hinh chu nhat.
             if (m_clickValid && m_clickClock.elapsed() > QApplication::doubleClickInterval())
                 m_clickValid = false;
+            m_marqMods = (event->modifiers() & Qt::ControlModifier ? Marquee::Add : 0)
+                       | (event->modifiers() & Qt::ShiftModifier ? Marquee::Inside : 0);
+            int mpage = -1; QPointF mdisp;
+            const bool onPage = resolvePageDisplayPos(event->pos(), &mpage, &mdisp);
+            if (onPage && !(m_marqMods & Marquee::Add) && m_markupHit && m_markupHit(mpage, mdisp)) {
+                emit annotationPickRequested(mpage, mdisp);   // bam markup => chon don (Continuous khong keo duoc)
+                event->accept();
+                return;
+            }
+            if (onPage && (m_marqMods & Marquee::Add)) {
+                clearTextSelectionInternal();
+                startMarquee(mpage, event->pos());
+                event->accept();
+                return;
+            }
             m_clickClock.restart();
             m_clickValid = true;
             beginTextSelection(event->pos(), 1);
@@ -3038,6 +3691,37 @@ void ContinuousView::mousePressEvent(QMouseEvent* event)
 
 void ContinuousView::mouseMoveEvent(QMouseEvent* event)
 {
+    if (m_drawPage >= 0) {
+        QPointF point = drawingPoint(event->position());
+        if (m_tool == PdfGpuView::ViewTool::Freehand) {
+            if ((point - m_drawPoints.last()).manhattanLength() * m_zoom > 2) m_drawPoints.append(point);
+        } else {
+            if ((event->modifiers() & Qt::ShiftModifier)
+                && (m_tool == PdfGpuView::ViewTool::Line || m_tool == PdfGpuView::ViewTool::Arrow)) {
+                const QPointF delta = point - m_drawPoints.first();
+                constexpr double step = 3.14159265358979323846 / 4;
+                const double angle = std::round(std::atan2(delta.y(), delta.x()) / step) * step;
+                point = m_drawPoints.first() + QPointF(std::cos(angle), std::sin(angle)) * std::hypot(delta.x(), delta.y());
+            }
+            m_drawPoints.last() = point;
+        }
+        viewport()->update();
+        event->accept();
+        return;
+    }
+    // B3 (SPEC_DC): kich thuoc trang hien o goc duoi-trai khi re chuot, tu an 2 s.
+    if (m_sizeBadge && m_pageCount > 0) {
+        const int canvasY = verticalScrollBar()->value() + event->position().y();
+        int pg = 0;
+        for (int i = 0; i < m_pageCount; ++i) {
+            if (canvasY < m_pageTopY_cache[i] + pageH(i)) { pg = i; break; }
+            pg = i;
+        }
+        const QSizeF pt = pageSizePt(pg);
+        if (!pt.isEmpty())
+            m_sizeBadge->flash(this, QStringLiteral("%1 × %2 mm")
+                .arg(qRound(pt.width() * 25.4 / 72.0)).arg(qRound(pt.height() * 25.4 / 72.0)));
+    }
     // Insert Image: keo tay nam goc de co gian (Shift = tu do, giu ty le mac dinh).
     if (m_resizingCorner >= 0) {
         const QPointF dispPt = selPageWidgetToDisp(event->pos());
@@ -3058,6 +3742,12 @@ void ContinuousView::mouseMoveEvent(QMouseEvent* event)
         return;
     }
 
+    if (m_marquee) {
+        m_marqEndCanvas = event->pos() + QPoint(horizontalScrollBar()->value(), verticalScrollBar()->value());
+        viewport()->update();
+        event->accept();
+        return;
+    }
     if (m_selDragging) {
         m_autoScrollMousePos = event->pos();
         startAutoScrollIfNeeded(event->pos());
@@ -3081,6 +3771,7 @@ void ContinuousView::mouseMoveEvent(QMouseEvent* event)
         int newV = horizontalScrollBar()->value() - delta.x();
         verticalScrollBar()->setValue(newH);
         horizontalScrollBar()->setValue(newV);
+        emit userPanned();
         event->accept();
     } else {
         m_lastHoverPos = event->pos();
@@ -3094,6 +3785,35 @@ void ContinuousView::mouseMoveEvent(QMouseEvent* event)
 
 void ContinuousView::mouseReleaseEvent(QMouseEvent* event)
 {
+    if (m_drawPage >= 0) {
+        const int page = m_drawPage;
+        const auto points = m_drawPoints;
+        m_drawPage = -1;
+        m_drawPoints.clear();
+        if (event->button() == Qt::LeftButton) {
+            const QPointF a = points.first(), b = points.last();
+            if (m_tool == PdfGpuView::ViewTool::FreeText) {
+                emit textBoxRequested(page, (b-a).manhattanLength() > 5 ? QRectF(a,b).normalized()
+                                                                      : QRectF(a, QSizeF(160,40)));
+            } else if (m_tool == PdfGpuView::ViewTool::Freehand) {
+                if (points.size() > 2) emit freehandCommitRequested(page, points);
+            } else if ((b-a).manhattanLength() > 5) {
+                AnnotTool tool = AnnotTool::Line;
+                switch (m_tool) {
+                    case PdfGpuView::ViewTool::Arrow: tool = AnnotTool::Arrow; break;
+                    case PdfGpuView::ViewTool::Rectangle: tool = AnnotTool::Rectangle; break;
+                    case PdfGpuView::ViewTool::Ellipse: tool = AnnotTool::Ellipse; break;
+                    case PdfGpuView::ViewTool::Cloud: tool = AnnotTool::Cloud; break;
+                    case PdfGpuView::ViewTool::Highlight: tool = AnnotTool::Highlight; break;
+                    default: break;
+                }
+                emit shapeCommitRequested(page, tool, a, b);
+            }
+        }
+        viewport()->update();
+        event->accept();
+        return;
+    }
     if (m_resizingCorner >= 0 && event->button() == Qt::LeftButton) {
         m_resizingCorner = -1;
         m_dragPixelDelta = QPointF();
@@ -3118,6 +3838,21 @@ void ContinuousView::mouseReleaseEvent(QMouseEvent* event)
         double dy = -(event->pos().y() - m_dragStart.y()) / m_zoom;
         if (qAbs(dx) > 1.0 || qAbs(dy) > 1.0)
             emit annotationMoveRequested(m_selPage, dx, dy);
+        event->accept();
+        return;
+    }
+    if (m_marquee && event->button() == Qt::LeftButton) {
+        m_marquee = false;
+        m_marqEndCanvas = event->pos() + QPoint(horizontalScrollBar()->value(), verticalScrollBar()->value());
+        const int pg = m_marqPage;
+        auto toDisp = [&](const QPoint& c) { return QPointF((c.x() - pageLeftX(pg)) / m_zoom, (c.y() - pageTopY(pg)) / m_zoom); };
+        const QPointF a = toDisp(m_marqStartCanvas), b = toDisp(m_marqEndCanvas);
+        if ((m_marqEndCanvas - m_marqStartCanvas).manhattanLength() <= 4) {
+            if (!(m_marqMods & Marquee::Add)) emit annotationPickRequested(pg, a);   // bam vung trong = bo chon
+        } else {
+            emit annotationMarqueeRequested(pg, QRectF(a, b).normalized(), m_marqMods);
+        }
+        viewport()->update();
         event->accept();
         return;
     }
@@ -3252,8 +3987,8 @@ void ContinuousView::drawSelection(QPainter& p)
     int y = qMin(m_selStart.y(), m_selEnd.y());
     int w = qAbs(m_selEnd.x() - m_selStart.x());
     int h = qAbs(m_selEnd.y() - m_selStart.y());
-    p.fillRect(x, y, w, h, QColor(0, 120, 255, 50));
-    p.setPen(QPen(QColor(0, 100, 220, 200), 1));
+    p.fillRect(x, y, w, h, QColor(0, 120, 255, 50));  // bb-ok: mau du lieu/overlay/test
+    p.setPen(QPen(QColor(0, 100, 220, 200), 1));  // bb-ok: mau du lieu/overlay/test
     p.drawRect(x, y, w, h);
 }
 
@@ -3310,10 +4045,9 @@ void ContinuousView::beginTextSelection(const QPoint& widgetPos, int clickCount)
     if (idx < 0)
         idx = TextSelection::nearestCharAt(info.tp, pagePt.x(), pagePt.y(), tolY);
     if (idx < 0) {
-        // Khong co ky tu/dong nao gan: vung chon RONG, khong ve gi.
+        // Khong co ky tu/dong nao gan: vung rong => keo = chon khung markup.
         clearTextSelectionInternal();
-        m_selDragging = true;
-        viewport()->update();
+        startMarquee(page, widgetPos);
         return;
     }
     if (clickCount >= 3) {

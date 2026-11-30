@@ -61,8 +61,46 @@ static const char* toolName(AnnotTool t) {
 }
 
 void AnnotationLayer::commitAnnotation(int pageIndex, AnnotTool tool, const AnnotStyle& style,
-                                       QPointF start, QPointF end,
-                                       const QVector<QPointF>& freehand) {
+                                        QPointF start, QPointF end,
+                                        const QVector<QPointF>& freehand) {
+    QElapsedTimer wait; wait.start();
+    if (!s_pdfiumMutex.tryLock(3000)) {
+        qWarning() << "[annot] PDFium busy; annotation was not committed page=" << pageIndex;
+        return;
+    }
+    if (wait.elapsed() > 300)
+        qDebug().noquote() << "[lockwait] ms=" << wait.elapsed()
+            << "at" << __FILE__ << ":" << __LINE__ << "main="
+            << (QThread::currentThread() == QCoreApplication::instance()->thread() ? 1 : 0);
+    commitAnnotationLocked(pageIndex, tool, style, start, end, freehand);
+}
+
+bool AnnotationLayer::tryCommitAnnotation(int pageIndex, AnnotTool tool, const AnnotStyle& style,
+                                          QPointF start, QPointF end,
+                                          const QVector<QPointF>& freehand) {
+    const bool held = s_pdfiumMutex.tryLock(0);
+    if (!qEnvironmentVariableIsEmpty("TORREADER_GUILOCK")
+        && QThread::currentThread() == QCoreApplication::instance()->thread())
+        qDebug().noquote() << "[guilock] cho= 0 ms at" << __FILE__ << ":" << __LINE__;
+    if (!held) return false;
+    // Loading an evicted CAD page can take seconds even after tryLock succeeds.
+    if (m_doc && pageIndex >= 0 && pageIndex < FPDF_GetPageCount(m_doc)
+        && !PageCache::tryAcquire(m_doc, pageIndex)) {
+        s_pdfiumMutex.unlock();
+        PageCache::prefetch(m_doc, pageIndex);
+        return false;
+    }
+    commitAnnotationLocked(pageIndex, tool, style, start, end, freehand);
+    return true;
+}
+
+void AnnotationLayer::commitAnnotationLocked(int pageIndex, AnnotTool tool, const AnnotStyle& style,
+                                             QPointF start, QPointF end,
+                                             const QVector<QPointF>& freehand) {
+    AdoptedPdfiumLock lock(&s_pdfiumMutex);
+    m_lastCreatedUid.clear();
+    m_lastCreatedIndex = -1;
+    m_lastCreatedSnapshot = {};
     if (!m_doc) return;
 
     auto setUid = [&](FPDF_ANNOTATION a) {
@@ -85,16 +123,6 @@ void AnnotationLayer::commitAnnotation(int pageIndex, AnnotTool tool, const Anno
         FPDFAnnot_SetStringValue(a, "TRTOOL", reinterpret_cast<FPDF_WIDESTRING>(tn.utf16()));
     };
 
-    QElapsedTimer _w; _w.start();
-    if (!s_pdfiumMutex.tryLock(3000)) {
-        qDebug().noquote() << "[annot] BAN qua lau (lock pdfium >3s) — bo qua thao tac nay page=" << pageIndex;
-        return;
-    }
-    AdoptedPdfiumLock lock(&s_pdfiumMutex);
-    if (_w.elapsed() > 300)
-        qDebug().noquote() << "[lockwait] ms=" << _w.elapsed()
-                           << "at" << __FILE__ << ":" << __LINE__ << "main="
-                           << ((QThread::currentThread() == QCoreApplication::instance()->thread()) ? 1 : 0);
     FPDF_PAGE page = PageCache::acquire(m_doc, pageIndex);
     if (!page) return;
     PageCache::PageBorrow _b(m_doc, pageIndex);   // R1: cap doi acquire()
@@ -319,7 +347,9 @@ void AnnotationLayer::commitAnnotation(int pageIndex, AnnotTool tool, const Anno
             }
             if (!lineChars.isEmpty()) {
                 hasQuads = true;
-                float ql = l, qr = r, qt = t, qb = b;
+                // Loi 5 (01/11): /Rect = hop cac quad (y-up: top > bottom). Truoc day qt=min(top)/qb=max(bottom) dao chieu khi >=2 dong => t<b => ep min 6 pt
+                // => /Rect thanh dai 6 pt giua trang, bam len dong chu da to khong chon duoc.
+                float ql = 1e9f, qr = -1e9f, qt = -1e9f, qb = 1e9f;
                 for (auto it = lineChars.constBegin(); it != lineChars.constEnd(); ++it) {
                     const auto& chars = it.value();
                     if (chars.isEmpty()) continue;
@@ -337,9 +367,9 @@ void AnnotationLayer::commitAnnotation(int pageIndex, AnnotTool tool, const Anno
                     qp.x4 = static_cast<float>(lr); qp.y4 = static_cast<float>(lb);
                     FPDFAnnot_AppendAttachmentPoints(annot, &qp);
                     ql = qMin(ql, static_cast<float>(ll)); qr = qMax(qr, static_cast<float>(lr));
-                    qt = qMin(qt, static_cast<float>(lt)); qb = qMax(qb, static_cast<float>(lb));
+                    qt = qMax(qt, static_cast<float>(qMax(lt, lb))); qb = qMin(qb, static_cast<float>(qMin(lt, lb)));
                 }
-                l = ql; r = qr; t = qt; b = qb;
+                if (ql <= qr && qb <= qt) { l = ql; r = qr; t = qt; b = qb; }
             }
             FPDFText_ClosePage(textPage);
         }

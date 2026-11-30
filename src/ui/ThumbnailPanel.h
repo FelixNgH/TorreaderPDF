@@ -1,6 +1,7 @@
 #pragma once
 #include <QWidget>
 #include <QListWidget>
+#include "PageThumbListWidget.h"   // TR-TH1: deterministic drag/drop for the Pages list
 #include <QTreeWidget>
 #include <QStackedWidget>
 #include <QButtonGroup>
@@ -18,6 +19,7 @@
 #include "core/TextSearch.h"
 #include "SearchPanel.h"
 #include "OcrPanel.h"
+#include "SignaturePanel.h"
 #include <fpdfview.h>
 
 class QPushButton;
@@ -26,12 +28,15 @@ class QLabel;
 class QFrame;
 class QDialog;
 class QPlainTextEdit;
+class QVBoxLayout;
+class ToolsSidebar;
 
 class ThumbCurrentPageDelegate;
 
 class ThumbnailPanel : public QWidget {
     Q_OBJECT
 public:
+    PdfDocument* currentDocument() const { return m_doc; }   // 1.6: MainWindow doi chieu thumbnail dang thuoc tab nao
     explicit ThumbnailPanel(QWidget* parent = nullptr);
     ~ThumbnailPanel() override;
 
@@ -39,6 +44,7 @@ public:
                      ThumbnailRenderPool* pool = nullptr,
                      bool forceRebuild = false);
     void setComments(const QList<AnnotInfo>& comments);
+    void realizeComments(bool all = false, int padOverride = -1, int budgetMs = 0);   // dung widget cho hang dang nhin thay (all: tat ca)
     void setCommentsLoading(bool loading);
     void setCommentsProgress(int scanned, int total);
     void setAnnotMgr(AnnotationManager* mgr, int pageCount);
@@ -48,11 +54,50 @@ public:
     // Goi dung luong dien tu khi bam nut cong cu trong luoi (probe + dieu khien
     // tu ma, SPEC_FIX_PICK_TOOL muc NGHIEM THU).
     void activateToolFromGrid(int id);
-    bool isCommentsTabVisible() const { return m_stack && m_stack->currentIndex() == 2; }
+    bool isCommentsTabVisible() const {
+        return (m_stack && m_stack->currentIndex() == 2) || m_commentsExternal;
+    }
+    // ── B5 (Z4, GOP_Y vong 15 muc 7): danh sach Comments mo o PANEL PHAI khi o
+    // che do Comment (spec Adobe DC). MainWindow lay widget nay tha vao dock phai;
+    // o trang idx 2 cua stack thay bang o TRONG de chi so cac trang khong doi.
+    QWidget* commentsPanelWidget() const { return m_commentsPanel; }
+    bool     commentsDetached() const { return m_commentsExternal; }
+    void     setCommentsDetached(bool on);
+    void     setCommentsDockMode(bool on);       // C1b: Comment Toolbar bat
+    void     syncRailCommentsDock(bool open);    // C1b: rail theo trang thai dock
+    // Ve trang stack ve Thumbnails neu dang dung o trang Comments (rong khi dock phai).
+    void     ensureCommentsHome();
+    // LOI_CHU_2510-1: bam icon Comments tren rail khi CHUA bat Comment Toolbar —
+    // hai m_commentsPanel that vao o stack idx 2 (panel trai) de danh sach comment
+    // cua tep hien ra; bam lan nua thi dong (ve Thumbnails). Dock phai (che do
+    // Comment) van la duong B5 cu, khong doi.
+    void     showCommentsInSlot(bool on);
     QImage thumbnailForPage(int pageIndex) const;
+    // Bo nho cac thumbnail dang giu (bang ke RAM, CHECKLIST 7.4): w*h*4 theo icon cua tung o.
+    qint64 bytesThumbs(int* count = nullptr) const;
+    void   applyThumbScale(double scale);   // B6: co thumbnail 0.75 / 1.0 / 1.25
     void clearThumbnails();
     void setDarkMode(bool dark);
+    void refreshRailIcons();
+
+    // TR-T1: sidebar Tools (icon "wrench" trên rail) — bấm một tool thì MainWindow chạy.
+signals:
+    void toolsToolActivated(const QString& entryId);
+
+public:
     void selectCommentFor(int pageIndex, int annotIndex);
+
+    // GIAO-DIEN-ADOBE §4.3 (vong 42): thanh Comment tren cua so chinh co mau · day · mo
+    // inline — dung CHUNG nguoc trang thai voi khoi "Markup style" nay (mot nguon chan ly,
+    // khong them state thu 2). MainWindow goi setter ⇒ keo theo annotStyleChanged nhu khi
+    // nguoi dung thao tac truc tiep tren panel.
+    QColor   annotColor() const { return m_annColor; }
+    double   annotWidth() const { return m_annWidth; }
+    int      annotFillOpacity() const { return m_annFillOpacity; }
+    QComboBox* sizeCombo() const { return m_sizeCombo; }   // de keo chi so 1:1 sang combo inline
+    void     setAnnotColor(const QColor& c);
+    void     setAnnotWidth(double w);
+    void     setAnnotFillOpacity(int pct);
 
     // 0927 LUOT 4 (VIEC A/C) - probe doc o sua chu thich trong sidebar.
     // CHI cho harness --sidebar-edit-probe; khong dung giong duong dung.
@@ -115,6 +160,8 @@ public:
     OcrPanel* ocrPanel() const { return m_ocrPanel; }
     // Chuyen tab sidebar theo id (probe + dieu khien tu ma).
     void selectTab(int id);
+    // Panel chu ky cua sidebar (tab id 6).
+    SignaturePanel* signaturePanel() const { return m_sigPanel; }
     int  currentTabIndex() const { return m_stack ? m_stack->currentIndex() : 0; }
 
 public slots:
@@ -126,8 +173,13 @@ public slots:
     // vi PDFium phai DOC LAI toan bo 2,54 trieu doi tuong du anh ra chi 300px.
     // Anh day du DA co san => chi can scale, khoi doc lai.
     void acceptFromFullRender(int pageIndex, const QImage& fullImg);
+    // UX_THAT u7: thu nho 3000-4000 px -> 900 px tren luong nen (truoc: 50 ms/trang tren UI moi lan doi tab); xong thi gan o day.
+    void finishFullRender(int pageIndex, const QImage& thumbImg, int srcWidth, PdfDocument* docAtStart);
+    // 1027 (1.6): thumbnail NHAP tu ban ve do dang cua trang nang; anh that thay the no (xem .cpp).
+    void acceptPartialPreview(int pageIndex, const QImage& partial);
 
 signals:
+    void     pageMenuRequested();   // B6: nut ⋯ cua panel Page Thumbnails — MainWindow mo menu thao tac trang
     void pageClicked(int pageIndex);
     void pageContextMenu(int pageIndex, QPoint globalPos);
     void extractPagesRequested(QList<int> pageIndices);
@@ -144,10 +196,12 @@ signals:
     void commentTextEdited(int page, int indexInPage, const QString& text);
     void annotStyleChanged(QColor color, double width, bool fill, int fillOpacityPct, double fontSize);
     void requestComments();
+    void commentsDockToggleRequested();
     void sidebarTabChanged(int newIndex);
     void lowResPageAvailable(int pageIndex, const QImage& img);
 
 private:
+    bool m_commentsDockMode = false;
     friend class ThumbCurrentPageDelegate;
     bool eventFilter(QObject* o, QEvent* e) override;
     // 0927 LUOT 4 - mo popup sua chu thich (nhieu dong). DUNG LAI
@@ -160,6 +214,8 @@ private:
     void buildContentTree();
     void buildProperties();
     void syncBookmarkToPage(int pageIndex);
+    // Nap hien thi chu ky cua tai lieu dang mo (bat dong bo, khong khoa luong UI).
+    void loadSignatures();
     void flushPendingThumbs();
     void updateSizeComboForTool(int toolId);
     void applyToolButtonStyles();
@@ -172,13 +228,18 @@ private:
     QButtonGroup*   m_tabGroup       = nullptr;
 
     QWidget*      m_commentsPanel   = nullptr;
+    QWidget*      m_commentsSlot    = nullptr;   // B5: o trang (trong) thay m_commentsPanel trong stack
+    QVBoxLayout*  m_commentsSlotLay = nullptr;   // LOI_CHU_2510-1: lay cua o idx 2 de hai panel Comments khi rail bam
+    bool          m_commentsExternal = false;    // B5: list dang o dock phai MainWindow
     QListWidget*  m_commentsList    = nullptr;
-    QListWidget*  m_list            = nullptr;
+    PageThumbListWidget* m_list     = nullptr;   // TR-TH1
     QTreeWidget*  m_outline         = nullptr;
     QTreeWidget*  m_contentTree     = nullptr;
     QTreeWidget*  m_propertiesTree  = nullptr;
     SearchPanel*  m_searchPanel     = nullptr;
     OcrPanel*     m_ocrPanel        = nullptr;
+    SignaturePanel* m_sigPanel      = nullptr;
+    ToolsSidebar*   m_toolsSidebar  = nullptr;   // TR-T1
     PdfDocument*         m_doc       = nullptr;
     PdfRenderer*         m_renderer  = nullptr;
     ThumbnailRenderPool* m_thumbPool = nullptr;
@@ -192,19 +253,37 @@ private:
     QAtomicInt    m_contentGen{0};
     QAtomicInt    m_bookmarkGen{0};
     QAtomicInt    m_propsGen{0};
+    QAtomicInt    m_sigGen{0};
     AnnotationManager* m_annotMgr   = nullptr;
     int                m_annotPages = 0;
-    QColor       m_annColor = Qt::red;
+    QColor       m_annColor = Qt::red; // bb-ok: mau du lieu nguoi dung chon
     double       m_annWidth = 2.0;
     bool         m_annFill  = false;
     int          m_annFillOpacity = 50;
     QPushButton* m_colorBtn = nullptr;
     QComboBox*   m_sizeCombo   = nullptr;
+    QComboBox*   m_fillOpacityCombo = nullptr;   // vong 42: thanh member de thanh Comment inline doi nguoc
     QLabel*      m_commentsHint = nullptr;
+    QLabel*      m_commentsHeading = nullptr;
+    QLabel*      m_emptyHint    = nullptr;
+    int          m_listPadLeft  = 0;
+    bool         m_listPadPending = false;   // setStyleSheet(padding) dang cho gop 1 lan, khong goi long trong Resize
+    // (B2: the "Document" da bo — khong con m_docCard)
+    double       m_thumbScale  = 1.0;      // B6: co thumbnail 0.75 / 1.0 / 1.25
+    int          m_thumbImgH   = 166;      // chieu cao anh thumbnail lon nhat trong tai lieu (o cao theo do)
+    QToolButton* m_thumbZoomOutBtn = nullptr; // B6: doi icon theo theme
+    QToolButton* m_thumbZoomInBtn  = nullptr;
+    void         updateDocCard();
+    bool         m_docCardRetry = false;
+    bool         m_docCardPending = false;
     QFrame*      m_commentsSep  = nullptr;
     // Popup sua chu thich: thuoc tinh rieng de giu con trong khi popup
     // dong. parent = chinh panel (khong phai hang) - QWidget cha khong giu
     // doi tuong con nen khong lo me tham chieu.
+    struct CmtRow { AnnotInfo a; bool displayOnly = false; };
+    QVector<CmtRow> m_cmtRows;       // du lieu hang (item co UserRole+3 = chi so) — widget dung lazy
+    bool         m_realizing    = false;
+    void buildCommentRow(QListWidgetItem* item, const AnnotInfo& a, bool displayOnlyDecided);
     QDialog*     m_cmtPopup     = nullptr;
     QPlainTextEdit* m_cmtPopupEdit = nullptr;
     double       m_annFontSize = 24.0;
@@ -213,6 +292,9 @@ private:
     int          m_activeTool  = 0;
     QHash<int, QPushButton*> m_toolButtons;
     QHash<int, QPair<quint64, QImage>> m_pendingThumbs;
+    QSet<int>                m_fullScaling;      // UX_THAT u7: trang dang thu nho nen (khong xep hang lai)
+    QSet<int>                m_draftThumbs;      // 1027: trang dang giu thumbnail NHAP (ban ve do dang)
+    QHash<int, qint64>       m_draftThumbMs;
     quint64 m_acceptEpoch = 0;
     int m_dbgAccepted = 0;
     int m_dbgDropped  = 0;

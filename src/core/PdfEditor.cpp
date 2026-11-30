@@ -1,5 +1,6 @@
 #include "PdfEditor.h"
 #include "PdfDocument.h"
+#include "PageOrderPdf.h"   // TR-TH1: one implementation of page reorder (also linked by the QTest)
 
 #include <fpdfview.h>
 #include <fpdf_ppo.h>
@@ -87,7 +88,7 @@ static LoadedDoc loadPdf(const QString& path, QString& errorOut) {
     if (!ld.doc) {
         unsigned long err = FPDF_GetLastError();
         if (err == FPDF_ERR_PASSWORD)
-            errorOut = QString("File có mật khẩu, chưa hỗ trợ: %1").arg(QFileInfo(path).fileName());
+            errorOut = QString("This file is password-protected, which isn't supported yet: %1").arg(QFileInfo(path).fileName());
         else
             errorOut = QString("Failed to load PDF: %1 (error %2)").arg(path).arg(err);
         delete ld.ctx; ld.ctx = nullptr;
@@ -597,29 +598,15 @@ bool PdfEditor::deletePages(const QString& inputFile, const QList<int>& pageIndi
 // ── reorderPages ───────────────────────────────────────────────────────────────
 bool PdfEditor::reorderPages(const QString& inputFile, const QList<int>& newOrder,
                               const QString& outputPath) {
+    // TR-TH1: validate the FULL permutation (no silently dropped pages), reorder
+    // the loaded document in place with FPDF_MovePages and save it. The old code
+    // built a brand-new document with FPDF_ImportPagesByIndex: it dropped
+    // out-of-range/duplicate indices, lost outlines/metadata/links and cost one
+    // page-import per page (the 300-page freeze).
     QMutexLocker lock(&PdfDocument::pdfiumGlobalMutex());
-    LoadedDoc ld = loadPdf(inputFile, m_lastError);
-    if (!ld.doc) return false;
-
-    int total = FPDF_GetPageCount(ld.doc);
-    QVector<int> valid;
-    for (int idx : newOrder)
-        if (idx >= 0 && idx < total) valid.append(idx);
-
-    if (valid.isEmpty()) { m_lastError = "No valid page indices in newOrder"; ld.close(); return false; }
-
-    FPDF_DOCUMENT output = FPDF_CreateNewDocument();
-    if (!output) { m_lastError = "Failed to create output document"; ld.close(); return false; }
-
-    if (!FPDF_ImportPagesByIndex(output, ld.doc, valid.data(), valid.size(), 0)) {
-        m_lastError = "Failed to reorder pages";
-        FPDF_CloseDocument(output); ld.close();
-        return false;
-    }
-
-    bool ok = saveDoc(output, outputPath);
-    FPDF_CloseDocument(output);
-    ld.close();
+    QString err;
+    const bool ok = trApplyPageOrder(inputFile, newOrder, outputPath, &err);
+    if (!ok) m_lastError = err.isEmpty() ? QStringLiteral("Failed to reorder pages") : err;
     return ok;
 }
 

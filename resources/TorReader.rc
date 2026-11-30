@@ -4,7 +4,7 @@
 #include <windows.h>
 #include "torreader_version.h"
 
-// Exe icon (Explorer + taskbar). Restored 2026-07-04 from torreader.cloud favicon04.ico.
+// Exe icon (Explorer + taskbar): Keo deo, sinh tu resources/brand/logo/tor.svg (cung hinh voi icon cua so) — owner 01/11 loi (6).
 IDI_ICON1 ICON "icons/TorReader.ico"
 
 VS_VERSION_INFO VERSIONINFO

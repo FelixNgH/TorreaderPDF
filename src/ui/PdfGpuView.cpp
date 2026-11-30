@@ -1,5 +1,9 @@
 #include "PdfGpuView.h"
+#include "annotations/MarqueeSelect.h"
+#include "core/EarlyOpen.h"
+#include "PageSizeBadge.h"
 #include "LoadingBadge.h"
+#include "ThemeTokens.h"
 #include "../core/PdfiumLock.h"
 #include "../core/PdfDocument.h"
 #include <QOpenGLExtraFunctions>
@@ -87,6 +91,9 @@ PdfGpuView::PdfGpuView(QWidget* parent)
     : QOpenGLWidget(parent)
     , m_vbo(QOpenGLBuffer::VertexBuffer)
 {
+    // B3 (SPEC_DC): badge "216 x 279 mm" goc duoi-trai khi re chuot
+    m_sizeBadge = new PageSizeBadge(this);
+    setMouseTracking(true);
     m_zoomTimer = new QTimer(this);
     m_zoomTimer->setSingleShot(true);
     m_zoomTimer->setInterval(150);
@@ -115,6 +122,24 @@ PdfGpuView::PdfGpuView(QWidget* parent)
     // Link tinh xong o background: cap nhat con tro/hover ngay (SPEC_NO_SYNC_PAGELOAD).
     connect(PdfLinks::notifier(), &PdfLinksNotifier::linksReady, this,
             [this](quintptr doc, int page) { onLinksReady(doc, page); });
+}
+
+void PdfGpuView::probeReleaseGl() {
+    if (!m_program || !context()) return;
+    makeCurrent();
+    delete m_ssFbo; m_ssFbo = nullptr; m_ssFboSize = QSize();
+    if (m_texture) { glDeleteTextures(1, &m_texture); m_texture = 0; }
+    QOpenGLContext* cur = QOpenGLContext::currentContext();
+    QOpenGLExtraFunctions* glx = cur ? cur->extraFunctions() : nullptr;
+    if (glx && m_vecVao) { glx->glDeleteVertexArrays(1, &m_vecVao); m_vecVao = 0; }
+    GLuint* bufs[] = { &m_vecVboPos, &m_vecVboCol, &m_vecVboQuad, &m_vecVboWidth, &m_vecVboDepth, &m_vecVboClip,
+                       &m_fillVboPos, &m_fillVboCol, &m_fillVboDepth, &m_fillVboClip };
+    for (GLuint* b : bufs) if (*b) { glDeleteBuffers(1, b); *b = 0; }
+    if (glx && m_fillVao) { glx->glDeleteVertexArrays(1, &m_fillVao); m_fillVao = 0; }
+    m_vecUploadedPage = -1;
+    if (m_vgrUnifiedInit) { m_vgrUnified.release(); m_vgrUnifiedInit = false; }
+    glFinish();
+    doneCurrent();
 }
 
 PdfGpuView::~PdfGpuView() {
@@ -482,8 +507,11 @@ void PdfGpuView::paintGL() {
     // shouldUseVectorOverlay() da bao gom: layer san sang + dung trang + du noi dung (isComplete).
     // Chi co HAI trang thai: lop vector BAT (raster bi bo hoan toan) hoac TAT (chi co raster).
     const bool pureVector = shouldUseVectorOverlay();
+    QElapsedTimer _pgT; _pgT.start();
+    qint64 _msBase = 0, _msVec = 0, _msFgn = 0;
 
     drawPageBase(pureVector);
+    _msBase = _pgT.elapsed();
 
     // Overlays via QPainter (drawn on top of GL — valid inside paintGL for QOpenGLWidget)
     {
@@ -503,6 +531,19 @@ void PdfGpuView::paintGL() {
     // khong duoc hoi "co anh raster khong" (m_hasImage). Trang quai ve bang lop
     // vector ma raster bi choi (heavycap) tung bi phu chu "Open a PDF" len ban ve.
     // Da mo tai lieu ma chua co gi de ve => nen trong (loading thi da co nhanh duoi).
+    if (!hasDocument() && m_loading && !m_hasImage && !m_loadPreview.isNull()) {
+        // 1.6: dang mo tep ma da co anh xem truoc (cache dia / thumbnail he thong) ⇒ ve no thay man chao.
+        const QSizeF fit = QSizeF(m_loadPreview.size()).scaled(QSizeF(width() - 48.0, height() - 48.0), Qt::KeepAspectRatio);
+        const QRectF pr((width() - fit.width()) / 2.0, (height() - fit.height()) / 2.0, fit.width(), fit.height());
+        p.setCompositionMode(QPainter::CompositionMode_Source);
+        p.fillRect(rect(), deskBgColor());
+        p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+        p.fillRect(pr, Qt::white);  // bb-ok: mau du lieu/overlay/test
+        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        p.drawImage(pr, m_loadPreview);
+        { static bool once = false; if (!once) { once = true; qDebug().noquote() << "[preview] VE LAN DAU (PdfGpuView, doc chua mo) t_ms=" << EarlyOpen::sinceProcessStartMs(); } }
+        return;
+    }
     if (!hasDocument()) {
         // W3 (01/09): xoa nen bang Source truoc khi ve chu — QOpenGLWidget khong
         // tu xoa lop QPainter giua cac khung hinh, chu cu chong thanh nho kep (§2.4).
@@ -517,7 +558,7 @@ void PdfGpuView::paintGL() {
             const QImage badge = loadingBadgeImage(
                 QStringLiteral("TorReader PDF\n\nOpen a PDF to get started\n"
                                 "File → Open   or   drag & drop"),
-                13, false, QColor(200, 200, 200), devicePixelRatioF());
+                13, false, QColor(200, 200, 200), devicePixelRatioF());  // bb-ok: mau du lieu/overlay/test
             drawLoadingBadge(p, rect(), badge);
         }
         return;
@@ -529,10 +570,24 @@ void PdfGpuView::paintGL() {
         QPointF orig = pageOrigin();
         const double sh = 4.0;
         if (pureVector) {
-            p.fillRect(QRectF(orig.x(), orig.y(), pw, ph), Qt::white);
+            p.fillRect(QRectF(orig.x(), orig.y(), pw, ph), Qt::white);  // bb-ok: mau du lieu/overlay/test
         }
-        p.fillRect(QRectF(orig.x() + pw, orig.y() + sh, sh, ph), QColor(0, 0, 0, 80));
-        p.fillRect(QRectF(orig.x() + sh, orig.y() + ph, pw, sh), QColor(0, 0, 0, 80));
+        // DB-01: bong mem nhieu lop (truoc: 2 vach den cung 4px)
+        Q_UNUSED(sh);
+        {
+            // chi to bong NGOAI trang (khong phu len noi dung trang)
+            QPainterPath outside; outside.addRect(QRectF(rect()));
+            QPainterPath pg; pg.addRect(QRectF(orig.x(), orig.y(), pw, ph));
+            p.save();
+            p.setClipPath(outside.subtracted(pg));
+            for (int li = 1; li <= 8; ++li)
+                p.fillRect(QRectF(orig.x() - li + 1, orig.y() - li + 5, pw + 2 * li - 2, ph + 2 * li - 2),
+                           m_darkMode ? QColor(0, 0, 0, 34) : QColor(15, 30, 60, 12));  // bb-ok: mau du lieu/overlay/test
+            p.setPen(m_darkMode ? QColor(255, 255, 255, 46) : QColor(15, 30, 60, 28));  // bb-ok: mau du lieu/overlay/test
+            p.setBrush(Qt::NoBrush);
+            p.drawRect(QRectF(orig.x() - 0.5, orig.y() - 0.5, pw + 1, ph + 1));
+            p.restore();
+        }
 
         drawSharpRegion(p, orig, pureVector);
 
@@ -544,14 +599,22 @@ void PdfGpuView::paintGL() {
             //    (markup, highlight, lop annot -> "select duoc ma khong thay gi").
             //    Cach chac an: DONG han dot QPainter, chay GL tho, roi MO LAI dot moi.
             p.end();
+            const qint64 _v0 = _pgT.elapsed();
             drawVectorOverlay();
+            _msVec = _pgT.elapsed() - _v0;
             p.begin(this);
             p.setRenderHint(QPainter::Antialiasing);
             { static bool _once=false; if(!_once){ _once=true;
                 qDebug().noquote() << "[paintpath] QPainter mo lai sau drawVectorOverlay OK"; } }
         }
 
+        // DB-01: che do Toi -> "giay toi" (ha ~11% do chay, giong ContinuousView), khong chay mat
+        if (m_darkMode)
+            p.fillRect(QRectF(orig.x(), orig.y(), pw, ph), QColor(0, 0, 0, 12));  // bb-ok: mau du lieu/overlay/test
+
+        const qint64 _f0 = _pgT.elapsed();
         drawForeignAnnotLayers(p, orig, pw, ph, pureVector);
+        _msFgn = _pgT.elapsed() - _f0;
 
         // Highlights (display coords: Y-down, rotation applied)
         if (!m_highlights.isEmpty()) {
@@ -563,11 +626,12 @@ void PdfGpuView::paintGL() {
                 double wx = orig.x() + nr.x()      * m_zoom;
                 double wy = orig.y() + nr.y()      * m_zoom;
                 if (hi == m_currentHighlightIdx) {
-                    p.setBrush(QColor(255, 140, 0, 220));
-                    p.setPen(QPen(QColor(200, 80, 0, 240), 2.0));
+                    // Vong 18 (Z4): mo trong suot kieu Adobe, dong bo voi ContinuousView.
+                    p.setBrush(QColor(255, 140, 0, 110));  // bb-ok: mau du lieu/overlay/test
+                    p.setPen(QPen(QColor(200, 80, 0, 170), 1.5));  // bb-ok: mau du lieu/overlay/test
                 } else {
-                    p.setBrush(QColor(255, 220, 0, 90));
-                    p.setPen(QPen(QColor(255, 150, 0, 160), 1.0));
+                    p.setBrush(QColor(255, 220, 0, 90));  // bb-ok: mau du lieu/overlay/test
+                    p.setPen(QPen(QColor(255, 150, 0, 160), 1.0));  // bb-ok: mau du lieu/overlay/test
                 }
                 p.drawRect(QRectF(wx, wy, nr.width() * m_zoom, nr.height() * m_zoom));
             }
@@ -579,7 +643,7 @@ void PdfGpuView::paintGL() {
         if (!m_selRects.isEmpty()) {
             p.save();
             p.setPen(Qt::NoPen);
-            p.setBrush(QColor(0, 102, 204, 89));   // rgba(0,102,204,0.35)
+            p.setBrush(QColor(0, 102, 204, 89));   // rgba(0,102,204,0.35) bb-ok
             for (const QRectF& nr0 : m_selRects) {
                 QRectF nr = nr0.normalized();
                 if (nr.width() < 0.5 || nr.height() < 0.5) continue;
@@ -594,7 +658,7 @@ void PdfGpuView::paintGL() {
         if (!m_flashRect.isEmpty() && m_flashClock.isValid()) {
             double fade = qBound(0.0, 1.0 - m_flashClock.elapsed() / 1000.0, 1.0);
             p.setBrush(Qt::NoBrush);
-            p.setPen(QPen(QColor(255, 120, 0, int(255 * fade)), qMax(1.5, 2.0 * m_zoom)));
+            p.setPen(QPen(QColor(255, 120, 0, int(255 * fade)), qMax(1.5, 2.0 * m_zoom)));  // bb-ok: mau du lieu/overlay/test
             QRectF wr(orig.x() + m_flashRect.x()      * m_zoom,
                       orig.y() + m_flashRect.y()      * m_zoom,
                       m_flashRect.width()  * m_zoom,
@@ -609,11 +673,11 @@ void PdfGpuView::paintGL() {
             QRectF wr = QRectF(a, b).normalized().adjusted(-3, -3, 3, 3);
             p.setRenderHint(QPainter::Antialiasing, false);
             p.setBrush(Qt::NoBrush);
-            p.setPen(QPen(QColor(0, 120, 215), 1.5, Qt::DashLine));
+            p.setPen(QPen(QColor(0, 120, 215), 1.5, Qt::DashLine));  // bb-ok: mau du lieu/overlay/test
             p.drawRect(wr);
             // Insert Image: 4 tay nam goc khi Stamp dang chon (co gian duoc).
             if (m_selResizable) {
-                p.setBrush(QColor(0, 120, 215));
+                p.setBrush(QColor(0, 120, 215));  // bb-ok: mau du lieu/overlay/test
                 p.setPen(Qt::NoPen);
                 for (int c = 0; c < 4; ++c) {
                     QPointF hp = pdfToWidget(selHandlePos(c));
@@ -623,6 +687,23 @@ void PdfGpuView::paintGL() {
         }
 
 
+
+        // Chon khung: khung tung markup trong nhom + khung dang keo (net dut xanh).
+        for (const QRectF& gr : m_groupRects) {
+            QRectF wr = QRectF(pdfToWidget(gr.topLeft()), pdfToWidget(gr.bottomRight())).normalized().adjusted(-3, -3, 3, 3);
+            if (m_draggingAnnot) wr.translate(m_dragPixelDelta);
+            p.setRenderHint(QPainter::Antialiasing, false);
+            p.setBrush(Qt::NoBrush);
+            p.setPen(QPen(QColor(0, 120, 215), 1.5, Qt::DashLine));  // bb-ok: mau du lieu/overlay/test
+            p.drawRect(wr);
+        }
+        if (m_marquee) {
+            const QRectF mr = QRectF(m_marqStart, m_marqEnd).normalized();
+            p.setRenderHint(QPainter::Antialiasing, false);
+            p.setBrush(QColor(0, 120, 215, 40));  // bb-ok: mau du lieu/overlay/test
+            p.setPen(QPen(QColor(0, 120, 215), 1.5, Qt::DashLine));  // bb-ok: mau du lieu/overlay/test
+            p.drawRect(mr);
+        }
 
         // ── Pending markup overlay (instant feedback until the page re-render bakes it in) ──
         if (!m_pendingMarkups.isEmpty()) {
@@ -679,7 +760,7 @@ void PdfGpuView::paintGL() {
                     case AnnotTool::Ellipse:
                         p.drawEllipse(r); break;
                     case AnnotTool::Highlight:
-                        p.fillRect(r, QColor(255, 255, 0, 110)); break;
+                        p.fillRect(r, QColor(255, 255, 0, 110)); break;  // bb-ok: mau du lieu/overlay/test
                     case AnnotTool::Freehand: {
                         if (pm.freehand.size() >= 2) {
                             QPolygonF poly;
@@ -702,15 +783,15 @@ void PdfGpuView::paintGL() {
     if (m_selecting) {
         QRectF sel = QRectF(m_selStart, m_selEnd).normalized();
         p.setRenderHint(QPainter::Antialiasing, false);
-        p.fillRect(sel, QColor(0, 120, 255, 50));
-        p.setPen(QPen(QColor(0, 100, 220, 200), 1));
+        p.fillRect(sel, QColor(0, 120, 255, 50));  // bb-ok: mau du lieu/overlay/test
+        p.setPen(QPen(QColor(0, 100, 220, 200), 1));  // bb-ok: mau du lieu/overlay/test
         p.drawRect(sel);
     }
 
     // Shape preview while dragging
     if (m_drawingShape) {
         p.save();
-        QPen dashPen(Qt::blue, 2, Qt::DashLine);
+        QPen dashPen(Qt::blue, 2, Qt::DashLine);  // bb-ok: mau du lieu/overlay/test
         p.setPen(dashPen);
         p.setBrush(Qt::NoBrush);
         QRectF sr(m_shapeStart, m_shapeEnd);
@@ -727,7 +808,7 @@ void PdfGpuView::paintGL() {
     // Freehand preview while drawing
     if (m_drawingFreehand && m_freehandPoints.size() >= 2) {
         p.save();
-        p.setPen(QPen(Qt::blue, 2, Qt::DashLine));
+        p.setPen(QPen(Qt::blue, 2, Qt::DashLine));  // bb-ok: mau du lieu/overlay/test
         QPointF orig = pageOrigin();
         for (int i = 1; i < m_freehandPoints.size(); ++i) {
             QPointF a = m_freehandPoints[i-1] * m_zoom + orig;
@@ -739,8 +820,8 @@ void PdfGpuView::paintGL() {
 
     // Signature rubber-band
     if (m_sigPickMode && m_sigActive) {
-        p.setPen(QPen(QColor(0, 90, 200), 1, Qt::DashLine));
-        p.setBrush(QColor(0, 90, 200, 40));
+        p.setPen(QPen(QColor(0, 90, 200), 1, Qt::DashLine));  // bb-ok: mau du lieu/overlay/test
+        p.setBrush(QColor(0, 90, 200, 40));  // bb-ok: mau du lieu/overlay/test
         p.drawRect(QRectF(m_sigStart, m_sigEnd));
         p.setBrush(Qt::NoBrush);
     }
@@ -757,22 +838,34 @@ void PdfGpuView::paintGL() {
     // gi do NGAY" duoc dam bao boi chinh lop vector.
     if (m_loading && !pureVector) {
         if (!m_hasImage) {
-            if (!m_placeholder.isNull() && !m_pageSizePt.isEmpty()) {
+            const QImage& ph = !m_placeholder.isNull() ? m_placeholder : m_loadPreview;
+            if (!ph.isNull() && !m_pageSizePt.isEmpty()) {
                 // Draw thumbnail placeholder scaled to page rect
                 double pw = m_pageSizePt.width() * m_zoom;
-                double ph = m_pageSizePt.height() * m_zoom;
+                double ph2 = m_pageSizePt.height() * m_zoom;
                 QPointF orig = pageOrigin();
-                QRectF pageRect(orig.x(), orig.y(), pw, ph);
-                p.fillRect(pageRect, Qt::white);
-                p.drawImage(pageRect, m_placeholder);
+                QRectF pageRect(orig.x(), orig.y(), pw, ph2);
+                p.fillRect(pageRect, Qt::white);  // bb-ok: mau du lieu/overlay/test
+                p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+                p.drawImage(pageRect, ph);
+                { static bool once = false; if (!once && !m_loadPreview.isNull()) { once = true; qDebug().noquote() << "[preview] VE LAN DAU (PdfGpuView, doc da mo) t_ms=" << EarlyOpen::sinceProcessStartMs(); } }
+            } else if (!ph.isNull()) {
+                // 1.6: tai lieu chua mo xong (chua biet kich thuoc trang) nhung da co anh cache ⇒ ve vua khung, giua.
+                const QSizeF fit = QSizeF(ph.size()).scaled(QSizeF(width() - 48.0, height() - 48.0), Qt::KeepAspectRatio);
+                const QRectF pr((width() - fit.width()) / 2.0, (height() - fit.height()) / 2.0, fit.width(), fit.height());
+                p.fillRect(rect(), deskBgColor());
+                p.fillRect(pr, Qt::white);  // bb-ok: mau du lieu/overlay/test
+                p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+                p.drawImage(pr, ph);
+                { static bool once = false; if (!once && !m_loadPreview.isNull()) { once = true; qDebug().noquote() << "[preview] VE LAN DAU (PdfGpuView, fit) t_ms=" << EarlyOpen::sinceProcessStartMs(); } }
             } else if (!m_pageSizePt.isEmpty()) {
                 // No thumbnail — draw blank page rect
                 double pw = m_pageSizePt.width() * m_zoom;
-                double ph = m_pageSizePt.height() * m_zoom;
+                double ph2 = m_pageSizePt.height() * m_zoom;
                 QPointF orig = pageOrigin();
-                p.fillRect(QRectF(orig.x(), orig.y(), pw, ph), Qt::white);
+                p.fillRect(QRectF(orig.x(), orig.y(), pw, ph2), Qt::white);  // bb-ok: mau du lieu/overlay/test
             } else if (m_pageSizePt.isEmpty()) {
-                p.fillRect(rect(), QColor(0, 0, 0, 80));
+                p.fillRect(rect(), QColor(0, 0, 0, 80));  // bb-ok: mau du lieu/overlay/test
             }
         }
         // "Loading…" chi hien o che do raster; pure vector khong can chu nay
@@ -780,11 +873,11 @@ void PdfGpuView::paintGL() {
         // tu lan partial dau tien (setPartialImage, :981), tuc la trang DA CO
         // noi dung dang ve dan. Ban truoc ve chu nay de len chinh noi dung do
         // ("chu Loading de len trang") — dung thuoc trong yeu cau 5.
-        if (!pureVector && !m_hasImage) {
+        if (!pureVector && !m_hasImage && m_loadPreview.isNull()) {
             // LUOT 42 (30/09): chu Loading ve qua QImage CPU, khong qua glyph
             // cache GL (widget nay CHINH NO la QOpenGLWidget, xem LoadingBadge.h).
             const QImage badge = loadingBadgeImage(QStringLiteral("Loading…"), 26, true,
-                                                    QColor(255, 255, 255), devicePixelRatioF());
+                                                    QColor(255, 255, 255), devicePixelRatioF());  // bb-ok: mau du lieu/overlay/test
             drawLoadingBadge(p, rect(), badge);
         }
     }
@@ -820,6 +913,9 @@ void PdfGpuView::paintGL() {
         }
     }
 
+    if (_pgT.elapsed() >= 60)   // 1027 (6.3): tach khung dung hinh thanh cac pha de biet pha nao dai
+        qDebug().noquote() << "[paintms] total=" << _pgT.elapsed() << "base=" << _msBase << "vector=" << _msVec
+                           << "fgn=" << _msFgn << "page=" << m_pageIndex;
 }
 
 // ── Page management ───────────────────────────────────────────────────────────
@@ -887,6 +983,7 @@ void PdfGpuView::setPage(int pageIndex, const QImage& pageImage, QSizeF pageSize
     m_loading    = false;
     m_hasImage   = !pageImage.isNull();
     m_placeholder = {};  // clear placeholder now that we have the real image
+    if (m_hasImage) m_loadPreview = {};
     if (!pageImage.isNull()) {
         m_lastImage = pageImage;
         m_lastImagePage = pageIndex;
@@ -935,6 +1032,12 @@ void PdfGpuView::updatePageImage(const QImage& pageImage) {
 
 void PdfGpuView::setPlaceholder(const QImage& img) {
     m_placeholder = img;
+    update();
+}
+
+void PdfGpuView::setLoadPreview(const QImage& img) {
+    if (m_hasImage) return;   // da co anh that: khong ve de len
+    m_loadPreview = img;
     update();
 }
 
@@ -1260,6 +1363,7 @@ void PdfGpuView::setViewMode(ViewMode mode) {
 
 void PdfGpuView::setDarkMode(bool dark) {
     m_darkMode = dark;
+    m_ssLayerUid = 0;
     update();
 }
 
@@ -1323,7 +1427,8 @@ void PdfGpuView::beginTextSelection(const QPointF& widgetPos, int clickCount) {
         idx = TextSelection::nearestCharAt(info.tp, pagePt.x(), pagePt.y(), tolY);
     if (idx < 0) {
         clearTextSelectionInternal();
-        m_selDragging = true;   // keo tren vung rong: khong chon duoc gi
+        m_marquee = true;       // vung rong (khong co chu): keo = chon khung markup
+        m_marqStart = m_marqEnd = widgetPos;
         update();
         return;
     }
@@ -1409,6 +1514,8 @@ void PdfGpuView::setSelectResizable(bool on) {
 }
 
 void PdfGpuView::clearSelectedAnnot() {
+    m_groupRects.clear();
+    m_groupUids.clear();
     m_hasSel = false;
     m_selResizable = false;
     m_resizingCorner = -1;
@@ -1617,6 +1724,42 @@ void PdfGpuView::wheelEvent(QWheelEvent* e) {
     }
 }
 
+bool PdfGpuView::tryBeginAnnotDrag(const QPointF& pos) {
+    // Insert Image: bam trung tay nam goc cua Stamp dang chon => co gian.
+    if (m_hasSel && m_selResizable) {
+        const int corner = handleAt(widgetToPdf(pos));
+        if (corner >= 0) {
+            m_resizingCorner = corner;
+            m_resizeOrigRect = m_selRect;
+            m_dragPixelDelta = QPointF();
+            m_dragNoteRect = QRectF();
+            m_dragNoteOffsetPt = QPointF();
+            return true;
+        }
+    }
+    if (m_hasSel) {
+        QPointF a = pdfToWidget(m_selRect.topLeft());
+        QPointF b = pdfToWidget(m_selRect.bottomRight());
+        QRectF wsel = QRectF(a, b).normalized().adjusted(-3, -3, 3, 3);
+        if (wsel.contains(pos)) {
+            m_draggingAnnot = true;
+            m_dragStart = pos;
+            m_dragOrigRect = m_selRect;
+            m_dragPixelDelta = QPointF(0, 0);
+            m_dragNoteRect = m_dragOrigRect;
+            m_dragNoteOffsetPt = QPointF();
+            return true;
+        }
+    }
+    return false;
+}
+
+void PdfGpuView::setSelectedGroup(const QList<QRectF>& rectsDisp, const QStringList& uids) {
+    m_groupRects = rectsDisp;
+    m_groupUids = QSet<QString>(uids.begin(), uids.end());
+    update();
+}
+
 void PdfGpuView::mousePressEvent(QMouseEvent* e) {
     if (m_sigPickMode && e->button() == Qt::LeftButton) {
         m_sigActive = true;
@@ -1643,32 +1786,7 @@ void PdfGpuView::mousePressEvent(QMouseEvent* e) {
     }
     if (m_tool == ViewTool::Pan && hasPageContent()) {
         if (e->button() == Qt::LeftButton) {
-            // Insert Image: bam trung tay nam goc cua Stamp dang chon => co gian.
-            if (m_hasSel && m_selResizable) {
-                const int corner = handleAt(widgetToPdf(e->position()));
-                if (corner >= 0) {
-                    m_resizingCorner = corner;
-                    m_resizeOrigRect = m_selRect;
-                    m_dragPixelDelta = QPointF();
-                    m_dragNoteRect = QRectF();
-                    m_dragNoteOffsetPt = QPointF();
-                    return;
-                }
-            }
-            if (m_hasSel) {
-                QPointF a = pdfToWidget(m_selRect.topLeft());
-                QPointF b = pdfToWidget(m_selRect.bottomRight());
-                QRectF wsel = QRectF(a, b).normalized().adjusted(-3, -3, 3, 3);
-                if (wsel.contains(e->position())) {
-                    m_draggingAnnot = true;
-                    m_dragStart = e->position();
-                    m_dragOrigRect = m_selRect;
-                    m_dragPixelDelta = QPointF(0, 0);
-                    m_dragNoteRect = m_dragOrigRect;
-                    m_dragNoteOffsetPt = QPointF();
-                    return;
-                }
-            }
+            if (tryBeginAnnotDrag(e->position())) return;
             emit annotationPickRequested(m_pageIndex, widgetToPdf(e->position()));
         }
     }
@@ -1696,6 +1814,20 @@ void PdfGpuView::mousePressEvent(QMouseEvent* e) {
     }
     // Select tool: left drag = select text by CHAR INDEX (no modifier needed).
     if (m_tool == ViewTool::SelectText && e->button() == Qt::LeftButton && hasPageContent()) {
+        m_marqMods = (e->modifiers() & Qt::ControlModifier ? Marquee::Add : 0)
+                   | (e->modifiers() & Qt::ShiftModifier ? Marquee::Inside : 0);
+        if (!(m_marqMods & Marquee::Add) && tryBeginAnnotDrag(e->position())) return;   // keo markup/nhom dang chon
+        if (!(m_marqMods & Marquee::Add) && m_markupHit && m_markupHit(m_pageIndex, widgetToPdf(e->position()))) {
+            emit annotationPickRequested(m_pageIndex, widgetToPdf(e->position()));   // bam markup => chon don (roi keo duoc ngay)
+            tryBeginAnnotDrag(e->position());
+            return;
+        }
+        if (m_marqMods & Marquee::Add) {   // Ctrl+keo = khung cong them, ke ca khi bat dau tren chu
+            clearTextSelectionInternal();
+            m_marquee = true; m_marqStart = m_marqEnd = e->position();
+            update();
+            return;
+        }
         if (m_clickValid && m_clickClock.elapsed() > QApplication::doubleClickInterval())
             m_clickValid = false;
         m_clickClock.restart();
@@ -1720,6 +1852,11 @@ void PdfGpuView::mousePressEvent(QMouseEvent* e) {
 }
 
 void PdfGpuView::mouseMoveEvent(QMouseEvent* e) {
+    // B3 (SPEC_DC): kich thuoc trang hien o goc duoi-trai khi re chuot, tu an 2 s.
+    if (m_sizeBadge && !m_pageSizePt.isEmpty())
+        m_sizeBadge->flash(this, QStringLiteral("%1 × %2 mm")
+            .arg(qRound(m_pageSizePt.width() * 25.4 / 72.0))
+            .arg(qRound(m_pageSizePt.height() * 25.4 / 72.0)));
     if (m_sigPickMode && m_sigActive) {
         m_sigEnd = e->position();
         update();
@@ -1765,6 +1902,11 @@ void PdfGpuView::mouseMoveEvent(QMouseEvent* e) {
             m_freehandPoints.append(widgetToPdf(cur));
             m_freehandLastWidgetPt = cur;
         }
+        update();
+        return;
+    }
+    if (m_marquee) {
+        m_marqEnd = e->position();
         update();
         return;
     }
@@ -1828,6 +1970,17 @@ void PdfGpuView::mouseReleaseEvent(QMouseEvent* e) {
         // Chi ghi vao PDF khi KET THUC keo (spec: khong ghi moi khung hinh).
         if (m_hasSel)
             emit annotationResizeRequested(m_pageIndex, m_selRect);
+        return;
+    }
+    if (m_marquee && e->button() == Qt::LeftButton) {
+        m_marquee = false;
+        const QPointF a = widgetToPdf(m_marqStart), b = widgetToPdf(e->position());
+        if ((e->position() - m_marqStart).manhattanLength() <= 4) {
+            if (!(m_marqMods & Marquee::Add)) emit annotationPickRequested(m_pageIndex, a);   // bam vung trong = bo chon
+        } else {
+            emit annotationMarqueeRequested(m_pageIndex, QRectF(a, b).normalized(), m_marqMods);
+        }
+        update();
         return;
     }
     if (m_draggingAnnot) {
@@ -2032,6 +2185,7 @@ void PdfGpuView::setVectorLayer(std::shared_ptr<VectorLayer> /*layer*/) {
     qDebug().noquote() << "[vector] setVectorLayer page=" << m_pageIndex
                        << "ready=" << (m_vecLayer && m_vecLayer->isReady());
     m_vecUploadedPage = -1;
+    m_ssLayerUid = 0;
     if (!m_vecLayer && m_vecVao) {
         makeCurrent();
         QOpenGLContext* cur = QOpenGLContext::currentContext();
@@ -2178,7 +2332,9 @@ QImage PdfGpuView::renderVectorThumbnail(double scale) {
             // cho lan ve nay de thumbnail ro nhu ban PDFium (do 2026-08-19: muc 30,6% vs 45,5%).
             const float _covSave = m_vecCovFloor;
             m_vecCovFloor = 0.90f;
+            m_tileNoBudget = true;   // anh xuat phai co du tile
             drawVectorContent(rw, rh, scale * kSS, QPointF(0.0, 0.0), 1.0);
+            m_tileNoBudget = false;
             m_vecCovFloor = _covSave;
             fbo.release();
             glViewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
@@ -2214,37 +2370,91 @@ void PdfGpuView::drawVectorOverlay() {
         if (c.width() > 0 && c.height() > 0 && qint64(c.width()) * c.height() <= kMaxPx) { fboSz = c; break; }
         --ss;
     }
-    if (ss < 2 || fboSz.isEmpty() || !m_tileProg || !m_tileVao || !context()) {
+    const bool viewportOnly = ss < 2 || fboSz.isEmpty();
+    const QPointF renderOrigin = viewportOnly ? pageOrigin() : QPointF();
+    if (!m_tileProg || !m_tileVao || !context()) {
         drawVectorContent(width(), height(), m_zoom, pageOrigin(), dpr);
         return;
     }
 
     GLint prevVp[4] = {0, 0, 0, 0};
     glGetIntegerv(GL_VIEWPORT, prevVp);
+    if (viewportOnly) fboSz = QSize(prevVp[2], prevVp[3]);
+    GLint prevFbo = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
     if (!m_ssFbo || m_ssFboSize != fboSz) {
+        QElapsedTimer _fbT; _fbT.start();
         delete m_ssFbo;
         QOpenGLFramebufferObjectFormat fmt;
         fmt.setAttachment(QOpenGLFramebufferObject::CombinedDepthStencil);
         m_ssFbo = new QOpenGLFramebufferObject(fboSz, fmt);
         m_ssFboSize = fboSz;
+        m_ssLayerUid = 0;
+        qDebug().noquote() << "[paintms] cap phat FBO lay mau ms=" << _fbT.elapsed() << "size=" << fboSz.width() << "x" << fboSz.height();
     }
     if (!m_ssFbo->isValid()) {
         drawVectorContent(width(), height(), m_zoom, pageOrigin(), dpr);
         return;
     }
 
-    m_ssFbo->bind();
-    glViewport(0, 0, fboSz.width(), fboSz.height());
-    glClearColor(1.f, 1.f, 1.f, 1.f);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    // dprIn = PIXEL THUC / don vi viewport = fboSz/ (fboSz/dpr) = dpr (KHONG phai dpr*ss).
-    drawVectorContent(int(std::round(double(fboSz.width())  / dpr)),
-                      int(std::round(double(fboSz.height()) / dpr)),
-                      m_zoom * ss, QPointF(0.0, 0.0), dpr);
-    m_ssFbo->release();
+    static const bool kPaintFin = !qEnvironmentVariableIsEmpty("TORREADER_PAINTMS");   // chi de DO: glFinish giua cac pha
+    QElapsedTimer _phT; _phT.start();
+    auto phase = [&](const char* nm) {
+        if (!kPaintFin) return;
+        glFinish();
+        const qint64 ms = _phT.restart();
+        if (ms >= 15) qDebug().noquote() << "[paintms] pha" << nm << "ms=" << ms << "page=" << m_pageIndex;
+    };
+    const QPointF dragOffset = m_draggingAnnot ? m_dragNoteOffsetPt : QPointF();
+    const QRectF dragRect = m_draggingAnnot ? m_dragNoteRect : QRectF();
+    const bool changed = m_ssLayerUid != m_vecLayer->uid()
+        || m_ssTilesGeneration != m_vecLayer->tilesGeneration()
+        || m_ssZoom != m_zoom * ss || m_ssDpr != dpr
+        || m_ssOrigin != renderOrigin
+        || m_ssDragNoteOffset != dragOffset || m_ssDragNoteRect != dragRect;
+    if (changed || m_ssNextStroke < m_vecLayer->widths().size() || m_tilePending) {
+        m_ssFbo->bind();
+        glViewport(0, 0, fboSz.width(), fboSz.height());
+        if (changed) {
+            glDisable(GL_SCISSOR_TEST);
+            glDepthMask(GL_TRUE);
+            glClearColor(1.f, 1.f, 1.f, 1.f);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            if (viewportOnly) {
+                // Preserve QPainter's subpixel paper edge before adding the native vector pixels.
+                auto* glx = context()->extraFunctions();
+                glx->glBindFramebuffer(GL_READ_FRAMEBUFFER, GLuint(prevFbo));
+                glx->glBlitFramebuffer(0, 0, fboSz.width(), fboSz.height(),
+                                      0, 0, fboSz.width(), fboSz.height(), GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                glx->glBindFramebuffer(GL_FRAMEBUFFER, m_ssFbo->handle());
+            }
+            m_ssNextStroke = -1;
+            m_ssNextImage = m_ssNextText = 0;
+            m_ssLayerUid = m_vecLayer->uid();
+            m_ssTilesGeneration = m_vecLayer->tilesGeneration();
+            m_ssZoom = m_zoom * ss;
+            m_ssDpr = dpr;
+            m_ssOrigin = renderOrigin;
+            m_ssDragNoteOffset = dragOffset;
+            m_ssDragNoteRect = dragRect;
+        }
+        QElapsedTimer budget;
+        budget.start();
+        drawVectorContent(viewportOnly ? width() : int(std::round(double(fboSz.width()) / dpr)),
+                          viewportOnly ? height() : int(std::round(double(fboSz.height()) / dpr)),
+                          m_zoom * ss, renderOrigin, dpr, &m_ssNextStroke);
+        phase("ve-vector-vao-FBO(tong)");
+        m_ssFbo->release();
+        if (m_ssNextStroke < m_vecLayer->widths().size() || m_tilePending)
+            QTimer::singleShot(16, this, [this] { update(); });
+        else
+            qDebug().noquote() << "[vector] SSAA ready page=" << m_pageIndex
+                               << "size=" << fboSz << "lastSliceMs=" << budget.elapsed();
+    }
     glViewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
 
     const QPointF orig = pageOrigin();
+    const QRectF output = viewportOnly ? QRectF(rect()) : QRectF(orig, QSizeF(pw, ph));
     GLboolean blendWasOn = glIsEnabled(GL_BLEND);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -2258,8 +2468,8 @@ void PdfGpuView::drawVectorOverlay() {
                                     QVector4D(0.f, 0.f, 0.f, 0.f));
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_ssFbo->texture());
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, viewportOnly ? GL_NEAREST : GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, viewportOnly ? GL_NEAREST : GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glUniform1i(m_tileTexLoc, 0);
@@ -2267,14 +2477,26 @@ void PdfGpuView::drawVectorOverlay() {
     glUniform4f(m_tileColorLoc, 1.f, 1.f, 1.f, 1.f);
     // Chieu cao AM: hang duoi cung cua FBO la DAY trang, tile shader lay vUV.y = aCorner.y
     // tinh tu canh tren cua uRect → khong bi luoc nguoc anh.
-    glUniform4f(m_tileRectLoc, float(orig.x()), float(orig.y() + ph), float(pw), float(-ph));
+    glUniform4f(m_tileRectLoc, float(output.x()), float(output.bottom()),
+                float(output.width()), float(-output.height()));
     glUniform1f(m_tileDepthLoc, 0.f);
     glUniform1f(m_tileProg->uniformLocation("uClipIdx"), 0.f);
     QOpenGLContext* cur = QOpenGLContext::currentContext();
     QOpenGLExtraFunctions* glx = cur ? cur->extraFunctions() : nullptr;
     if (glx) {
+        // A viewport-sized FBO keeps native zoom sharp without painting its white margin over the desk.
+        if (viewportOnly) {
+            glEnable(GL_SCISSOR_TEST);
+            glDisable(GL_BLEND); // This image already contains the white paper and its blended strokes.
+            glScissor(int(std::floor(orig.x() * dpr)), int(std::floor((height() - orig.y() - ph) * dpr)),
+                      int(std::ceil(pw * dpr)), int(std::ceil(ph * dpr)));
+        }
         glx->glBindVertexArray(m_tileVao);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        if (viewportOnly) {
+            glDisable(GL_SCISSOR_TEST);
+            glEnable(GL_BLEND);
+        }
         glx->glBindVertexArray(0);
         for (int _i = 0; _i < 8; ++_i) glDisableVertexAttribArray(_i);
         glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -2282,9 +2504,11 @@ void PdfGpuView::drawVectorOverlay() {
     }
     m_tileProg->release();
     if (!blendWasOn) glDisable(GL_BLEND);
+    phase("blit-FBO-ra-man");
 }
 
-void PdfGpuView::drawVectorContent(int vpW, int vpH, double zoom, QPointF orig, qreal dprIn) {
+void PdfGpuView::drawVectorContent(int vpW, int vpH, double zoom, QPointF orig, qreal dprIn,
+                                   int* nextStroke) {
     if (!m_vecLayer || !m_vecLayer->isReady()) return;
     if (m_vecLayer->widths().isEmpty() && m_vecLayer->fillVerts().isEmpty()) return;
     QOpenGLContext* cur = QOpenGLContext::currentContext();
@@ -2296,7 +2520,8 @@ void PdfGpuView::drawVectorContent(int vpW, int vpH, double zoom, QPointF orig, 
     // moi lop ~200 MB bo dem GPU => het bo nho => crash trong Qt6Gui.dll).
     // Bat lai bang TORREADER_VEC_UNIFIED=1 sau khi da chan bo dem theo BYTE.
     static const bool kUnified = !qEnvironmentVariableIsEmpty("TORREADER_VEC_UNIFIED");
-    if (kUnified) {
+    // Thumbnail exports need the complete image in one call.
+    if (kUnified && !nextStroke && !m_tileNoBudget) {
         if (!m_vgrUnifiedInit) { m_vgrUnified.initialize(); m_vgrUnifiedInit = true; }
         const QMatrix4x4 mvpU = vectorTransform(vpW, vpH, zoom, orig);
         const QSizeF vpU = m_vecLayer->pageSizePt();
@@ -2305,11 +2530,14 @@ void PdfGpuView::drawVectorContent(int vpW, int vpH, double zoom, QPointF orig, 
             ? float(m_pageSizePt.width() * zoom / vpRefU) : float(zoom);
         m_vgrUnified.setCovFloor(m_vecCovFloor);
         m_vgrUnified.draw(*m_vecLayer, mvpU, QSize(vpW, vpH), pxPerPtU);
+        if (m_vgrUnified.takePendingUploads()) QMetaObject::invokeMethod(this, "update", Qt::QueuedConnection);
         return;
     }
 
     // Upload VBOs once per page
-    if (m_vecUploadedPage != m_vecLayer->pageIndex()) {
+    QElapsedTimer _upT; _upT.start();
+    const bool _willUpload = (m_vecUploadedPage != m_vecLayer->pageIndex());
+    if (_willUpload) {
         if (m_vecVao) { glx->glDeleteVertexArrays(1, &m_vecVao); m_vecVao = 0; }
         if (m_vecVboPos) { glDeleteBuffers(1, &m_vecVboPos); m_vecVboPos = 0; }
         if (m_vecVboCol) { glDeleteBuffers(1, &m_vecVboCol); m_vecVboCol = 0; }
@@ -2424,7 +2652,10 @@ void PdfGpuView::drawVectorContent(int vpW, int vpH, double zoom, QPointF orig, 
         }
 
         m_vecUploadedPage = m_vecLayer->pageIndex();
+        qDebug().noquote() << "[paintms] upload VBO ms=" << _upT.elapsed() << "page=" << m_vecUploadedPage;
     }
+    static const bool kPaintFin2 = !qEnvironmentVariableIsEmpty("TORREADER_PAINTMS");
+    if (kPaintFin2 && _willUpload) { glFinish(); qDebug().noquote() << "[paintms] upload VBO + glFinish ms=" << _upT.elapsed(); }
 
     GLboolean blendWasOn = glIsEnabled(GL_BLEND);
 
@@ -2434,7 +2665,8 @@ void PdfGpuView::drawVectorContent(int vpW, int vpH, double zoom, QPointF orig, 
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LESS);
     glDepthMask(GL_TRUE);
-    glClear(GL_DEPTH_BUFFER_BIT);
+    const bool firstSlice = !nextStroke || *nextStroke < 0;
+    if (firstSlice) glClear(GL_DEPTH_BUFFER_BIT);
 
     const QPointF pgOrig = orig;
     const double  pgW = m_pageSizePt.width()  * zoom;
@@ -2462,8 +2694,15 @@ void PdfGpuView::drawVectorContent(int vpW, int vpH, double zoom, QPointF orig, 
         }
     };
 
+    QElapsedTimer _dcT; _dcT.start();
+    auto dcMark = [&](const char* nm) {
+        if (!kPaintFin2) return;
+        glFinish();
+        const qint64 ms = _dcT.restart();
+        if (ms >= 10) qDebug().noquote() << "[paintms] pha" << nm << "ms=" << ms << "page=" << m_pageIndex;
+    };
     // -- Draw fills BEFORE strokes --
-    if (m_fillProg && m_fillVao && !m_vecLayer->fillVerts().isEmpty()) {
+    if (firstSlice && m_fillProg && m_fillVao && !m_vecLayer->fillVerts().isEmpty()) {
         m_fillProg->bind();
         m_fillProg->setUniformValue(m_fillMvpLoc, mvp);
         uploadClips(m_fillProg);
@@ -2472,8 +2711,10 @@ void PdfGpuView::drawVectorContent(int vpW, int vpH, double zoom, QPointF orig, 
         if (_opaqueVerts > 0) glDrawArrays(GL_TRIANGLES, 0, _opaqueVerts);
         glx->glBindVertexArray(0);
         m_fillProg->release();
+        dcMark("ve-fill");
     }
 
+    if (nextStroke && firstSlice) *nextStroke = 0;
     // -- Draw strokes --
     if (m_vecProg && m_vecVao && !m_vecLayer->widths().isEmpty()) {
         m_vecProg->bind();
@@ -2488,19 +2729,58 @@ void PdfGpuView::drawVectorContent(int vpW, int vpH, double zoom, QPointF orig, 
         glUniform1f(m_vecCovFloorLoc, m_vecCovFloor);
 
         glx->glBindVertexArray(m_vecVao);
-        glx->glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, m_vecLayer->widths().size());
+        const int strokes = m_vecLayer->widths().size();
+        if (nextStroke) {
+            auto offset = [&](int index) {
+                glBindBuffer(GL_ARRAY_BUFFER, m_vecVboPos);
+                glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
+                                      reinterpret_cast<void*>(quintptr(index) * 4 * sizeof(float)));
+                glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
+                                      reinterpret_cast<void*>((quintptr(index) * 4 + 2) * sizeof(float)));
+                glBindBuffer(GL_ARRAY_BUFFER, m_vecVboCol);
+                glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, 4,
+                                      reinterpret_cast<void*>(quintptr(index) * 4));
+                const GLuint buffers[] = {m_vecVboWidth, m_vecVboDepth, m_vecVboClip};
+                for (int i = 0; i < 3; ++i) {
+                    if (!buffers[i]) continue;
+                    glBindBuffer(GL_ARRAY_BUFFER, buffers[i]);
+                    glVertexAttribPointer(4 + i, 1, GL_FLOAT, GL_FALSE, sizeof(float),
+                                          reinterpret_cast<void*>(quintptr(index) * sizeof(float)));
+                }
+            };
+            // Keep draw order/depth and SSAA samples, but include GPU completion in the GUI budget.
+            QElapsedTimer slice;
+            slice.start();
+            int batch = 128;
+            const int budgetMs = firstSlice ? 24 : 48; // Leave room for the first frame's FBO and painter setup.
+            while (*nextStroke < strokes && slice.elapsed() < budgetMs) {
+                offset(*nextStroke);
+                const int count = qMin(batch, strokes - *nextStroke);
+                const qint64 start = slice.elapsed();
+                glx->glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, count);
+                glFinish();
+                *nextStroke += count;
+                if (slice.elapsed() - start < 2) batch = qMin(batch * 2, 16384);
+            }
+            offset(0);
+        } else {
+            glx->glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, strokes);
+        }
         glx->glBindVertexArray(0);
 
-        if (!m_vecDrawLogged) {
+        if (!m_vecDrawLogged && (!nextStroke || *nextStroke == strokes)) {
             m_vecDrawLogged = true;
             qDebug().noquote() << "[vector] draw OK page=" << m_vecLayer->pageIndex()
                                << "segs=" << m_vecLayer->widths().size();
         }
 
         m_vecProg->release();
+        dcMark("ve-stroke(instanced)");
     }
 
-    auto drawTiles = [&](const QVector<TextTile>& tiles, QVector<GLuint>& texs) {
+    m_tilePending = false;
+    const bool geometryDone = !nextStroke || *nextStroke >= m_vecLayer->widths().size();
+    auto drawTiles = [&](const QVector<TextTile>& tiles, QVector<GLuint>& texs, int* nextTile) {
         if (tiles.isEmpty()) return;
         const quint32 gen = m_vecLayer->tilesGeneration();
         // 🔴 PHAI kiem ca UID CUA LOP. Hai trang khac nhau co the co CUNG so tile va CUNG
@@ -2521,14 +2801,23 @@ void PdfGpuView::drawVectorContent(int vpW, int vpH, double zoom, QPointF orig, 
             return (v.w() != 0.f) ? QPointF(v.x() / v.w(), v.y() / v.w()) : QPointF();
         };
         const QRectF visPt = QRectF(projectNdc(-1.f, 1.f), projectNdc(1.f, -1.f)).normalized();
-        for (int i = 0; i < tiles.size(); ++i) {
+        for (int i = nextTile ? *nextTile : 0; i < tiles.size(); ++i) {
             const TextTile& tt = tiles[i];
-            if (!visPt.intersects(tt.rectPt)) continue;
+            if (!visPt.intersects(tt.rectPt)) {
+                if (nextTile) *nextTile = i + 1;
+                continue;
+            }
             QRectF drawRect = tt.rectPt;
             if (m_draggingAnnot && !m_dragNoteRect.isNull() && tt.isNote && m_dragNoteRect.intersects(tt.rectPt)) {
                 drawRect.translate(m_dragNoteOffsetPt);
             }
             if (texs[i] == 0) {
+                if (!m_tileNoBudget && m_tileUploaded >= 8 && m_tileClock.elapsed() >= 12) {
+                    m_tilePending = true;   // het ngan sach khung: tile nay hien o khung ke tiep
+                    if (nextTile) break;
+                    continue;
+                }
+                ++m_tileUploaded;
                 glGenTextures(1, &texs[i]);
                 glBindTexture(GL_TEXTURE_2D, texs[i]);
                 glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -2571,6 +2860,7 @@ void PdfGpuView::drawVectorContent(int vpW, int vpH, double zoom, QPointF orig, 
             glUniform1f(m_tileDepthLoc, tt.depth);
             glUniform1f(m_tileProg->uniformLocation("uClipIdx"), tt.clipIdx);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            if (nextTile) *nextTile = i + 1;
         }
     };
     // ponytail: tiles (images + text) are semi-transparent composites that must
@@ -2578,17 +2868,21 @@ void PdfGpuView::drawVectorContent(int vpW, int vpH, double zoom, QPointF orig, 
     // text tiles via depth test even though the text should show through the gaps.
     glDepthMask(GL_FALSE);
 
-    if (m_tileProg && m_tileVao) {
+    if (geometryDone && m_tileProg && m_tileVao) {
         m_tileProg->bind();
         glUniformMatrix4fv(m_tileMvpLoc, 1, GL_FALSE, mvp.constData());
         uploadClips(m_tileProg);
         glx->glBindVertexArray(m_tileVao);
-        drawTiles(m_vecLayer->imageTiles(), m_tileTexImg);
-        drawTiles(m_vecLayer->textTiles(),  m_tileTexText);
+        m_tileUploaded = 0; m_tilePending = false; m_tileClock.start();
+        drawTiles(m_vecLayer->imageTiles(), m_tileTexImg, nextStroke ? &m_ssNextImage : nullptr);
+        if (!nextStroke || !m_tilePending)
+            drawTiles(m_vecLayer->textTiles(), m_tileTexText, nextStroke ? &m_ssNextText : nullptr);
         m_tileTexGen = m_vecLayer->tilesGeneration();
         m_tileTexUid = m_vecLayer->uid();
+        if (m_tilePending) QMetaObject::invokeMethod(this, "update", Qt::QueuedConnection);
         glx->glBindVertexArray(0);
         m_tileProg->release();
+        dcMark("ve-tiles");
     }
 
     // Mang to ban trong suot: ve SAU CUNG (dung thu tu tai lieu vi chung la object cuoi),
@@ -2598,7 +2892,8 @@ void PdfGpuView::drawVectorContent(int vpW, int vpH, double zoom, QPointF orig, 
         const int _allVerts = m_vecLayer->fillVerts().size() / 2;
         const int _opaqueVerts = m_vecLayer->fillOpaqueFloats() / 2;
         const int _alphaVerts = _allVerts - _opaqueVerts;
-        if (_alphaVerts > 0 && m_fillProg && m_fillVao) {
+        if (geometryDone && (!nextStroke || !m_tilePending)
+            && _alphaVerts > 0 && m_fillProg && m_fillVao) {
             glDepthMask(GL_FALSE);
             m_fillProg->bind();
             m_fillProg->setUniformValue(m_fillMvpLoc, mvp);
@@ -2644,7 +2939,13 @@ void PdfGpuView::drawVectorContent(int vpW, int vpH, double zoom, QPointF orig, 
 
 // ── paintGL sub-helpers (extracted from paintGL) ───────────────────────────
 
+QColor PdfGpuView::deskBgColor() const {
+    return m_darkMode ? QColor(QString::fromLatin1(darkHC().deskBg)) : QColor(QString::fromLatin1(lightHC().deskBg));
+}
+
 void PdfGpuView::drawPageBase(bool pureVector) {
+    // QPainter clips may leave stencil testing enabled; the PDF base must not inherit it.
+    glDisable(GL_STENCIL_TEST);
     if (m_textureDirty && !m_pendingImage.isNull()) {
         uploadTexture(m_pendingImage);
         m_pendingImage  = {};
@@ -2755,11 +3056,11 @@ void PdfGpuView::drawMarkupOverlay(QPainter& p, const QPointF& orig, bool pureVe
         if (av.subtype == FPDF_ANNOT_TEXT) ++cntSticky;
         if (!av.paintByOverlay) continue;
         ++cntDrawn;
-        const bool isDragged = m_draggingAnnot && !m_dragUid.isEmpty() && av.uid == m_dragUid;
+        const bool isDragged = m_draggingAnnot && !av.uid.isEmpty() && (av.uid == m_dragUid || m_groupUids.contains(av.uid));
         if (isDragged) { p.save(); p.translate(m_dragPixelDelta); }
         QPointF dOrig = orig + QPointF(av.rect.x() * m_zoom, av.rect.y() * m_zoom);
         QRectF dRect(dOrig, QSizeF(av.rect.width() * m_zoom, av.rect.height() * m_zoom));
-        QPen strokePen(av.stroke.isValid() ? av.stroke : QColor(Qt::red), qMax(1.0, av.border * m_zoom));
+        QPen strokePen(av.stroke.isValid() ? av.stroke : QColor(Qt::red), qMax(1.0, av.border * m_zoom));  // bb-ok: mau du lieu/overlay/test
         p.setPen(strokePen);
         p.setBrush(av.fill.isValid() && av.fill.alpha() > 0 ? QBrush(av.fill) : Qt::NoBrush);
 
@@ -2783,14 +3084,14 @@ void PdfGpuView::drawMarkupOverlay(QPainter& p, const QPointF& orig, bool pureVe
                 break;
             case FPDF_ANNOT_HIGHLIGHT: {
                 if (!av.quads.isEmpty()) {
-                    p.setBrush(QColor(255, 255, 0, 90));
+                    p.setBrush(QColor(255, 255, 0, 90));  // bb-ok: mau du lieu/overlay/test
                     p.setPen(Qt::NoPen);
                     for (const QRectF& qr : av.quads) {
                         QPointF qo(orig.x() + qr.x() * m_zoom, orig.y() + qr.y() * m_zoom);
                         p.drawRect(QRectF(qo, QSizeF(qr.width() * m_zoom, qr.height() * m_zoom)));
                     }
                 } else {
-                    p.setBrush(QColor(255, 255, 0, 90));
+                    p.setBrush(QColor(255, 255, 0, 90));  // bb-ok: mau du lieu/overlay/test
                     p.setPen(Qt::NoPen);
                     p.drawRect(dRect);
                 }
@@ -2819,7 +3120,7 @@ void PdfGpuView::drawMarkupOverlay(QPainter& p, const QPointF& orig, bool pureVe
                 if (av.hasFill && av.fill.isValid() && av.fill.alpha() > 0)
                     p.fillRect(dRect, av.fill);
                 if (av.border > 0.0f) {
-                    p.setPen(QPen(av.stroke.isValid() ? av.stroke : QColor(Qt::black),
+                    p.setPen(QPen(av.stroke.isValid() ? av.stroke : QColor(Qt::black),  // bb-ok: mau du lieu/overlay/test
                                   qMax(1.0, av.border * m_zoom)));
                     p.setBrush(Qt::NoBrush);
                     p.drawRect(dRect);

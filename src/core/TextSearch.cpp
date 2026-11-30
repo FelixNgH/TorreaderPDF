@@ -7,6 +7,7 @@
 #include <QMutex>
 #include <QThread>
 #include <QVector>
+#include <algorithm>
 #include <vector>
 #include <fpdf_text.h>
 #include <fpdf_edit.h>
@@ -62,6 +63,117 @@ FoldMap buildFoldMap(const QString& text) {
         i += step;
     }
     return out;
+}
+
+} // namespace (FoldMap)
+
+// Z4 vong 2 (GOP_Y vong 15 muc 8a): HIGHLIGHT THIEU KY TU — FPDFText_CountRects
+// voi van ban CAD (chu dat theo tung ky tu) tra ve rect SAI: do voi 3FL.pdf, tu
+// "AJINOMOTO" (charCount=9 dung) tra 2 rect — mot manh 2.9pt lech cho khac va mot
+// rect chi ~7/9 ky tu → highlight chỉ phủ "AJINOM". Sửa: tự tính rect theo TỪNG
+// KY TU bang FPDFText_GetCharBox roi gop theo DONG (nhom theo bottom), khong tin
+// CountRects. Khong doi ket qua tim (charIdx/charCount/snippet giu nguyen).
+namespace {
+
+QVector<QRectF> buildRectsForRange(FPDF_TEXTPAGE textPage, int charIdx, int charCount,
+                                   double dispW, double dispH, int pageRot,
+                                   const QPointF& box) {
+    struct LineGroup {
+        double l = 0, r = 0, b = 0, t = 0;
+        QVector<int> chars;   // TAT CA ky tu thuoc nhom (kem ky tu nuoi)
+        QVector<int> pos;     // ky tu co box VI TRI THAT da gop vao l/r/b/t
+    };
+    QVector<LineGroup> groups;
+    QVector<int> orphan;      // ky tu khong co box dung (box rong/lac) — xet rieng
+    for (int c = charIdx; c < charIdx + charCount; ++c) {
+        double l = 0, r = 0, b = 0, t = 0;
+        if (!FPDFText_GetCharBox(textPage, c, &l, &r, &b, &t)) { orphan.append(c); continue; }
+        // Vong 16 (Z4): CAD PDF co ky tu co box LAT (right < left) — chuan hoa
+        // min/max; chi bo khi box do rong/cao ~0 (ky tu ao \r\n hoac glyph khai
+        // thieu vi tri — 3FL.pdf: 'A','J','I' cua "AJINOMOTO").
+        if (l > r) std::swap(l, r);
+        if (b > t) std::swap(b, t);
+        if (r - l <= 0.01 || t - b <= 0.01) { orphan.append(c); continue; }
+        bool merged = false;
+        for (auto& g : groups) {
+            const double halfH = qMax(1.0, (t - b)) * 0.5;
+            if (qAbs(b - g.b) <= halfH || qAbs(t - g.t) <= halfH) {
+                g.l = qMin(g.l, l); g.r = qMax(g.r, r);
+                g.b = qMin(g.b, b); g.t = qMax(g.t, t);
+                g.chars.append(c);
+                g.pos.append(c);
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) groups.append({l, r, b, t, {c}, {c}});
+    }
+    // Gán ký tự mồ côi / nhóm 1 ký tự lạc vào nhóm GẦN NHẤT theo chỉ số ký tự:
+    // vd 3FL.pdf 'A' có box lạc (577,725) còn 'J','I' box rỗng — cả 3 thuộc từ ở
+    // dòng chính (ký tự 377-382). Giới hạn: chỉ nhận khi khoảng cách chỉ số
+    // <= charCount (không chạy ra ngoài phạm vi match).
+    const int last = charIdx + charCount - 1;
+    QVector<LineGroup> main;              // nhom duoc giu
+    for (int gi = 0; gi < groups.size(); ++gi) {
+        auto g = groups[gi];
+        if (g.chars.size() > 1 || groups.size() == 1) { main.append(g); continue; }
+        // nhom 1 ky tu: tim nhom khac co thanh vien gan nhat
+        int best = -1, bestDist = charCount + 2;
+        for (int gj = 0; gj < groups.size(); ++gj) {
+            if (gj == gi || groups[gj].chars.size() < 2) continue;
+            for (int m : groups[gj].chars)
+                for (int c : g.chars) {
+                    const int d = qAbs(m - c);
+                    if (d < bestDist) { bestDist = d; best = gj; }
+                }
+        }
+        if (best >= 0) orphan.append(g.chars[0]);   // nhap lai o duoi
+        else main.append(g);                        // khong co nhom nao gan — giu nguyen
+    }
+    for (int c : orphan) {
+        int best = -1, bestDist = charCount + 2;
+        for (int gi = 0; gi < main.size(); ++gi)
+            for (int m : main[gi].chars) {
+                const int d = qAbs(m - c);
+                if (d < bestDist) { bestDist = d; best = gi; }
+            }
+        if (best >= 0) main[best].chars.append(c);
+    }
+    // Vuot box cho phan ky tu bi mat vi tri: PDF CAD nay dat cac glyph bang vi tri
+    // tuyet doi nhung PDFium lap chi so ky tu LECH so voi glyph (do 3FL.pdf: 9 ky tu
+    // "AJINOMOTO" nhung box dung chi cho 6 ky tu DAU — box cua 6 ky tu sau do nam o
+    // 3 chi so LIEN SAU match). Neu co orphan: keo them box cua (so orphan) chi so
+    // lien sau lastValid vao nhom chinh — la vi tri that cua cac chu con thieu.
+    int nOrph = 0;
+    for (auto& g : main) nOrph += g.chars.size() - g.pos.size();
+    if (nOrph > 0) {
+        for (auto& g : main) {
+            if (g.pos.isEmpty()) continue;
+            int lastValid = *std::max_element(g.pos.constBegin(), g.pos.constEnd());
+            for (int k = 1; k <= nOrph; ++k) {
+                double l = 0, r = 0, b = 0, t = 0;
+                if (!FPDFText_GetCharBox(textPage, lastValid + k, &l, &r, &b, &t)) break;
+                if (l > r) std::swap(l, r);
+                if (b > t) std::swap(b, t);
+                if (r - l <= 0.01 || t - b <= 0.01) break;
+                // chi nhan box gan nhom (cung dong: lech y khong qua 1.5x cao chu)
+                if (qAbs(b - g.b) > qMax(1.5, (g.t - g.b)) * 1.5) break;
+                g.l = qMin(g.l, l); g.r = qMax(g.r, r);
+                g.b = qMin(g.b, b); g.t = qMax(g.t, t);
+            }
+        }
+    }
+    QVector<QRectF> rects;
+    rects.reserve(main.size());
+    // Thu tu doc: dong tu tren xuong (y-up: b lon truoc), trong dong tu trai sang.
+    std::sort(main.begin(), main.end(), [](const LineGroup& a, const LineGroup& b) {
+        if (qAbs(a.b - b.b) > 1.0) return a.b > b.b;
+        return a.l < b.l;
+    });
+    for (const auto& g : main)
+        rects.append(pdfRectToDisp(QRectF(g.l, g.b, g.r - g.l, g.t - g.b),
+                                   dispW, dispH, pageRot, box.x(), box.y()));
+    return rects;
 }
 
 } // namespace
@@ -132,15 +244,10 @@ QList<SearchResult> TextSearch::searchPageExact(FPDF_DOCUMENT doc, int pageIndex
         int charIdx = FPDFText_GetSchResultIndex(search);
         int charCount = FPDFText_GetSchCount(search);
 
-        QVector<QRectF> rects;
-        int n = FPDFText_CountRects(textPage, charIdx, charCount);
-        for (int i = 0; i < n; ++i) {
-            double left = 0, top = 0, right = 0, bottom = 0;
-            if (!FPDFText_GetRect(textPage, i, &left, &top, &right, &bottom))
-                continue;
-            rects.append(pdfRectToDisp(QRectF(left, bottom, right - left, top - bottom),
-                                       dispW, dispH, pageRot, box.x(), box.y()));
-        }
+        // Z4 vong 2: rect theo tung ky tu (gop theo dong) — CountRects sai voi
+        // van ban CAD (xem buildRectsForRange).
+        QVector<QRectF> rects = buildRectsForRange(textPage, charIdx, charCount,
+                                                   dispW, dispH, pageRot, box);
         if (rects.isEmpty())
             continue;
 
@@ -202,15 +309,10 @@ QList<SearchResult> TextSearch::searchPageFolded(FPDF_DOCUMENT doc, int pageInde
         const int lastOrig = pageFold.foldedToOrig.at(end - 1);
         const int charCount = lastOrig - charIdx + 1;
 
-        QVector<QRectF> rects;
-        int n = FPDFText_CountRects(textPage, charIdx, charCount);
-        for (int i = 0; i < n; ++i) {
-            double left = 0, top = 0, right = 0, bottom = 0;
-            if (!FPDFText_GetRect(textPage, i, &left, &top, &right, &bottom))
-                continue;
-            rects.append(pdfRectToDisp(QRectF(left, bottom, right - left, top - bottom),
-                                       dispW, dispH, pageRot, box.x(), box.y()));
-        }
+        // Z4 vong 2: rect theo tung ky tu (gop theo dong) — CountRects sai voi
+        // van ban CAD (xem buildRectsForRange).
+        QVector<QRectF> rects = buildRectsForRange(textPage, charIdx, charCount,
+                                                   dispW, dispH, pageRot, box);
         if (rects.isEmpty()) { pos = end; continue; }
 
         int snippetStart = qMax(0, charIdx - 20);

@@ -1,0 +1,10 @@
+<!-- TorReader PDF — icon riêng cho nút "Capture Data" (TR-AG5, 08/11/2026).
+     Vẽ tay theo lưới 24×24, cùng độ dày nét (2 → 1.9 khi render) và cùng kiểu
+     đầu nét tròn với bộ icon Lucide đang dùng, nên đứng cạnh các icon khác
+     không bị lệch nét. Khung chữ nhật + hai chữ MD đậm. Không lấy từ bộ nào
+     ⇒ không thêm giấy phép bên thứ ba. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="2" y="3.5" width="20" height="17" rx="2.6" />
+  <path d="M5 16.2V8.2l3.2 4.4 3.2-4.4v8" />
+  <path d="M13.7 8.2h1.6a4 4 0 0 1 0 8h-1.6z" />
+</svg>

@@ -22,7 +22,35 @@ backed by a memory + disk cache, and off-screen pages are evicted so RAM stays f
 
 ![TorReader PDF demo](docs/screenshots/demo.gif)
 
-### ✨ What's new in 2.4
+### ✨ What's new in 2.5
+
+TorReader PDF stays light and smooth on large drawing sets — and 2.5 adds a full set of everyday
+PDF tools, all free, portable and offline:
+
+- **Compare two documents** — see what changed between two revisions of a drawing or report.
+- **OCR for scanned documents** — make scanned pages searchable and selectable (10 languages, offline).
+- **Digital signatures** — sign with your own certificate (`.pfx` / `.p12`) and verify existing signatures.
+- **Compress & repair** — shrink large PDFs and fix damaged files.
+- **Convert** — export pages to images, Excel and SVG; convert to and from TIFF.
+- **True redaction** — permanently remove sensitive content, not just cover it.
+- **TorReader PDF virtual printer** — print from any app straight into a PDF.
+- **Safe Mode launcher** (`Run_TorReader_SafeMode.bat`) for older graphics drivers that show a blank window.
+
+Full notes: [Release 2.5.0](https://github.com/FelixNgH/TorreaderPDF/releases/tag/v2.5.0)
+
+### 🧩 The TorReader suite
+
+| | |
+|---|---|
+| **TorReader PDF** (this repo) | Desktop PDF reader/editor for Windows and Linux — free, portable, offline. |
+| **[TorReader PDF Online](https://drive.torreader.cloud)** | Your PDFs in the browser: view, search and mark up large drawing sets, and let **Claude or ChatGPT** read them through a connector. |
+| **[TorSlides](https://torreader.cloud/torslides.html)** | Present PDF drawings as slides — no PowerPoint needed. |
+| **[TorReader 3D](https://torreader.cloud/torreader-3d.html)** | Open SketchUp, GLB and IFC models (even 1 GB), measure, cut sections and export elevations to DXF. |
+
+<details>
+<summary>Earlier releases (2.4.x)</summary>
+
+#### 2.4
 
 ![What's new in TorReader PDF 2.4](docs/screenshots/whats_new_2.4.png)
 
@@ -56,6 +84,8 @@ Full notes: [`RELEASE_NOTES_2.4.md`](RELEASE_NOTES_2.4.md)
   own font and background. Heavy CAD drawings reopen in a fraction of a second.
   ([`RELEASE_NOTES_2.4.1.md`](RELEASE_NOTES_2.4.1.md))
 
+</details>
+
 <details>
 <summary>More screenshots (viewer, dark mode, markup, search, OCR, merge)</summary>
 <br>
@@ -72,22 +102,23 @@ Full notes: [`RELEASE_NOTES_2.4.md`](RELEASE_NOTES_2.4.md)
 
 | Platform | Install |
 |----------|---------|
-| **Windows** (x64) | [`TorReaderPDF-2.4.3-win64.zip`](https://github.com/FelixNgH/TorreaderPDF/releases/latest) — unzip & run `TorReader.exe` |
+| **Windows** (x64) | [`TorReader_PDF_2.5.0_portable_win64.zip`](https://github.com/FelixNgH/TorreaderPDF/releases/latest) — unzip & run `TorReader.exe` |
+| **Windows** (Microsoft Store) | [Get it from the Microsoft Store](https://apps.microsoft.com/detail/9NC25BVNFBGQ) — automatic updates |
 | **Ubuntu / Debian** (APT) | `sudo mkdir -p /etc/apt/keyrings`<br>`sudo curl -fsSL https://torreader.cloud/apt/torreader-archive-keyring.gpg -o /etc/apt/keyrings/torreader.gpg`<br>`echo "deb [signed-by=/etc/apt/keyrings/torreader.gpg] https://torreader.cloud/apt stable main" \| sudo tee /etc/apt/sources.list.d/torreader.list`<br>`sudo apt update && sudo apt install torreader` |
-| **Ubuntu / Debian** (.deb) | `sudo apt install ./torreader_2.4.3_amd64.deb` |
+| **Ubuntu / Debian** (.deb) | `sudo apt install ./torreader_2.5.0_amd64.deb` |
 | **Arch Linux** | `yay -S torreader-bin` *(pending publication on AUR)* |
-| **Any distro** (AppImage) | [`TorReaderPDF-2.4.3-x86_64.AppImage`](https://github.com/FelixNgH/TorreaderPDF/releases/latest) — `chmod +x` & run (glibc 2.35+, requires system OpenGL) |
+| **Any distro** (AppImage) | [`TorReaderPDF-2.5.0-x86_64.AppImage`](https://github.com/FelixNgH/TorreaderPDF/releases/latest) — `chmod +x` & run (glibc 2.35+, requires system OpenGL) |
 
 Ships a freedesktop `.desktop` file and AppStream metadata, so it appears in your application
 menu and in "Open with" for PDFs.
 
-> **🔐 Only two places publish TorReader PDF:**
-> [this repository's Releases](https://github.com/FelixNgH/TorreaderPDF/releases) and
-> [torreader.cloud](https://torreader.cloud). Anything else is not ours — we have seen this
+> **🔐 Only three places publish TorReader PDF:**
+> [this repository's Releases](https://github.com/FelixNgH/TorreaderPDF/releases),
+> [torreader.cloud](https://torreader.cloud) and the [Microsoft Store](https://apps.microsoft.com/detail/9NC25BVNFBGQ). Anything else is not ours — we have seen this
 > project's name and description reused to push generic `Application-x.y.zip` archives on
 > third-party sites. Two checks settle it: the link must be on `github.com/FelixNgH/...` or
 > `torreader.cloud`, and the file name carries the product name and version
-> (`TorReaderPDF-2.4.3-win64.zip`), never a bare `setup.exe`.
+> (`TorReader_PDF_2.5.0_portable_win64.zip`), never a bare `setup.exe`.
 > Found a copy elsewhere? [Open an issue](https://github.com/FelixNgH/TorreaderPDF/issues).
 
 ## Features
@@ -103,6 +134,11 @@ menu and in "Open with" for PDFs.
 | **Markup** | Line, arrow, rectangle, ellipse, cloud, text box, sticky note, freehand, highlight. Colour, width and fill controls; select, move, undo/redo. Correct on rotated pages. |
 | **Translate** | Alt+drag over text to translate in place, cached locally. |
 | **Pages & bookmarks** | Delete, reorder, rotate; reorder bookmarks. |
+| **Compare** | Find what changed between two revisions of a drawing or report. |
+| **Compress & repair** | Shrink large PDFs and fix damaged files. |
+| **Convert** | Export pages to images, Excel and SVG; convert to and from TIFF. |
+| **Redact** | True redaction — sensitive content is permanently removed, not just covered. |
+| **Virtual printer** | Print from any app straight into a PDF. |
 | **Safe save** | Edits apply to an in-memory working copy; your original is overwritten only on **Ctrl+S**. |
 
 Dark mode throughout, and full keyboard shortcuts — press **F1** in-app for the list.
@@ -175,6 +211,12 @@ extracting, inserting, signing and translating — yes, in one lightweight porta
 
 ## Building from source
 
+> **2.5 source layout.** Starting with 2.5, this repository publishes the application shell —
+> UI, editing tools, packaging and resources. Some 2.5 components (rendering engine and caches,
+> compare, OCR pipeline, translation, Google sign-in) are closed, so `main` does not build on its own.
+> The last fully buildable open-source release is tag [`v2.4.3`](https://github.com/FelixNgH/TorreaderPDF/tree/v2.4.3);
+> the instructions below apply to it. Free 2.5 binaries are on the [Releases](https://github.com/FelixNgH/TorreaderPDF/releases) page.
+
 **Requirements:** CMake ≥ 3.25 · Qt 6 (Core, Widgets, Gui, Concurrent, PrintSupport, OpenGL,
 OpenGLWidgets, Network) · QPDF ≥ 11 · **PDFium** prebuilt from
 [bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries/releases) extracted into
@@ -210,7 +252,9 @@ See `THIRD_PARTY_NOTICES.md` for the full dependency list and licences.
 
 ## License
 
-MIT for TorReader PDF's own source ([LICENSE](LICENSE)); third-party dependencies keep theirs.
+MIT for the TorReader PDF source published in this repository ([LICENSE](LICENSE)); third-party
+dependencies keep theirs. The 2.5 release binaries are free to use; some 2.5 components (rendering
+engine, compare, OCR pipeline, translation) are not part of the public source.
 
 ## Author
 

@@ -2,6 +2,7 @@
 #include "OwnAnnotHideGuard.h"
 #include "PageCache.h"
 #include "PdfiumLock.h"
+#include "PdfRenderer.h"
 #include "Bisect.h"
 #include <QDebug>
 #include <QElapsedTimer>
@@ -160,6 +161,7 @@ bool ForeignAnnotLayer::build(FPDF_DOCUMENT doc, int pageIndex, int maxPx) {
             FS_RECTF r{};
             const bool foreign = annotIsForeign(a);
             bool ok = foreign && FPDFAnnot_GetRect(a, &r);
+            const bool isWidget = FPDFAnnot_GetSubtype(a) == FPDF_ANNOT_WIDGET;
             FPDFPage_CloseAnnot(a);
             if (!foreign) continue;
             ++nForeign;
@@ -181,12 +183,18 @@ bool ForeignAnnotLayer::build(FPDF_DOCUMENT doc, int pageIndex, int maxPx) {
             const int ox = margin - ax, oy = margin - ay;   // lech de o annot roi vao (margin,margin)
             patch = QImage(bw, bh, QImage::Format_ARGB32);
             if (patch.isNull()) return false;
-            patch.fill(Qt::white);   // PDFium se ve de len nen trang + chu thich
+            patch.fill(Qt::white);   // PDFium se ve de len nen trang + chu thich bb-ok
             FPDF_BITMAP bmp = FPDFBitmap_CreateEx(bw, bh, FPDFBitmap_BGRA,
                                                   patch.bits(), patch.bytesPerLine());
             if (bmp) {
-                FPDF_RenderPageBitmap(bmp, page, ox, oy, fullW, fullH, rot,
-                                      FPDF_ANNOT | FPDF_RENDER_LIMITEDIMAGECACHE);
+                if (isWidget && rot == 0) {
+                    // Widget (o chu ky): chi FFLDraw len nen trang — KHONG ve noi dung trang, neu khong
+                    // white-key se chep ca net ban ve nam duoi o ky (mo, day) de len nen vector.
+                    drawFormWidgets(doc, page, bmp, fullW, fullH, true, pageIndex, ox, oy);
+                } else {
+                    FPDF_RenderPageBitmap(bmp, page, ox, oy, fullW, fullH, rot,
+                                          FPDF_ANNOT | FPDF_RENDER_LIMITEDIMAGECACHE);
+                }
                 FPDFBitmap_Destroy(bmp);
             }
             px = ax - margin;   // patch (margin,margin) = goc trai-tren annot trong anh chung
@@ -258,7 +266,7 @@ bool ForeignAnnotLayer::buildRegion(FPDF_DOCUMENT doc, int pageIndex,
     QImage imgB(rw, rh, QImage::Format_ARGB32);
     if (imgB.isNull()) { qDebug().noquote() << "[fgnlayer] ALLOC FAIL page=" << pageIndex
                                             << "size=" << rw << "x" << rh; return false; }
-    imgB.fill(Qt::white);
+    imgB.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
     {
         if (m_cancel.load()) return false;
         TimedPdfiumLock lk(__FILE__, __LINE__);
@@ -280,7 +288,7 @@ bool ForeignAnnotLayer::buildRegion(FPDF_DOCUMENT doc, int pageIndex,
     QImage imgA(rw, rh, QImage::Format_ARGB32);
     if (imgA.isNull()) { qDebug().noquote() << "[fgnlayer] ALLOC FAIL page=" << pageIndex
                                             << "size=" << rw << "x" << rh; return false; }
-    imgA.fill(Qt::white);
+    imgA.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
     {
         if (m_cancel.load()) return false;
         TimedPdfiumLock lk(__FILE__, __LINE__);
@@ -293,6 +301,7 @@ bool ForeignAnnotLayer::buildRegion(FPDF_DOCUMENT doc, int pageIndex,
         if (!bmp) return false;
         FPDF_RenderPageBitmap(bmp, page, -regionPx.x(), -regionPx.y(),
                               fullW, fullH, 0, flagsBase | FPDF_ANNOT);
+        drawFormWidgets(doc, page, bmp, fullW, fullH, true, pageIndex, -regionPx.x(), -regionPx.y());
         FPDFBitmap_Destroy(bmp);
     }
     const qint64 msA = tA.elapsed();

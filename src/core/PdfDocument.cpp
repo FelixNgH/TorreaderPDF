@@ -1,7 +1,13 @@
 #include "PdfDocument.h"
 #include "OcrTextLayer.h"
 #include "PageCache.h"
+#include "PdfRenderer.h"
 #include "PdfiumLock.h"
+#include "PdfViewRotate.h"
+#include "TileCacheFile.h"
+#include <QCoreApplication>
+#include <QDir>
+#include <QAtomicInteger>
 #include "DocTaskGate.h"
 #include <QMutex>
 #include <QDebug>
@@ -24,6 +30,43 @@ QAtomicInteger<int> g_pdfiumPoolOpen{0}, g_pdfiumPoolClose{0};
 QAtomicInteger<int> g_pdfiumPageOpen{0}, g_pdfiumPageClose{0};
 QAtomicInteger<qint64> g_gpuTexBytes{0};
 QAtomicInteger<int>    g_gpuTexAlive{0};
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 🔴 TR-RC3 (mục 6.5) — HÂM NÓNG (read-ahead) VÙNG mmap NGAY SAU KHI MỞ TỆP.
+// ══════════════════════════════════════════════════════════════════════════════
+// ĐO ĐƯỢC: lượt vẽ ĐẦU TIÊN của một tệp vừa mở có lúc giữ khoá PDFium 7–8 s
+// (`[lockhold] ms= 7834 / 8422 / 9744 at ProgressiveRenderTask::Start`), trong khi
+// CÙNG bản dựng, CÙNG tệp ở lượt khác chỉ 0,5–2 s. Đối chứng quyết định: đặt
+// TORREADER_SLICE_MS=1 (mọi lát 1 ms) thì lời gọi đó VẪN giữ 7 056 ms ⇒ không phải
+// "lát quá dài" mà là MỘT pha KHÔNG CẮT ĐƯỢC của PDFium (parse nội dung + giải mã
+// ảnh của lượt vẽ đầu).
+// Trong pha đó PDFium đọc qua vùng mmap ⇒ mỗi trang bộ nhớ chưa nằm trong cache của
+// OS là một page fault. Trên máy đang chạy AV/OneDrive, page fault đầu tiên của tệp
+// có thể chặn vài giây — và nó nằm TRONG khoá PDFium toàn cục.
+// Vì vậy: ngay sau khi mmap xong, yêu cầu OS ĐỌC TRƯỚC toàn bộ vùng (một lời gọi
+// bất đồng bộ, KHÔNG giữ khoá nào). Page fault của PDFium sau đó là hit.
+#ifdef _WIN32
+typedef BOOL (WINAPI* TrPrefetchVirtualMemoryFn)(HANDLE, ULONG_PTR,
+                                                 struct _WIN32_MEMORY_RANGE_ENTRY*, ULONG);
+static void trPrefaultMmap(const void* view, qint64 size) {
+    if (!view || size <= 0) return;
+    static TrPrefetchVirtualMemoryFn fn = [] {
+        return reinterpret_cast<TrPrefetchVirtualMemoryFn>(
+            ::GetProcAddress(::GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory"));
+    }();
+    if (!fn) return;                       // Win7: khong co API, bo qua (khong sao)
+    struct _WIN32_MEMORY_RANGE_ENTRY e;
+    e.VirtualAddress = const_cast<void*>(view);
+    e.NumberOfBytes  = static_cast<SIZE_T>(size);
+    fn(::GetCurrentProcess(), 1, &e, 0);
+}
+#else
+static void trPrefaultMmap(const void* view, qint64 size) {
+    if (!view || size <= 0) return;
+    // POSIX: MADV_WILLNEED = " sap dung, nap truoc" (khong chan, khong khoa).
+    ::madvise(const_cast<void*>(view), static_cast<size_t>(size), MADV_WILLNEED);
+}
+#endif
 
 // PDFium requires one-time library init. Guard with static + mutex.
 static QMutex s_initMutex;
@@ -99,6 +142,43 @@ PdfDocument::~PdfDocument() {
 // ── open ──────────────────────────────────────────────────────────────────────
 bool PdfDocument::open(const QString& filePath, const QString& password) {
     close();
+    static QAtomicInteger<int> s_shadowSeq{0};
+    QString src = filePath;
+    QVector<int> orig;
+    TileCacheFile::setRotationSalt(filePath, 0);
+    const QString contentSrc = m_viewSrcOnce.isEmpty() ? filePath : m_viewSrcOnce;
+    const bool needShadow = m_viewRot || !m_viewSrcOnce.isEmpty();
+    m_viewSrcOnce.clear();
+    if (needShadow) {
+        // Xoay HIEN THI: mo tu ban sao tam co /Rotate cong them; luc luu se tra /Rotate ve nhu cu (xem AnnotationManager).
+        const QString sh = QDir::tempPath() + QStringLiteral("/torreader_view_%1_%2.pdf")
+                               .arg(QCoreApplication::applicationPid()).arg(s_shadowSeq.fetchAndAddOrdered(1));
+        QString err;
+        if (PdfViewRotate::makeRotatedCopy(contentSrc, sh, password.toUtf8(), m_viewRot, &orig, &err)) {
+            src = sh;
+            m_shadowPath = sh;
+            TileCacheFile::setRotationSalt(filePath, m_viewRot);   // cache tren dia khong lan voi ban chua xoay
+        } else {
+            qWarning().noquote() << "[rotateview] khong tao duoc ban xoay:" << err << "- mo khong xoay";
+            m_viewRot = 0;
+            src = contentSrc;   // van mo noi dung hien tai (khong xoay)
+        }
+    }
+    const bool ok = openFrom(src, password);
+    if (ok) m_filePath = filePath;   // danh tinh tai lieu van la tep that, du noi dung lay tu ban sao tam
+    if (!m_shadowPath.isEmpty()) {
+        if (ok) {
+            if (m_viewRot) PdfViewRotate::setRestore(m_doc, {orig, password.toUtf8()});
+        } else {
+            QFile::remove(m_shadowPath);
+            m_shadowPath.clear();
+        }
+    }
+    return ok;
+}
+
+bool PdfDocument::openFrom(const QString& filePath, const QString& password) {
+    m_needPassword = false;
     QByteArray pwd = password.toUtf8();
 
 #ifdef _WIN32
@@ -142,6 +222,7 @@ bool PdfDocument::open(const QString& filePath, const QString& password) {
                     }
                     if (m_doc) {
                         m_filePath = filePath;
+                        trPrefaultMmap(m_mapView, m_fileSize);   // TR-RC3 (6.5): doc truoc, KHONG giu khoa
                         return true;
                     }
                     // PDFium rejected the file; fall through to regular load
@@ -186,6 +267,8 @@ bool PdfDocument::open(const QString& filePath, const QString& password) {
                 }
                 if (m_doc) {
                     m_filePath = filePath;
+                    m_password = pwd;
+                    trPrefaultMmap(m_mapView, static_cast<qint64>(m_fileSize));   // TR-RC3 (6.5)
                     return true;
                 }
                 // PDFium rejected the file; fall through
@@ -205,6 +288,7 @@ bool PdfDocument::open(const QString& filePath, const QString& password) {
         BoundedPdfiumLock lock(__FILE__, __LINE__);
         m_doc = FPDF_LoadDocument(pathUtf8.constData(),
                                    pwd.isEmpty() ? nullptr : pwd.constData()); g_pdfiumDocOpen.fetchAndAddOrdered(1);
+        if (!m_doc) m_needPassword = (FPDF_GetLastError() == FPDF_ERR_PASSWORD);
         if (m_doc) PdfCloseTrace::docOpen(m_doc, "PdfDocument::open");
         if (m_doc) {
             m_pageCount = FPDF_GetPageCount(m_doc);
@@ -220,6 +304,7 @@ bool PdfDocument::open(const QString& filePath, const QString& password) {
     }
     if (!m_doc) return false;
     m_filePath = filePath;
+    m_password = pwd;
     return true;
 }
 
@@ -252,6 +337,10 @@ void PdfDocument::close() {
         // 🔴 PageCache giu FPDF_PAGE cua doc — phai xoa TRUOC FPDF_CloseDocument
         //    neu khong con tro chet (SPEC_PAGECACHE_CORE muc 2).
         PageCache::forgetDocument(m_doc);
+        // UX35-vang 01/11: env form dai han cua tai lieu — Exit DUNG 1 lan o day,
+        // TRUOC FPDF_CloseDocument (hop dong PDFium "formInfo must remain valid until
+        // the handle is closed"). Truoc day env sinh–huy moi lan ve (4 loi vang owner).
+        formEnvForgetDocument(m_doc);
         // [closeorder] 0927: in con tro + so page/textpage/annot CON SOT cua doc nay ngay
         // TRUOC FPDF_CloseDocument. `pages=0 texts=0 annots=0` = sach (an toan). >0 =
         // tai lieu bi pha trong khi con handle muon => chinh la nguon CHECK 0x80000003.
@@ -266,6 +355,7 @@ void PdfDocument::close() {
         if (pLeft > 0 || tLeft > 0)
             qWarning().noquote() << "[dongdoc] LOI con muon trang pages=" << pLeft
                                  << " texts=" << tLeft << " tai=PdfDocument::close";
+        PdfViewRotate::clearRestore(m_doc);
         FPDF_CloseDocument(m_doc); g_pdfiumDocClose.fetchAndAddOrdered(1);
         PdfCloseTrace::docCloseDone(m_doc, "PdfDocument::close");
         // 0928 LƯỢT 14: xoá sổ việc nền + CỜ HUỶ của doc vừa đóng. Bắt buộc: cùng
@@ -298,6 +388,7 @@ void PdfDocument::close() {
     if (m_fileFd >= 0) { ::close(m_fileFd); m_fileFd = -1; }
 #endif
     m_fileSize = 0;
+    if (!m_shadowPath.isEmpty()) { QFile::remove(m_shadowPath); m_shadowPath.clear(); }   // ban sao xoay tam (da go anh xa)
 }
 
 // ── Metadata helpers ──────────────────────────────────────────────────────────

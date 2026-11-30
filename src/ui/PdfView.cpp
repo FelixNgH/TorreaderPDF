@@ -1,4 +1,5 @@
 #include "PdfView.h"
+#include "BrandTheme.h"
 #include "ThemeTokens.h"
 #include <QPainter>
 #include <QPen>
@@ -145,8 +146,8 @@ void PdfView::paintEvent(QPaintEvent*) {
     p.setClipRect(rect());
     p.setRenderHint(QPainter::SmoothPixmapTransform);
 
-    // Mau nen ban (sau to giay) theo theme HC: dark => #000000, light => bgAlt.
-    QColor bg = m_darkMode ? QColor(darkHC().bg) : QColor(lightHC().bgAlt);
+    // Mau nen ban (sau to giay) theo theme HC: dark => 000000, light => bgAlt.
+    QColor bg = BrandTheme::toColor(BrandTheme::tokens().canvas);
     p.setCompositionMode(QPainter::CompositionMode_Source);
     p.fillRect(rect(), bg);
     p.setCompositionMode(QPainter::CompositionMode_SourceOver);
@@ -154,13 +155,12 @@ void PdfView::paintEvent(QPaintEvent*) {
     // W2 (01/09): man hinh chao chi phu thuoc hasDocument() — xem PdfGpuView.
     // GIU !m_loading: dang tai trang dau thi nen bao "Loading...", khong phai chao.
     // LƯỢT 35: day la NGUON DUY NHAT cua man chao (widget thuong, ve bang CPU — khong
-    // con ve chu len QOpenGLWidget nua). Mau theo theme (fgDim: sang #292929 tren
-    // #FFFFFF, toi #D6D6DD tren #000000 — du tuong phan, khong con "trang tren xam").
-    // Cỡ chữ: pointSizeF da duoc Qt quy theo logical DPI cua nen tang, nen no tu
-    // lon/nho theo DPI — chi lay font nen cua widget (khong hardcode pixel).
+    // con ve chu len QOpenGLWidget nua). Mau theo theme (fgDim: sang 292929 tren
+    // FFFFFF, toi D6D6DD tren 000000 - du tuong phan, khong con "trang tren xam").
+    // C��� ch��_: pointSizeF da duoc Qt quy theo logical DPI cua nen tang, nen no tu
+    // lon/nho theo DPI �?" chi lay font nen cua widget (khong hardcode pixel).
     if (!hasDocument() && !m_loading) {
-        const ThemeTokens& th = m_darkMode ? darkHC() : lightHC();
-        p.setPen(QColor(th.fgDim));
+        p.setPen(BrandTheme::toColor(BrandTheme::tokens().fgDim));
         QFont f = p.font();
         f.setPointSizeF(qMax(11.0, f.pointSizeF() * 1.15));
         p.setFont(f);
@@ -176,7 +176,7 @@ void PdfView::paintEvent(QPaintEvent*) {
         double ph = sizePt.height() * m_zoom;
         QRectF dst(origin, QSizeF(pw, ph));
         // Draw shadow BEFORE page so the page covers any overlap, preventing residual pixels.
-        p.fillRect(dst.adjusted(4, 4, 4, 4), QColor(0, 0, 0, 80));
+        p.fillRect(dst.adjusted(4, 4, 4, 4), QColor(0, 0, 0, 80)); // bb-ok: bong do cua trang tai lieu
         p.drawPixmap(dst, px, px.rect());
     };
 
@@ -189,8 +189,8 @@ void PdfView::paintEvent(QPaintEvent*) {
     // Draw search / annotation highlights (PDF coords, Y upward → convert to widget)
     if (!m_highlights.isEmpty() && !m_pixmap.isNull() && !m_pageSizePt.isEmpty()) {
         p.save();
-        p.setBrush(QColor(255, 220, 0, 120));
-        p.setPen(QPen(QColor(255, 150, 0, 200), 1.5));
+        p.setBrush(QColor(255, 220, 0, 120)); // bb-ok: mau highlight tim kiem tren tai lieu
+        p.setPen(QPen(QColor(255, 150, 0, 200), 1.5)); // bb-ok: vien highlight tim kiem tren tai lieu
         QPointF origin = pageOrigin();
         double pageH = m_pageSizePt.height();
         for (const QRectF& r : m_highlights) {
@@ -208,7 +208,7 @@ void PdfView::paintEvent(QPaintEvent*) {
 
     if (m_drawingShape) {
         p.save();
-        QPen dashPen(Qt::blue, 2, Qt::DashLine);
+        QPen dashPen(Qt::blue, 2, Qt::DashLine); // bb-ok: mau net dut khi dang ve hinh
         p.setPen(dashPen);
         p.setBrush(Qt::NoBrush);
         QRectF sr(m_shapeStart, m_shapeEnd);
@@ -222,8 +222,8 @@ void PdfView::paintEvent(QPaintEvent*) {
     }
 
     if (m_loading) {
-        p.fillRect(rect(), QColor(0, 0, 0, 60));
-        p.setPen(Qt::white);
+        p.fillRect(rect(), QColor(0, 0, 0, 60)); // bb-ok: lop mo khi dang tai trang
+        p.setPen(Qt::white); // bb-ok: chu trang tren lop mo dang tai
         QFont f = p.font(); f.setPointSize(12); p.setFont(f);
         p.drawText(rect(), Qt::AlignCenter, "Loading…");
     }

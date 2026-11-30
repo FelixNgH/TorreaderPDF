@@ -1,5 +1,11 @@
 #pragma once
+#include <functional>
+#include <deque>
+#include <QElapsedTimer>
+#include <QPointer>
 #include <QMainWindow>
+
+class SpoolWatcher;
 #include <QTabWidget>
 #include <QAction>
 #include <QLineEdit>
@@ -22,25 +28,40 @@
 #include "core/TextSelection.h"
 #include "core/PdfSigner.h"
 #include "core/PdfLinks.h"
+#include "core/PreviewCache.h"
+#include "BrandTheme.h"
 #include "PdfView.h"
 #include "PdfGpuView.h"
 #include "annotations/AnnotationManager.h"
 #include "annotations/AnnotationLayer.h"
 #include "annotations/AnnotationTypes.h"
 #include "annotations/MarkupUndo.h"
+#include <QJsonArray>
+#include <QJsonObject>
+
+
 
 class QMimeData;
+class QDialog;
+class WelcomePage;
 class QLabel;
+class QPushButton;
+class QComboBox;
 class PdfEditor;
 class ThumbnailPanel;
 class ContinuousView;
 class QSplitter;
+class QToolBar;
+class QActionGroup;
 class Translator;
 class TranslationPopup;
 class GoogleAuth;
 class UpdateChecker;
 class QTimer;
 class FindBar;
+
+class QStackedWidget;
+class QTabBar;
 class VectorLayer;
 class ForeignAnnotLayer;
 
@@ -70,12 +91,19 @@ struct DocTab {
     std::unique_ptr<ThumbnailRenderPool>  thumbPool;
     PdfGpuView* view        = nullptr;
     int      currentPage    = 0;
+    // TR-TH1 — stable page identity. pageOrder[j] = id (as assigned when the
+    // file was first opened) of the page currently at index j. Identity on
+    // first open; recomposed on every drag. Undo/redo store full stable orders
+    // so Ctrl+Z is correct even after several consecutive drags.
+    QList<int> pageOrder;
+    bool       pageReorderBusy = false;   // one reorder/undo transaction at a time
     double   zoom           = 1.0;
     // 🔴 LƯỢT 33b (L): offset cuon THAT cua che do Continuous theo tung tab, de quay
     // lai tab khong bi NHAY VE TRANG 1 (setDocument luôn reset ve dinh). Luu moi lan
     // cuon lang (pageChanged), khoi phuc sau setDocument + lay layout.
     int      contScrollY    = 0;
     bool     contPosSaved   = false;
+    double   autoFitZoom    = -1.0;   // DB-01: zoom do tu can vua trang; >0 va == zoom => nguoi dung chua doi
     QMetaObject::Connection pageReadyConn;
     QMetaObject::Connection scrollConn;
     QList<AnnotInfo> annotCache;
@@ -120,6 +148,20 @@ struct DocTab {
     // de flip xong moi quet — tranh chan flip ke tiep 1,65 s (page 4: 1135→3101 ms).
     QSet<int>       visualsHeavyDue;
     QHash<int, QList<AnnotInfo>> annotPageCache;
+    // 1027 (4.5/4.6): trang dang commit markup DO OVERLAY VE (Rectangle/Ellipse/Line/Arrow/Cloud/Freehand) —
+    // pageContentChanged phat dong bo trong commit KHONG duoc bo anh raster + dat ve lai (nen da giau markup
+    // cua ta nen anh khong doi). -1 = khong co.
+    int skipRasterPage = -1;
+    struct MarkupCommit {
+        int page;
+        AnnotTool tool;
+        AnnotStyle style;
+        QPointF start, end;
+        QVector<QPointF> points;
+        std::function<bool()> tryRun;
+    };
+    QList<MarkupCommit> markupCommits;
+    std::shared_ptr<UrgentPdfiumScope> markupUrgency;
     // 🔴 LƯỢT 40b: retry counters cho lock-busy detection
     int pickRetryAttempt = 0;    // onAnnotPick retry counter
     int ctxRetryAttempt = 0;     // onAnnotContext retry counter
@@ -135,6 +177,19 @@ struct DocTab {
     QSet<int>        pagesNeedGenerate;     // pages needing FPDFPage_GenerateContent before save
     QString  originalPath;        // real on-disk file — Save target & tab name source
     bool     dirty = false;       // has unsaved in-memory edits (working copy != original)
+    // ── TR-AG1 #4 "Không bao giờ ghi đè bản gốc" (SPEC_AGENTIC 2026-11-08 §3) ──
+    // pristinePath = tệp GỐC THẬT SỰ của tab, KHÔNG đổi khi đang bật công tắc bảo
+    // vệ. Cần nó để đặt tên bản sao: lần 1 "X (TorReader).pdf", lần 2
+    // "X (TorReader 2).pdf" — lấy originalPath (đã thành bản sao lần 1) thì sẽ ra
+    // "X (TorReader) (TorReader).pdf".
+    QString  pristinePath;
+    bool     isCopy = false;      // đang sửa trên BẢN SAO ⇒ nhãn tab có "⧉"
+    // 1.6 (C/D): anh xem truoc. previewKey = stat cua tep LUC MO (khong phai luc luu) — tep doi sau do thi lan mo sau khong khop.
+    PreviewCache::Key  previewKey;
+    bool               previewStore = false;      // chi true khi tep KHONG mat khau / ma hoa
+    QSet<int>          previewStored;             // trang da gui di luu (moi trang mot lan)
+    QHash<int, QImage> previewImgs;               // anh dua cho view sau khi doc mo xong (cache dia hoac thumbnail he thong)
+    const char*        previewSource = "none";    // "disk" | "shell" | "none" — khong tron nguon
     // ── .torvec cache key (SPEC_PERF_HEAVYPAGE buoc B) ────────────────────────
     // pdfPath = file dang duoc render (doc->filePath()); pdfHash bam MOT LAN o luc
     // mo/mo lai, toi 4 cho build dung lai (KHONG bam lai file lon tren luong giao dien).
@@ -222,6 +277,8 @@ struct DocTab {
     // Livelock fix (2026-08-31): trang dang co mot lan hen lai loadPage dang cho.
     // Chi giu MOT lan hen lai cho mot trang, tranh hai vong hen lai song song.
     QSet<int> annotRetryPending;
+    // Loi 5 (01/11): bam chon/chuot phai luc khoa ban => doi luong nen nap xong trang roi chay lai (khong bo cuoc sau N lan).
+    QHash<int, std::function<void()>> annotWaiters;
 
     // ── Search state rieng cua TUNG tai lieu (SPEC_SEARCH_STATE_R3) ──────
     // Moi DocTab giu ket qua tim kiem cua chinh minh — doi tab qua lai thay
@@ -241,6 +298,8 @@ struct DocTab {
     TextSel textSel;
 };
 
+class ToastChip;
+
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
@@ -248,6 +307,11 @@ public:
     ~MainWindow() override;
 
     void openFile(const QString& path);
+    void prewarmGl();   // DB-ZOOMNET2
+    // TR-A1: open (or raise) the Feedback dialog — same path as the toolbar button.
+    void openFeedbackDialog();
+    QString m_nextOpenPassword;     // mat khau nguoi dung vua go, dung cho lan openFile ke tiep
+    QString m_lastTriedPassword;    // de biet "sai mat khau" khi mo lai that bai
 
     // Probe-only: expose tab hien tai cho --contvec-probe (currentTab la private).
     DocTab* currentTabForProbe() const { return currentTab(); }
@@ -258,6 +322,7 @@ public:
     // mgr.saveDocument() ⇒ không đúng đường người dùng bấm Save).
     // Đánh dấu tab là dirty rồi trả về đường dẫn đã ghi (rỗng = thất bại).
     QString probeSaveViaGui(QString* errOut = nullptr);
+    void probeMergeShot(const QString& pngPath, bool withFiles = true);   // probe-only (Z2 hoi quy nut Merge)
     // Probe-only (0927 LƯỢT 2): chạy onSaveFile() TRONG 1 sự kiện vòng lặp
     // (QTimer 0) + vòng processEvents ⇒ các bước chờ pool/giá trong
     // onSaveFile vẫn thoát. Hàm trả về khi timer nổ. Rỗng nghĩa là treo.
@@ -277,7 +342,7 @@ public:
 
     // Probe-only (--searchnav-test): tim kiem THAT roi "bam" ket qua thu
     // resultIdx1Based qua dung tin hieu searchResultSelected.
-    void probeSearchNav(bool continuous, double zoomPercent, const QString& query,
+    bool probeSearchNav(bool continuous, double zoomPercent, const QString& query,
                         int resultIdx1Based, int waitMs);
 
     // Probe-only (--searchstate-test): nghiem thu 3 loi trang thai tim kiem.
@@ -300,12 +365,37 @@ public:
     // bang GPU (QOpenGLWidget) — do duoc: so pixel giong het nhau qua moi luot, ke ca khi
     // app that su co doi. Phai dung grabFramebuffer() cua chinh widget GL.
     QImage probeGrabView();
+    // 🔴 TR-RC1 — ẢNH CHỤP VÙNG XEM TRANG. Vùng xem là QOpenGLWidget; `QWidget::grab()`
+    // của cửa sổ KHÔNG lấy được nội dung GL nên ảnh chụp ra TRẮNG TRƠN dù màn hình
+    // vẫn vẽ bình thường. Hàm này lấy thẳng framebuffer của GL.
+    QImage probeGrabGl();
+    // ── Đo thanh công cụ và thao tác PDF offline ────
+    // Ảnh dải thanh công cụ ĐÚNG pixel (không qua cả cửa sổ) để so "trước/sau".
+    QImage  probeGrabToolBar() const;
+    // Đặt theme KHÔNG ghi QSettings (persist=false) ⇒ chụp được cả sáng/tối mà
+    // không đụng cấu hình của owner.
+    void    probeSetThemeMode(int mode);              // 0 Light · 1 Dark · 2 HighContrast
+    QString probeExtToolTips();                       // tooltip 3 nút (bằng chứng tiếng Anh)
+    QString probeAnnotState();                        // đếm + nội dung annot trang hiện tại
+    QString probeUndoRedoCounts(int nUndo, int nRedo); // Undo/Redo bằng đúng doUndo/doRedo
+    QString probeSavePagePng(int page1, const QString& pngPath);  // vẽ trang qua render_page của app
+    QString probeAddMarkup(int page, const QString& kind, const QRectF& rect, const QColor& color);
     int  probePageCount() const { return currentTab() ? currentTab()->doc->pageCount() : 0; }
     // Probe-only (--viewfast-probe): navigate to a page (0-based) via onPageChanged.
     void probeSetPage(int page0Based);
     // Probe-only (--viewfast-probe): trang dang xem o che do hien tai.
     int probeCurrentPage() const;
     bool probeIsFastMode() const { return m_fastMode; }
+    // 1027 (7.4): bang ke cuoi cung, doi chieu voi RIENG. `r0`/`r1` = RIENG truoc/sau khi dong `nPoolClosed`
+    // pool doc ranh (quy khoan bo nho noi bo PDFium). Tra ve nhieu dong "BANGKE | ..." + dong CON LAI/ket luan.
+    QString probeBangKe(qint64 r0, qint64 r1, int nPoolClosed, qint64 r2, qint64 r3, int nPagesEvicted, qint64 pageCacheBytes,
+                        qint64 glFreed, qint64 heapAlloc, qint64 heapCommit, qint64 glCtxOne,
+                        const std::function<qint64()>& closeAll = nullptr) const;   // closeAll: dong het tab roi tra RIENG (quy khoan 4)
+    static qint64 probeGlContextBytes();   // RIENG tang khi tao them MOT GL context + FBO 16x16 (moi tab co mot QOpenGLWidget rieng)
+    static void probeHeapStats(qint64& allocated, qint64& committed);   // heap tien trinh: da cap phat / da commit (HeapSummary | mallinfo2)
+    void probeReleaseGlAll();   // probe-only: tra tai nguyen GL cua moi view (xem PdfGpuView::probeReleaseGl)
+    int probeEvictPageCacheAll();   // probe-only: dong het FPDF_PAGE trong PageCache cua cac tab, tra so trang
+    static qint64 probePrivateBytes();   // RIENG (commit) hien tai — bang ke RAM / quy khoan PDFium
     QString probeMemBreakdown() const;   // bai do bo nho 31/08
     // 🔴 LƯỢT 30 (VIỆC 1 — DO RAM): soi TỪNG kho giữ bộ nhớ để chỉ ra ai chiếm ≥80%.
     // docIdx = chi so trong m_openDocs (tab Welcome khong tinh).
@@ -315,7 +405,8 @@ public:
     bool    probeContinuousVisible() const;   // LƯỢT 37 muc B: ContinuousView dang AN hay HIEN?
     bool    probeCloseOneIdlePoolDocTab(int docIdx);  // dong 1 doc ranh cua tab docIdx
     QString probeRamBreakdown() const;         // pool + globalCache + PageCache + vector + thumb
-    void    probeCloseTab(int idx) { onTabClose(idx); }
+    void    probeCloseTab(int idx);                    // idx = thu tu tab TAI LIEU (bo qua Home/Tools co dinh)
+    int     probeDocTabIndex(int ord) const;           // thu tu tai lieu -> chi so that trong m_docTabs (-1 neu khong co)
     // Probe-only (--owner3tab-probe LƯỢT 17): chi-doc. So tab hien co (Welcome tinh 1)
     // va trang p da co anh trong m_pageImages cua ContinuousView (tinh hieu that
     // "trang render xong co anh" — cung kho "[perf] cont ACCEPT" ghi vao).
@@ -421,6 +512,7 @@ public:
     QWidget* probeCurrentView() const;  // Get PdfGpuView of current tab
     void probeSelectAnnotTool(int id);  // Select markup tool (0=Pan, 1=SelectText, 2=Line, etc.)
     int probeAnnotCount() const;  // Get total number of annotations in current doc
+    QString probeAnnotTypeCounts() const;  // "Note=40 Square=40" — đếm theo loại
     int probeAnnotCountPerPage(int page) const;  // LƯỢT 40: Get annotations on specific page
     int probeVisualCount(int page) const;  // Get number of overlay visuals for page
     // LƯỢT 39p (Sonnet — probe TEST-ONLY, chi-doc): dang co annot nao dang duoc
@@ -454,12 +546,58 @@ protected:
     void dragEnterEvent(QDragEnterEvent* e) override;
     void dropEvent(QDropEvent* e) override;
     void closeEvent(QCloseEvent* e) override;
+    bool event(QEvent* e) override;   // DB-01: tra focus ve vung xem khi cua so duoc kich hoat lan dau
+    void restoreViewFocus();
     bool eventFilter(QObject* watched, QEvent* event) override;
+    void placeOpenBusy();
+    void stopOpenBusyAfterPaint(int idx);   // U2: tat thanh sau khi khung GL co anh trang idx da duoc swap
+    void setOpenBusy(bool on);   // Luna U1: thanh tien trinh mong (indeterminate) tu luc mo tep toi khi trang dau hien
+    void placeFindBar();   // Spec DC-B-Find: tim noi tren-phai khung trang
+    void offerPreview(int page, const QImage& img);   // 1.6 (C): thumbnail trang 0..2 => bo dem anh tren dia
+public:
+    // ══ TR-AG1/TR-AG3 (SPEC_AGENTIC 2026-11-08) ═══════════════════════════════
+    // TR-AG3: KHÔNG còn hộp Settings. Mỗi tính năng là MỘT NÚT trên thanh công cụ,
+    // lần đầu bấm hiện hộp xin đồng ý y như nút Translate (GoogleAuth), chuột phải
+    // nút = Reset đồng ý. Cờ đồng ý chính là cờ bật tính năng (QSettings INI).
+    enum ExtFeature { ExtProtectOriginal = 0, ExtCaptureRegion = 1 };
+    static const char* extKey(ExtFeature f);          // khoá QSettings của tính năng
+    QString extButtonLabel(ExtFeature f);             // nhãn nút + nhãn menu Reset
+    QAction* makeExtButton(QToolBar* tb, ExtFeature f);   // tạo nút + nối click/chuột phải
+    bool extEnsureConsent(ExtFeature f);              // false = người dùng bấm Cancel
+    void extResetConsent(ExtFeature f);               // chuột phải → Reset
+    void extInfo(ExtFeature f);                       // hộp thông tin ngắn sau khi bật
+
+public:
+    // ── TR-T1: chạy một mục của DANH MỤC TOOL (menu Tools + sidebar trái) ──
+    // public để sidebar/ThumbnailPanel và probe gọi được.
+    void runToolEntry(const QString& id);
+
+    void initSpoolWatcher();          // TR-T1 muc 4: nghe thư mục spool máy in ảo
+    // Probe-only
+    QString probeProtectedSave(int times);
+    bool probeRc7Finalize(const QString& certificate, const QString& password);
+    QString probeCapture(int page, QRectF rectPts, const QString& outDir);
+    QStringList probeCaptureMenuTexts();
+    bool undoOneEntry();
+    bool redoOneEntry();
+    void pushTurnBoundary(DocTab* t, int count);
+    // TR-AG3: bấm ĐÚNG nút thật (QAction::trigger) / đặt lại cờ — để nghiệm thu
+    // "lần đầu bấm hiện hộp xin đồng ý" mà không cần chuột thật.
+    void probeExtSetFlag(int which, bool on);
+    void probeExtTrigger(int which);
+    void probeExtReset(int which);
+    bool probeExtFlag(int which);
+
+private:
+    void showToast(const QString& msg, int ms = 2500);   // Spec DC-B3: chip thong bao thoáng
 
 private slots:
     void onOpenFile();
     void onSaveFile();
+    void saveFile(DocTab* t);
     void onSaveAsFile();
+    void saveAsReload(DocTab* t, const QString& dest, const QString& prevFile, const QString& srcOriginal, int stage, int waitedMs);   // Save As: dong bot trang theo nhip roi moi mo lai
+    void saveAsContinue(DocTab* t, QString dest);   // phan sau hop thoai Save As (hop thoai Windows chay luong rieng)
     void onMergeFiles();
     void onSignPdf();
     void onExtractAll();
@@ -497,19 +635,64 @@ signals:
     // trang da san sang MA KHONG quan tam no hien bang raster hay vector.
     void pageDisplayed(int pageIndex);
 
-private:
+ private:
      void setupActionBar();
+     void setupCommentBar();
+     void syncCommentBar(int toolId);
+     void placeCommentBar();
+     void syncCommentInlineFromPanel();   // GIAO-DIEN-ADOBE §4.3: keo mau·day·mo tu panel sang thanh Comment
+     void refitAutoZoom();
+     void tryInitialFit(quint64 serial, double zAtOpen, int tries);
+     QTimer* m_refitTimer = nullptr;
+     void updatePageIndicator();
+     void setupMenuBar();
      void setViewMode(bool fastMode);
      void applyTheme(bool dark);
+     void applyThemeMode(BrandTheme::Mode m, bool persist = true);   // dong bo (khoi dong, probe)
+     void applyThemeModeAsync(BrandTheme::Mode m);                    // chia buoc theo vong lap su kien (nut/menu)
+     void queueThemeSteps(BrandTheme::Mode m, bool persist);
+     bool runOneThemeStep();
+     void runThemeStep();
+     void flushThemeSteps();
+     std::deque<std::function<void()>> m_themeSteps;
+     QList<QPointer<QWidget>> m_themeMuted;
+     std::vector<QPointer<QWidget>> m_themeLazy, m_themeTodo;   // widget an: gỡ/đặt QSS riêng theo lát thời gian
+     void themeLazyPass(bool unpolish);
+     QElapsedTimer m_themeTimer;
+     BrandTheme::Mode m_themePending = BrandTheme::Mode::Light;
+     bool m_themeHasPending = false;
+     bool m_themeRunning = false;
+     bool m_openDlgBusy = false;   // UX_THAT u7: hop thoai Open dang mo o luong rieng (Windows)
+     int m_themeStepNo = 0;
+     void applyToolbarIcons();
     void syncSidebarToTab(int idx, bool forceRebuild = false);
     DocTab* currentTab() const;
+    // Vong 18 (Z4 nhan viec Z2, loi 1): bam the Tools khi tai lieu van mo — quay ve
+    // tab tep gan nhat truoc khi chay lenh (currentTab() chi dung tren tab tep).
+    // Tra tab tep hien hanh sau khi chuyen (nullptr neu khong co tep nao mo).
+    DocTab* ensureFileTabActive();
     // LƯỢT 35 — man chao mot nguon duy nhat: khi khong con tai lieu nao, an
     // ContinuousView (ve chu tren GL bi vo) va hien tab "Welcome" (PdfView CPU).
     void    applyWelcomeVisibility();
-    PdfView* addWelcomeTab();   // tao + them tab chao, dong bo dark mode hien hanh
+    void    updateWelcomeChrome();
+    bool m_initFocusDone = false;
+    QList<QAction*> m_needDocActs;   // DB-01: nut toolbar chi dung khi co tai lieu
+    QWidget* addWelcomeTab();   // tao + them tab chao, dong bo dark mode hien hanh
+    void pageInsertFromFile(int insertBefore);
+    void pageDeleteAt(int pageIndex);
+    void pageExtractAt(int pageIndex);
     void showThumbnailContextMenu(int pageIndex, QPoint globalPos);
     void reloadTab(DocTab* t, const QString& filePath, const QString& tmpPath);
     void loadTabFile(DocTab* t, const QString& path, bool structureChanged = true);
+    // TR-TH1 — drag/drop page reorder, undo and redo all funnel through here.
+    void onPagesReordered(QList<int> newOrder);
+    // Starts ONE async document transaction. `onFinished` (when supplied) is
+    // ALWAYS invoked exactly once — synchronously on validation failure,
+    // asynchronously when the background PDF write completes. Callers doing
+    // undo/redo own their stacks through that callback.
+    bool commitPageOrder(DocTab* t, const QList<int>& targetStable,
+                         bool recordUndo,
+                         std::function<void(bool)> onFinished = {});
     // SPEC_PAGECACHE_CORE muc 4: sau khi trang on dinh 300 ms, prefetch trang lien ke.
     void schedulePagePrefetch();
     void updateTabDirty(DocTab* t);
@@ -524,7 +707,19 @@ private:
     QAction* m_finalizeSigAct = nullptr;
     QAction* m_cancelSigAct   = nullptr;
 
+    // TR-TH1: a reorder reload must NOT prefetch all 300 thumbnails at once
+    // (that, plus stacked concurrent reorder jobs, was the "treo" symptom).
+    bool m_suppressFullThumbPrefetch = false;
+    bool m_rotationPreparing = false;
+    bool m_rotationReady = false;
+    int  m_reorderSeq = 0;             // unique temp file per transaction
+
     QTabWidget*      m_docTabs       = nullptr;
+    void finishSave(DocTab* t, const QString& original, const QString& prevFile, const QString& tmp, const QSet<int>& dirtyPages);
+    void saveStage(DocTab* t, const QString& original, const QString& prevFile, const QString& tmp,
+                   const QSet<int>& dirtyPages, QObject* gate, int stage, int waitedMs);
+    void saveCommit(DocTab* t, const QString& original, const QString& prevFile, const QString& tmp, const QSet<int>& dirtyPages);
+    bool m_saveSync = false;   // probe dong bo: khong tach nhip
     QList<DocTab*>   m_openDocs;
     // 🔴 0928 LƯỢT 16 — băng thumbnail khi `delete t` của tab đang đóng còn chạy
     // nền (MainWindow.cpp closeJob). syncThumbnailPoolsToActiveTab giữ ĐÓNG BĂNG
@@ -539,32 +734,112 @@ private:
     ContinuousView*  m_continuousView = nullptr;
     QSplitter*       m_splitter      = nullptr;
 
-QAction*   m_viewQualityAct = nullptr;
+     QAction*   m_viewQualityAct = nullptr;
      QAction*   m_viewFastAct = nullptr;
+     QAction*   m_twoUpAct = nullptr;        // TR-T2: hai trang canh nhau
      QAction*   m_selectTextAct = nullptr;
      QAction*   m_translateAct  = nullptr;
+     QAction*   m_feedbackAct   = nullptr;   // TR-A1
+    // Khung Comments bên phải
+    QStackedWidget* m_dockStack    = nullptr;
+    QTabBar*        m_dockTabs     = nullptr;
+    QWidget*        m_commentsHost = nullptr;
+    class QVBoxLayout* m_commentsHostLay = nullptr;
+     QPointer<QDialog> m_feedbackDlg;        // TR-A1: one dialog at a time
      QAction*   m_darkAct       = nullptr;
-     QLineEdit* m_zoomEdit      = nullptr;
-     QLabel*    m_hintLabel     = nullptr;
+     QAction*   m_hcAct         = nullptr;
+     QAction*   m_lightAct      = nullptr;   // GIAO-DIEN-ADOBE §3: View ▸ Theme ▸ Light/Dark/High Contrast
+     QComboBox* m_zoomCombo     = nullptr;   // B4 (SPEC_DC): ô zoom combobox gõ được (Fit Page/Fit Width/50…400%)
+     // B1 (SPEC_DC): hai tab cố định đầu hàng
+     WelcomePage* m_homePage  = nullptr;
+     void         forceViewRepaint();         // B3: ep ve lai khung xem sau khi layout doi
+     bool         fixedTabActive() const;     // B1: tab Home/Tools dang la tab hien hanh
+     DocTab*      m_lastActiveTab = nullptr;   // RAM: tab vua roi di -> tra cache anh sau kIdleTrimMs
+     bool         m_lastTabWasFixed = false;  // vong 17: khoi phuc chieu cao khi roi tab co dinh
+     QLabel*    m_statusChip    = nullptr;   // B3 (SPEC_DC): thong bao chip tam thoi khi status bar an
+     QTimer*    m_statusChipTimer = nullptr;
+     QLabel*    m_statusPaper   = nullptr;
+     void       updateStatusPaper();          // SPEC_ADOBE §2: o kich thuoc trang (thuan hien thi)
+     void       onFileProperties();           // B2 (SPEC_DC): File ▸ Properties… (Ctrl+D) thay khoi "Document"
+     void       showCommandPalette();         // TR-T2: Ctrl+K — tìm mọi lệnh/tool
+     QLabel*    m_statusMode    = nullptr;   // SPEC_ADOBE §2: che do xem tren status bar
+     QLabel*    m_statusPage    = nullptr;   // SPEC_ADOBE §2: "Page n / N" co dinh (vong 42: truoc day chi showMessage thoang)
+     // GIAO-DIEN-ADOBE §4.3: mau · day · mo inline tren thanh Comment — chung nguon
+     // trang thai voi khoi "Markup style" cua ThumbnailPanel (khong them state thu 2).
+     QPushButton* m_commentColorBtn = nullptr;
+     QComboBox*   m_commentWidthCombo = nullptr;
+     QComboBox*   m_commentOpacityCombo = nullptr;
+
+     QAction*   m_prevPageAct   = nullptr;
+     QAction*   m_nextPageAct   = nullptr;
+     QAction*   m_handAct       = nullptr;
+     QAction*   m_findTbAct     = nullptr;
+     QToolBar*  m_commentBar    = nullptr;
+     QLabel*    m_commentHintLabel = nullptr;
+     QAction*   m_commentToggleAct = nullptr;
+     QHash<int, QAction*> m_commentActs;
+     QActionGroup* m_commentGroup = nullptr;
+     QLineEdit* m_pageEdit      = nullptr;
+     QLabel*    m_pageTotalLbl  = nullptr;
      bool       m_darkMode      = false;
      bool       m_fastMode = true;   // owner chot 2026-08-31: mac dinh Continuous (View Fast)
+     // Vong 18 (Z4, loi 3): zoom + cuon luc CHUA bat hang Comment — tat hang 2
+     // khoi phuc dung lai (refit sau tat lam zoom doi → trang cuon lech).
+     double     m_preBarZoom    = 0;
+     int        m_preBarScrollY = 0;
+     bool       m_preBarValid   = false;
+    double     m_preBarSettledZoom = 0;
+    int        m_preBarSettledScrollY = 0;
+    bool       m_preBarSettledValid = false;
+    bool       m_preBarUserScrolled = false;
+    int        m_preBarPage    = -1;
+    const void* m_preBarTab    = nullptr;
     std::unique_ptr<PdfEditor>  m_editor;
     TextSearch*                 m_textSearch    = nullptr;
     FindBar*                    m_findBar       = nullptr;
+    QWidget*                    m_openBusy      = nullptr;
+    class ToastChip*            m_toast         = nullptr;   // ToastChip.h (chi include o cpp)
+    // B5 (Z4, spec Adobe DC): dock PHAI chua danh sach Comments khi o che do Comment
+    QWidget*                    m_commentsDock     = nullptr;
+    QSplitter*                  m_rightSplit       = nullptr;   // DB-GD v7: cot doc | dock Comments
+    bool                        m_dockHeldByFixedTab = false;   // B1: dock Comments tam an khi o Home/Tools
+    class QVBoxLayout*          m_commentsDockLay  = nullptr;
+    void setCommentsDockOpen(bool on);
 
     // Translation feature
     Translator*        m_translator  = nullptr;
     TranslationPopup*  m_transPopup  = nullptr;
     GoogleAuth*        m_googleAuth  = nullptr;
     UpdateChecker*     m_updateChecker = nullptr;
+    bool               m_manualUpdateCheck = false;   // true khi nguoi dung bam Help > Check for Updates
     QPoint             m_lastTransPos;
 
     int m_selPage = -1;
     int m_selIdx  = -1;
+    // Chon khung (lead 02/11): uid cac markup CUA TA dang chon cung luc tren m_selPage (m_selIdx = cai dau).
+    QStringList m_selGroup;
+    bool m_inGroupOp = false;      // dang lap qua nhom: onAnnotMove khong dat lai chon don
+    bool groupActive() const { return m_selGroup.size() > 1 && m_selPage >= 0 && m_selIdx >= 0; }
+    void onAnnotMarquee(DocTab* t, int page, const QRectF& rectDisp, int mods);
+    void applyGroupSelection(DocTab* t, int page, const QStringList& uids);
+    void moveSelectedGroup(DocTab* t, int page, double dx, double dy);
+    void deleteSelectedGroup();
+public:
+    // Rotate View: xoay HIEN THI +-90 do (khong ghi vao tep). delta = +1 cung chieu kim dong ho, -1 nguoc.
+    void rotateView(int deltaQuarter);
+    int  currentViewRotation() const;   // goc xoay hien thi (0..3) cua tab dang xem; 0 neu khong co tep
+    void connectTabScroll(DocTab* tab);
+    void connectTabPageReady(DocTab* tab);
+ private:
+    void recolorSelectedGroup(DocTab* t, int page);
+    void groupContextMenu(DocTab* t, int page, const QPoint& gpos);
+    bool markupHitAt(DocTab* t, int page, const QPointF& pt);
+    int  indexOfUid(DocTab* t, int page, const QString& uid);
     AnnotStyle m_annotStyle;
 
     void deleteSelectedAnnot(int page, int index);
     void editSelectedAnnot(int page, int index);
+    void showAnnotProperties(int page, int index);
     void showNotePopup(const QString& text, const QString& author);
     void hideNotePopup();
     QLabel* m_notePopup = nullptr;
@@ -634,6 +909,19 @@ QAction*   m_viewQualityAct = nullptr;
     // ── Markup helpers ───────────────────────────────────────────────────────
     void showAnnotOverlayImmediate(DocTab* tab, int pageIdx);
     void scheduleReRender(DocTab* tab, int pageIdx);
+    // ── TR-AG1 ───────────────────────────────────────────────────────────────
+    QString nextCopyPath(const QString& pristinePath) const;
+    void    buildCaptureMenu(QMenu& menu, QAction** trAct, QAction** mdAct,
+                             QAction** tsvAct, QAction** xlsxAct, QAction** csvAct);
+    void    onCaptureRegionMenu(int pageIdx, const QRectF& rectPts, const QPoint& globalPos);
+    QString captureRegionData(int page, const QRectF& rectPts, const QString& kind,
+                              const QString& outPath);
+    bool    saveRegionImage(int page, const QRectF& rectPts, const QString& outPath);
+    QAction*   m_extActs[3] = { nullptr, nullptr, nullptr };   // TR-AA1: chỉ dùng 2 nút đầu (protect/capture)
+    QString    m_pendingCopyDest;    // #4: đích của lần Ctrl+S đang chạy
+    bool       m_captureBypass = false;
+    SpoolWatcher* m_spoolWatcher = nullptr;   // TR-T1 muc 4: may in ao "TorReader PDF"
+
     void refreshAnnotVisuals(DocTab* t, int page);
     // 🔴 LÁT C 0902: CẬP NHẬT CÓ CHỌN LỌC — trộn hàng chờ delta của AnnotationManager
     // vào visualsCache (KHÔNG lấy s_pdfiumMutex, KHÔNG xếp hàng sau bộ dựng trang).
@@ -647,6 +935,8 @@ QAction*   m_viewQualityAct = nullptr;
                            const QList<AnnotVisual>& visuals,
                            bool overlayCapable, bool hasForeign);
     bool canFastPath(DocTab* t, int page) const;
+    void clearSkipRasterAfterQueued(DocTab* tab);
+    bool newMarkupByOverlay(DocTab* t, int page, const QString& uid) const;   // 1027: markup moi do overlay ve ⇒ khong dat lai nen
     bool baseIsVector(DocTab* t, int page) const;
     // Nen lop vector cua view dang ve. LÁT B 09/02: Single va Continuous CUNG DOC mot
     // kho DocTab::vecLayers, nen "nen vector" chi con mot nghiã — khong con "cua view
@@ -656,6 +946,17 @@ QAction*   m_viewQualityAct = nullptr;
     // lop vector lam nen se chan raster (drop reason=vectorReady) va markup VO HINH.
     // Danh dau trang + go lop vector ra ngay neu dang dung.
     void forceRasterPage(DocTab* t, int pg);
+    // 1029 (checklist 6.1): dung lai o vuong ghi chu (note tiles) cua lop vector KHONG cho khoa pdfium tren luong GUI:
+    // lay duoc khoa thi lam ngay, ban thi thu lai sau 8 ms.
+    void rebuildNoteTilesNonBlocking(DocTab* t, quint64 serial, int page, int tries);
+    void queueMarkup(DocTab* t, int page, AnnotTool tool, QPointF start, QPointF end,
+                     const QVector<QPointF>& points = {});
+    void queueMarkupAction(DocTab* t, int page, std::function<bool()> tryRun);
+    void queueNoteMarkup(DocTab* t, int page,
+                         std::function<AnnotationManager::TryCreateResult()> tryCreate,
+                         MarkupUndoEntry undo, bool returnToPan);
+    void processMarkupCommits(DocTab* t, quint64 serial);
+    bool deferForMarkup(DocTab* t, std::function<void()> action);
     // R2 (SPEC_PERF_HEAVYPAGE): gan lop vector cho view + cap nhat chan raster full-quality.
     // Lop ready+complete cua trang hien tai => huy lenh full-quality dang chay + chan lenh moi.
     // Lop moi thay the lop cua trang khac => bo chan trang cu (raster quay lai binh thuong).

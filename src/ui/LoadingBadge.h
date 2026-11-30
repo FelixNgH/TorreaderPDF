@@ -61,6 +61,12 @@ inline QImage loadingBadgeImage(const QString& text, int pointSize, bool bold,
         QPainter p(&img);
         p.setRenderHint(QPainter::Antialiasing, true);
         p.setRenderHint(QPainter::TextAntialiasing, true);
+        // GOP_Y vong 3 L8: pill toi phia sau chu — chu trang tren placeholder
+        // trang (PdfGpuView) truoc day TANG HINH; pill giu chu doc duoc tren
+        // ca nen trang lan nen toi.
+        p.setBrush(QColor(15, 23, 42, 150));
+        p.setPen(Qt::NoPen);
+        p.drawRoundedRect(QRectF(QPointF(0, 0), logicalSize), logicalSize.height() / 2.0, logicalSize.height() / 2.0);
         p.setFont(f);
         p.setPen(color);
         p.drawText(QRectF(QPointF(0, 0), logicalSize),

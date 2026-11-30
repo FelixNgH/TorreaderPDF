@@ -35,8 +35,9 @@ PageInfo pageFor(FPDF_DOCUMENT doc, int page) {
 PageInfo pageForCached(FPDF_DOCUMENT doc, int page) {
     PageInfo out;
     if (!doc || page < 0) return out;
-    FPDF_PAGE pg = PageCache::tryAcquire(doc, page);
+    FPDF_PAGE pg = PageCache::tryAcquire(doc, page, true);
     if (!pg) return out;
+    out.borrow.borrow(doc, page, pg);
     FPDF_TEXTPAGE tp = PageCache::tryAcquireTextPage(doc, page);
     if (!tp) return out;
     PageCache::PageMeta meta;

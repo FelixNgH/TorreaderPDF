@@ -1,4 +1,6 @@
 #include "SignDialog.h"
+#include "DialogDir.h"
+#include "BrandTheme.h"
 
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -56,9 +58,22 @@ SignDialog::SignDialog(QWidget* parent)
     : QDialog(parent)
 {
     setWindowTitle("Sign PDF — TorReader PDF");
-    setMinimumWidth(460);
+    setMinimumWidth(500);   // nhan checkbox dai khong sat mep o nhap
 
     auto* form = new QFormLayout;
+    form->setVerticalSpacing(10);
+    form->setHorizontalSpacing(12);
+    form->setContentsMargins(4, 6, 4, 6);
+
+    // Nhom truong: chu mono hoa nho — mat nhin giua cac nhom (het vung trong 36px vo ly do)
+    auto groupLabel = [](const QString& text) {
+        auto* lbl = new QLabel(text);
+        lbl->setStyleSheet(QStringLiteral("color:%1; font-size:12px; font-weight:600; "
+                                          "font-family:'Cascadia Mono','Consolas','DejaVu Sans Mono',monospace; "
+                                          "letter-spacing:1px; padding:10px 0 2px 0; border:none;")
+                               .arg(BrandTheme::qssColor(BrandTheme::tokens().fgDim)));
+        return lbl;
+    };
 
     m_pfxPath = new QLineEdit(this);
     m_pfxPath->setPlaceholderText("Select a .pfx / .p12 file…");
@@ -66,6 +81,7 @@ SignDialog::SignDialog(QWidget* parent)
     auto* pfxRow = new QHBoxLayout;
     pfxRow->addWidget(m_pfxPath, 1);
     pfxRow->addWidget(browseBtn);
+    form->addRow(groupLabel(QStringLiteral("CERTIFICATE")));
     form->addRow("Certificate:", pfxRow);
 
     m_password = new QLineEdit(this);
@@ -75,26 +91,45 @@ SignDialog::SignDialog(QWidget* parent)
 
     m_certInfo = new QLabel(this);
     m_certInfo->setWordWrap(true);
-    m_certInfo->setStyleSheet("color: #888; font-size: 11px; padding: 4px 0;");
-    form->addRow("", m_certInfo);
+    m_certInfo->setStyleSheet(QStringLiteral("color: %1; font-size: 12px; padding: 4px 0;")
+                                  .arg(BrandTheme::qssColor(BrandTheme::tokens().fgDim)));
+    m_certInfo->hide();   // chi hien khi co thong bao: khong chua hang trong 50px giua 2 nhom
+    form->addRow(m_certInfo);
 
     m_reason = new QLineEdit(this);
     m_reason->setPlaceholderText("e.g. Reviewed drawings (optional)");
+    form->addRow(groupLabel(QStringLiteral("SIGNATURE DETAILS")));
     form->addRow("Reason:", m_reason);
 
     m_location = new QLineEdit(this);
     m_location->setPlaceholderText("e.g. Hanoi (optional)");
     form->addRow("Location:", m_location);
 
-    m_visibleChk = new QCheckBox("Show a visible signature stamp on the page (you will draw a box after clicking Sign)", this);
+    m_visibleChk = new QCheckBox("Show a visible signature stamp", this);
+    m_visibleChk->setToolTip("Draw its box on the page after clicking Sign. Formatting options below apply to the stamp.");
     form->addRow("", m_visibleChk);
 
+    // Viên ô màu: dày hơn ở chế độ Tối để thấy rõ ô màu tối trên nền tối (DB-01)
+    // HC: vien trang dac (>=3:1 tren nen den, DB13-01); Dark: trang mo; Sang: navy mo
+    const QString swatchBorder = BrandTheme::mode() == BrandTheme::Mode::HighContrast
+        ? QStringLiteral("2px solid #FFFFFF")
+        : BrandTheme::mode() == BrandTheme::Mode::Dark
+        ? QStringLiteral("1px solid rgba(255,255,255,0.5)")
+        : QStringLiteral("1px solid rgba(15,23,42,0.28)");
+    auto swatchStyle = [swatchBorder](const QColor& c) {
+        return QStringLiteral("background: %1; border: %2; border-radius: 14px;")
+                   .arg(c.name(), swatchBorder);
+    };
     m_textColorBtn = new QPushButton(this);
     m_textColorBtn->setFixedWidth(60);
-    m_textColorBtn->setStyleSheet("background: " + m_textColor.name() + "; border: 1px solid #999;");
-    connect(m_textColorBtn, &QPushButton::clicked, this, [this]() {
+    m_textColorBtn->setStyleSheet(swatchStyle(m_textColor));
+    connect(m_textColorBtn, &QPushButton::clicked, this, [this, swatchBorder]() {
         QColor c = QColorDialog::getColor(m_textColor, this, "Text Color");
-        if (c.isValid()) { m_textColor = c; m_textColorBtn->setStyleSheet("background: " + m_textColor.name() + "; border: 1px solid #999;"); }
+        if (c.isValid()) {
+            m_textColor = c;
+            m_textColorBtn->setStyleSheet(QStringLiteral("background: %1; border: %2; border-radius: 14px;")
+                                              .arg(m_textColor.name(), swatchBorder));
+        }
     });
     form->addRow("Text color:", m_textColorBtn);
 
@@ -110,18 +145,26 @@ SignDialog::SignDialog(QWidget* parent)
 
     m_fillColorBtn = new QPushButton(this);
     m_fillColorBtn->setFixedWidth(60);
-    m_fillColorBtn->setStyleSheet("background: " + m_fillColor.name() + "; border: 1px solid #999;");
-    connect(m_fillColorBtn, &QPushButton::clicked, this, [this]() {
+    // Viên pill + viền (giao diện); trạng thái enable không đổi theo checkbox (đã lùi)
+    m_fillColorBtn->setStyleSheet(swatchStyle(m_fillColor));
+    connect(m_fillColorBtn, &QPushButton::clicked, this, [this, swatchBorder]() {
         QColor c = QColorDialog::getColor(m_fillColor, this, "Fill Color");
-        if (c.isValid()) { m_fillColor = c; m_fillColorBtn->setStyleSheet("background: " + m_fillColor.name() + "; border: 1px solid #999;"); }
+        if (c.isValid()) {
+            m_fillColor = c;
+            m_fillColorBtn->setStyleSheet(QStringLiteral("background: %1; border: %2; border-radius: 14px;")
+                                              .arg(m_fillColor.name(), swatchBorder));
+        }
     });
     form->addRow("Fill color:", m_fillColorBtn);
 
     auto* btnLayout = new QHBoxLayout;
+    btnLayout->setContentsMargins(4, 0, 4, 0);   // thang mep phai voi cot o nhap (form margin 4)
     m_okBtn = new QPushButton("Sign", this);
     m_okBtn->setDefault(true);
     m_okBtn->setEnabled(false);
     auto* cancelBtn = new QPushButton("Cancel", this);
+    m_okBtn->setFixedHeight(32);
+    cancelBtn->setFixedHeight(32);   // cao nut deu nhau 32px (DB-01)
     btnLayout->addStretch();
     btnLayout->addWidget(m_okBtn);
     btnLayout->addWidget(cancelBtn);
@@ -154,7 +197,7 @@ SignParams SignDialog::params() const
 void SignDialog::onBrowsePfx()
 {
     QString path = QFileDialog::getOpenFileName(
-        this, "Select Certificate File", {},
+        this, "Select Certificate File", dialogStartDir(),
         "PKCS#12 (*.pfx *.p12);;All Files (*)");
     if (!path.isEmpty()) {
         m_pfxPath->setText(path);
@@ -169,6 +212,7 @@ void SignDialog::onValidate()
     m_valid = false;
     m_okBtn->setEnabled(false);
     m_certInfo->clear();
+    struct SyncInfo { QLabel* l; ~SyncInfo() { l->setVisible(!l->text().isEmpty()); } } syncInfo{m_certInfo};
 
     if (path.isEmpty() || pwd.isEmpty()) return;
 
@@ -202,7 +246,7 @@ void SignDialog::onValidate()
         }
         const ASN1_TIME* notAfter = X509_get0_notAfter(cert);
         if (notAfter) {
-            m_certInfo->setText(QString("<span style='color:green;'>✓ %1 — certificate valid</span>")
+            m_certInfo->setText(QString("<span style='color:#1E9E55;'>✓ %1 — certificate valid</span>")
                 .arg(cn.isEmpty() ? "Loaded" : cn));
         }
         m_valid = true;

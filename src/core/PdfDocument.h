@@ -33,8 +33,14 @@ public:
     ~PdfDocument();
 
     bool open(const QString& filePath, const QString& password = {});
+    // Rotate View (lead 02/11): 0..3 = xoay hien thi them quarter*90 do, KHONG ghi vao tep goc.
+    // Co hieu luc tu lan open() ke tiep (giu qua cac lan dong/mo lai cua cung doi tuong).
+    // contentSrcOnce: tep tam chua noi dung HIEN TAI (kem chinh sua chua luu) dung thay cho tep tren dia o lan open() ke tiep.
+    void setViewRotation(int quarter, const QString& contentSrcOnce = QString()) { m_viewRot = quarter & 3; m_viewSrcOnce = contentSrcOnce; }
+    int  viewRotation() const { return m_viewRot; }
     void close();
     bool isOpen() const { return m_doc != nullptr; }
+    bool needsPassword() const { return m_needPassword; }
 
     int pageCount() const;
     QSizeF pageSize(int pageIndex) const; // in points (1pt = 1/72 inch)
@@ -75,9 +81,14 @@ public:
     static bool libReinitIdle();
 
 private:
+    bool openFrom(const QString& filePath, const QString& password);   // open() cu: mo thang tu duong dan nay
+    int             m_viewRot = 0;
+    QString         m_viewSrcOnce;
+    QString         m_shadowPath;   // ban sao tam da xoay (xoa luc close)
     FPDF_DOCUMENT   m_doc       = nullptr;
     QString         m_filePath;
     QByteArray      m_password;
+    bool            m_needPassword = false;   // open() that bai vi can mat khau
     int             m_pageCount = 0;
     QVector<QSizeF> m_pageSizes;
     mutable QVector<QPointF> m_pageBoxOrigins;   // song song m_pageSizes

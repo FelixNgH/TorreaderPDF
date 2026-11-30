@@ -8,16 +8,15 @@
 // 🔴 HỢP ĐỒNG (không được phá):
 //   1. MẶC ĐỊNH TẮT ⇒ HÀNH VI Y HƯỚC NAY, từng dòng logic không đổi.
 //   2. CHỈ đặt biến + rẽ nhánh sớm. KHÔNG xoá hàm, KHÔNG đổi chữ ký, KHÔNG sửa thứ tự.
-//   3. main() đặt biến TRƯỚC QApplication (CEO chạy Scheduled Task, khó đặt env)
-//      rồi BỎ cờ khỏi argv. Cờ cộng dồn được, đứng ở bất kỳ vị trí nào.
-//   4. Mỗi cờ bật ⇒ main() in đúng 1 dòng `[bisect] <ten>=1` (tên = cờ bỏ `--`).
-//      Người chấm MỞ LOG, đòi dòng này; thiếu dòng ⇒ lượt chạy vô nghĩa.
-// Không dùng `static` 1 lần như trPoolLockOn(): đọc trực tiếp để còn bật/tắt lúc
-// chạy (đổi biến giữa chừng cũng có tác dụng) — qEnvironmentVariableIsEmpty rẻ.
+//   3. TR-F1b: legacy CLI flags are consumed with a warning; only explicit
+//      environment values 1/true/yes/on enable a flag (case-insensitive, trimmed).
+//   4. main() prints all eight effective states as `[bisect] <name>=0/1`.
+// Read the environment on each call so runtime changes remain observable.
 #include <QString>
 
 inline bool trBisect(const char* envName) {
-    return !qEnvironmentVariableIsEmpty(envName);
+    const QByteArray value = qgetenv(envName).trimmed().toLower();
+    return value == "1" || value == "true" || value == "yes" || value == "on";
 }
 
 // --no-fgn: không dựng/không đụng ForeignAnnotLayer (lớp bù chú thích ngoài).
@@ -41,8 +40,7 @@ inline bool trNoPool()      { return trBisect("TORREADER_NO_POOL"); }
 // REPORT_CRASH_EYACHO_0927.md §"LƯỢT 11", cờ ở core/FastExit.h.
 inline bool trThoatCham()   { return trBisect("TORREADER_THOAT_CHAM"); }
 
-// Bảng cờ dòng lệnh → biến, dùng chung cho main() (đặt biến + in dòng xác nhận).
-// Giữ một chỗ để không lệch giữa chỗ đặt biến và chỗ in log.
+// Shared legacy CLI/environment names for argument filtering and state logging.
 struct TrBisectFlag { const char* cli; const char* env; };
 inline const TrBisectFlag* trBisectFlags(int* n) {
     static const TrBisectFlag kFlags[] = {

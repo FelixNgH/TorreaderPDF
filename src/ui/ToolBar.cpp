@@ -65,9 +65,9 @@ AnnotStyle ToolBar::currentStyle() const {
     AnnotStyle s;
     // fix: use strokeColor/strokeWidth per AnnotationTypes.h, not color/lineWidth
     const QString c = m_colorBox->currentText();
-    s.strokeColor = (c == "Red")   ? Qt::red   :
-                    (c == "Blue")  ? Qt::blue  :
-                    (c == "Green") ? Qt::green : Qt::black;
+    s.strokeColor = (c == "Red")   ? Qt::red   : // bb-ok: mau but chu thich (du lieu nguoi dung chon)
+                    (c == "Blue")  ? Qt::blue  : // bb-ok: mau but chu thich (du lieu nguoi dung chon)
+                    (c == "Green") ? Qt::green : Qt::black; // bb-ok: mau but chu thich (du lieu nguoi dung chon)
     s.strokeWidth = static_cast<float>(m_widthBox->value());
     return s;
 }

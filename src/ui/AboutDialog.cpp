@@ -1,4 +1,6 @@
 #include "AboutDialog.h"
+#include "core/AppVersion.h"    // TR-BETA1 — TR_DISPLAY_VERSION + dòng beta
+#include "BrandTheme.h"
 #include "ThemeTokens.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -54,7 +56,17 @@ ICC colour management for colour-accurate rendering.<br><br>
 Copyright &copy; Mesa 3D contributors.<br>
 Software OpenGL renderer (opengl32sw.dll) — fallback GPU.<br><br>
 
+<b>Be Vietnam Pro</b> &mdash; SIL Open Font License 1.1<br>
+Copyright &copy; The Be Vietnam Pro Project Authors (github.com/bettergui/BeVietnamPro).<br>
+Application body font, bundled in the app.<br><br>
 
+<b>Baloo 2</b> &mdash; SIL Open Font License 1.1<br>
+Copyright &copy; The Baloo 2 Project Authors (github.com/EkType/Baloo2).<br>
+Display font for titles and the wordmark, bundled in the app.<br><br>
+
+<b>Lucide icons</b> &mdash; ISC License<br>
+Copyright &copy; Lucide Contributors; portions &copy; Cole Bemis 2013-2022 (Feather, MIT).<br>
+Toolbar and UI icons, bundled in the app.<br><br>
 
 <p style='color:%1; font-size:11px;'>
 All third-party libraries are used in compliance with their respective licenses.
@@ -66,15 +78,50 @@ or relinked. TorReader PDF bundles no proprietary or non-open-source code.
 static const char* kShortcutText = R"(
 <h3 style='margin-top:0'>Keyboard shortcuts</h3>
 <table cellspacing='6'>
+<tr><td colspan='2'><b>File</b></td></tr>
 <tr><td><b>Ctrl+O</b></td><td>Open PDF</td></tr>
-<tr><td><b>Ctrl+S</b> / <b>Ctrl+Shift+S</b></td><td>Save / Save As</td></tr>
-<tr><td><b>Ctrl+M</b></td><td>Merge PDFs</td></tr>
-<tr><td><b>Ctrl+Shift+E</b></td><td>Extract all pages</td></tr>
+<tr><td><b>Ctrl+S</b></td><td>Save</td></tr>
+<tr><td><b>Ctrl+Shift+S</b></td><td>Save As</td></tr>
 <tr><td><b>Ctrl+P</b></td><td>Print</td></tr>
-<tr><td><b>Ctrl+Shift+C</b></td><td>Toggle Continuous scroll</td></tr>
-<tr><td><b>Ctrl+Shift+F</b></td><td>Fit page</td></tr>
+<tr><td><b>Ctrl+W</b></td><td>Close Tab</td></tr>
+<tr><td><b>Ctrl+M</b></td><td>Combine Files…</td></tr>
+<tr><td><b>Ctrl+D</b></td><td>Document properties</td></tr>
+<tr><td><b>Ctrl+Shift+E</b></td><td>Extract all pages</td></tr>
+<tr><td colspan='2'><b>Edit</b></td></tr>
+<tr><td><b>Ctrl+Z</b></td><td>Undo</td></tr>
+<tr><td><b>Ctrl+Y</b> / <b>Ctrl+Shift+Z</b></td><td>Redo</td></tr>
+<tr><td><b>Ctrl+C</b></td><td>Copy text</td></tr>
+<tr><td><b>Ctrl+A</b></td><td>Select all</td></tr>
+<tr><td><b>Ctrl+F</b></td><td>Find</td></tr>
+<tr><td><b>F3</b></td><td>Find next</td></tr>
+<tr><td><b>Shift+F3</b></td><td>Find previous</td></tr>
+<tr><td><b>V</b></td><td>Select tool</td></tr>
+<tr><td><b>H</b></td><td>Hand tool</td></tr>
+<tr><td><b>Esc</b></td><td>Cancel / back to Hand tool</td></tr>
+<tr><td colspan='2'><b>View</b></td></tr>
 <tr><td><b>Ctrl+=</b> / <b>Ctrl+&minus;</b></td><td>Zoom in / out</td></tr>
+<tr><td><b>Ctrl+1</b></td><td>Actual size</td></tr>
+<tr><td><b>Ctrl+0</b></td><td>Fit page (also Ctrl+Shift+F)</td></tr>
+<tr><td><b>Ctrl+2</b></td><td>Fit width</td></tr>
+<tr><td><b>Ctrl+L</b></td><td>Full screen</td></tr>
+<tr><td><b>F4</b></td><td>Show/Hide Navigation Pane</td></tr>
+<tr><td><b>F9</b></td><td>Show/Hide Tools Pane</td></tr>
+<tr><td><b>Ctrl+Shift+C</b></td><td>Toggle Continuous scroll (View Fast)</td></tr>
 <tr><td><b>Ctrl+Shift+T</b></td><td>Translate mode</td></tr>
+<tr><td colspan='2'><b>Go To</b></td></tr>
+<tr><td><b>PgUp</b> / <b>PgDn</b></td><td>Previous / next page</td></tr>
+<tr><td><b>Home</b> / <b>End</b></td><td>First / last page</td></tr>
+<tr><td><b>Ctrl+Shift+PgUp</b> / <b>Ctrl+Shift+PgDn</b></td><td>First / last page</td></tr>
+<tr><td><b>Ctrl+Shift+N</b></td><td>Go to page</td></tr>
+<tr><td colspan='2'><b>Comment tools</b></td></tr>
+<tr><td><b>T</b></td><td>Text</td></tr>
+<tr><td><b>L</b></td><td>Line</td></tr>
+<tr><td><b>R</b></td><td>Rectangle</td></tr>
+<tr><td><b>E</b></td><td>Ellipse</td></tr>
+<tr><td><b>C</b></td><td>Cloud</td></tr>
+<tr><td><b>D</b></td><td>Draw</td></tr>
+<tr><td><b>K</b></td><td>Highlight</td></tr>
+<tr><td colspan='2'><b>Help</b></td></tr>
 <tr><td><b>F1</b></td><td>Show this help</td></tr>
 </table>
 <h3>Mouse</h3>
@@ -88,11 +135,26 @@ static const char* kShortcutText = R"(
 )";
 
 AboutDialog::AboutDialog(bool dark, QWidget* parent) : QDialog(parent) {
-    const ThemeTokens& t = dark ? darkHC() : lightHC();
+    const ThemeTokens t = BrandTheme::tokensFor(
+        dark ? BrandTheme::Mode::Dark : BrandTheme::Mode::Light);
     setWindowTitle("About TorReader PDF");
     setFixedSize(500, 400);
 
     auto* tabs = new QTabWidget(this);
+    // Tab dang segmented pill bo goc — cung gioi voi chip rail (DB-01), khong phai tab trinh duyet vien vuong
+    tabs->setObjectName(QStringLiteral("aboutTabs"));
+    tabs->setStyleSheet(QStringLiteral(
+        "QTabWidget#aboutTabs::pane { border:1px solid %1; border-radius:12px; top:-1px; }"
+        "QTabWidget#aboutTabs > QTabBar { background:transparent; }"
+        "QTabWidget#aboutTabs > QTabBar::tab { background:transparent; color:%2; padding:6px 18px;"
+        " margin-right:4px; border:1px solid transparent; border-bottom:none;"
+        " border-top-left-radius:10px; border-top-right-radius:10px; }"
+        "QTabWidget#aboutTabs > QTabBar::tab:selected { background:%3; color:%4; border:1px solid %1; }"
+        "QTabWidget#aboutTabs > QTabBar::tab:hover:!selected { color:%4; }")
+        .arg(BrandTheme::qssColor(BrandTheme::tokens().border),
+             BrandTheme::qssColor(BrandTheme::tokens().fgDim),
+             BrandTheme::qssColor(BrandTheme::tokens().selBg),
+             BrandTheme::qssColor(BrandTheme::tokens().selFg)));
 
     // ── Tab: About ────────────────────────────────────────────────────────────
     auto* aboutWidget = new QWidget;
@@ -100,26 +162,39 @@ AboutDialog::AboutDialog(bool dark, QWidget* parent) : QDialog(parent) {
     aLayout->setSpacing(10);
     aLayout->setContentsMargins(24, 20, 24, 20);
 
-    // 🔴 2026-09-01 (owner): BO ANH LOGO — anh bi be hinh khi phong to trong hop About.
-    // Thay bang CHU "TorReader PDF" co lon, can giua. Chu vector nen sac o moi do phan giai
-    // va moi ty le man hinh, khong bao gio be hinh nhu anh bitmap.
-    auto* logoCard = new QLabel(QStringLiteral("TorReader PDF"));
-    logoCard->setAlignment(Qt::AlignCenter);
-    logoCard->setStyleSheet(
-        QStringLiteral("background: %1; border-radius: 10px; padding: 18px 20px;"
-                       "font-size: 34px; font-weight: 700; letter-spacing: 0.5px; color: %2;")
-            .arg(t.bgAlt, t.accent));
-    aLayout->addWidget(logoCard);
+    auto C = [](const char* v) { return BrandTheme::qssColor(v); };
 
-    auto* versionLabel = new QLabel(QStringLiteral("TorReader PDF — Version %1").arg(QStringLiteral(FELIXPDF_VERSION)));
+    auto* brandRow = new QHBoxLayout;
+    brandRow->setAlignment(Qt::AlignCenter);
+    auto* logoLabel = new QLabel;
+    logoLabel->setPixmap(BrandTheme::logoPixmap(56));
+    auto* brandTitle = new QLabel(QStringLiteral("TorReader PDF"));
+    brandTitle->setObjectName(QStringLiteral("brandTitle"));
+    QFont brandFont(BrandTheme::dispFamily());
+    brandFont.setPixelSize(34);
+    brandFont.setWeight(QFont::DemiBold);
+    brandTitle->setFont(brandFont);
+    brandTitle->setStyleSheet(QStringLiteral("color: %1;").arg(C(t.cTxt)));
+    brandRow->addWidget(logoLabel);
+    brandRow->addWidget(brandTitle);
+    aLayout->addLayout(brandRow);
+
+    auto* versionLabel = new QLabel(QStringLiteral("TorReader PDF — Version %1").arg(QStringLiteral(TR_DISPLAY_VERSION)));
     versionLabel->setAlignment(Qt::AlignCenter);
-    versionLabel->setStyleSheet(QStringLiteral("color: %1; font-size: 11px;").arg(t.fgDim));
+    versionLabel->setStyleSheet(QStringLiteral("color: %1; font-size: 11px;").arg(C(t.fgDim)));
     aLayout->addWidget(versionLabel);
+#ifdef TR_BETA_NO_AI
+    // TR-BETA1 — dòng beta cho tester (đề BETA1 mục 3).
+    auto* betaNoteLabel = new QLabel(QStringLiteral("Bản thử cho tester"));
+    betaNoteLabel->setAlignment(Qt::AlignCenter);
+    betaNoteLabel->setStyleSheet(QStringLiteral("color: %1; font-size: 11px; margin-top: 2px;").arg(C(t.fgDim)));
+    aLayout->addWidget(betaNoteLabel);
+#endif
 
     auto* authorLabel = new QLabel("By <b>FelixNgH</b> (Loc Nguyen Huy)");
     authorLabel->setAlignment(Qt::AlignCenter);
     authorLabel->setTextFormat(Qt::RichText);
-    authorLabel->setStyleSheet(QStringLiteral("color: %1; font-size: 11px; margin-top: 2px;").arg(t.fgDim));
+    authorLabel->setStyleSheet(QStringLiteral("color: %1; font-size: 11px; margin-top: 2px;").arg(C(t.fgDim)));
     aLayout->addWidget(authorLabel);
 
     auto* descLabel = new QLabel(
@@ -128,15 +203,15 @@ AboutDialog::AboutDialog(bool dark, QWidget* parent) : QDialog(parent) {
         "with no installation required.");
     descLabel->setAlignment(Qt::AlignCenter);
     descLabel->setWordWrap(true);
-    descLabel->setStyleSheet(QStringLiteral("color: %1; margin-top: 6px;").arg(t.fg));
+    descLabel->setStyleSheet(QStringLiteral("color: %1; margin-top: 6px;").arg(C(t.fg)));
     aLayout->addWidget(descLabel);
 
     aLayout->addSpacing(8);
 
     auto* sponsorLabel = new QLabel(
         QStringLiteral("<span style='color:%1; font-size:11px;'>Sponsored by</span> "
-                       "<a href='https://bimserver.cloud'><b>BIMServer.cloud</b></a>")
-            .arg(t.fgDim));
+                       "<a style='color:%2' href='https://bimserver.cloud'><b>BIMServer.cloud</b></a>")
+            .arg(C(t.fgDim), C(t.cTxt)));
     sponsorLabel->setAlignment(Qt::AlignCenter);
     sponsorLabel->setOpenExternalLinks(true);
     sponsorLabel->setTextFormat(Qt::RichText);
@@ -144,16 +219,18 @@ AboutDialog::AboutDialog(bool dark, QWidget* parent) : QDialog(parent) {
     aLayout->addWidget(sponsorLabel);
 
     auto* linksLabel = new QLabel(
-        "<a href='https://torreader.cloud'>torreader.cloud</a>");
+        QStringLiteral("<a style='color:%1' href='https://torreader.cloud'>torreader.cloud</a>")
+            .arg(C(t.cTxt)));
     linksLabel->setAlignment(Qt::AlignCenter);
     linksLabel->setOpenExternalLinks(true);
     linksLabel->setTextFormat(Qt::RichText);
     aLayout->addWidget(linksLabel);
 
     auto* socialLabel = new QLabel(
-        "<a href='https://twitter.com/FelixNgHuy'>Twitter @FelixNgHuy</a>"
-        " &nbsp;·&nbsp; "
-        "<a href='https://github.com/FelixNgH'>GitHub @FelixNgH</a>");
+        QStringLiteral("<a style='color:%1' href='https://twitter.com/FelixNgHuy'>Twitter @FelixNgHuy</a>"
+                       " &nbsp;·&nbsp; "
+                       "<a style='color:%1' href='https://github.com/FelixNgH'>GitHub @FelixNgH</a>")
+            .arg(C(t.cTxt)));
     socialLabel->setAlignment(Qt::AlignCenter);
     socialLabel->setOpenExternalLinks(true);
     socialLabel->setTextFormat(Qt::RichText);
@@ -178,7 +255,7 @@ AboutDialog::AboutDialog(bool dark, QWidget* parent) : QDialog(parent) {
     auto* lLayout = new QVBoxLayout(licWidget);
     lLayout->setContentsMargins(8, 8, 8, 8);
     auto* licBrowser = new QTextBrowser;
-    licBrowser->setHtml(QString::fromUtf8(kLicenseText).arg(t.fgDim));
+    licBrowser->setHtml(QString::fromUtf8(kLicenseText).arg(BrandTheme::qssColor(t.fgDim)));
     licBrowser->setOpenExternalLinks(true);
     lLayout->addWidget(licBrowser, 1);
     auto* fullBtn = new QPushButton("Open full notices\u2026");
@@ -200,7 +277,7 @@ AboutDialog::AboutDialog(bool dark, QWidget* parent) : QDialog(parent) {
         auto* layout = new QVBoxLayout(dialog);
         auto* textEdit = new QPlainTextEdit(content);
         textEdit->setReadOnly(true);
-        QFont monoFont("Courier New", 9);
+        QFont monoFont(BrandTheme::monoFamily(), 9);
         monoFont.setStyleHint(QFont::Monospace);
         textEdit->setFont(monoFont);
         layout->addWidget(textEdit);

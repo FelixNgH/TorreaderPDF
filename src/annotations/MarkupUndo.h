@@ -2,12 +2,20 @@
 #include <QColor>
 #include <QString>
 #include <QRectF>
+#include <QList>
 #include "AnnotationTypes.h"
 
 struct MarkupUndoEntry {
-    enum Kind { AddShape, DeleteShape, MoveAnnot, RetextAnnot, RestyleAnnot, AddNote, DeleteNote, ContentsEdit, ResizeStamp, DeleteForeign };
+    // TR-TH1: PageReorder is a document-level action. It stores FULL stable
+    // page orders (not a delta) so Ctrl+Z / Ctrl+Y still work after several
+    // consecutive drags. `page` is unused (-1) for this kind.
+    enum Kind { AddShape, DeleteShape, MoveAnnot, RetextAnnot, RestyleAnnot, AddNote, DeleteNote, ContentsEdit, ResizeStamp, DeleteForeign, PageReorder,
+                // TR-AA1: ranh giới MỘT LƯỢT của Bon Agent — doUndo gặp mục này ở đỉnh
+                // stack thì gỡ TRỌN turnCount thay đổi của lượt (Ctrl+Z một lần).
+                TurnBoundary };
     Kind          kind = AddShape;
     int           page = -1;
+    int           turnCount = 0;   // TurnBoundary: số mục undo thuộc một lượt
     QString       uid;
     AnnotSnapshot snap;
 
@@ -40,4 +48,7 @@ struct MarkupUndoEntry {
 
     // ResizeStamp (Insert Image 2026-08-30): rect co gian toa do hien thi.
     QRectF  rectOld, rectNew;
+
+    // PageReorder (TR-TH1): stable page ids, in visual order.
+    QList<int> orderBefore, orderAfter;
 };

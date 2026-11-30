@@ -1,4 +1,5 @@
 #include "TranslationPopup.h"
+#include "BrandTheme.h"
 #include <QLabel>
 #include <QPushButton>
 #include <QTimer>
@@ -20,14 +21,17 @@ TranslationPopup::TranslationPopup(QWidget* parent)
 
     m_lblOriginal = new QLabel(this);
     m_lblOriginal->setWordWrap(true);
-    m_lblOriginal->setStyleSheet("color:#666; font-size:9pt; font-style:italic;");
+    m_lblOriginal->setStyleSheet(QStringLiteral("color:%1; font-size:9pt; font-style:italic;")
+                                    .arg(BrandTheme::qssColor(BrandTheme::tokens().fgDim)));
 
     m_lblTranslated = new QLabel(this);
     m_lblTranslated->setWordWrap(true);
-    m_lblTranslated->setStyleSheet("font-weight:bold; font-size:11pt; color:#1a1a1a;");
+    m_lblTranslated->setStyleSheet(QStringLiteral("font-weight:bold; font-size:11pt; color:%1;")
+                                      .arg(BrandTheme::qssColor(BrandTheme::tokens().fg)));
 
     m_lblCopied = new QLabel("Copied!", this);
-    m_lblCopied->setStyleSheet("color:#2E8B57; font-size:9pt;");
+    m_lblCopied->setStyleSheet(QStringLiteral("color:%1; font-size:9pt;")
+                                  .arg(BrandTheme::qssColor(BrandTheme::tokens().cTxt)));
     m_lblCopied->setVisible(false);
 
     m_btnCopy  = new QPushButton("Copy", this);
@@ -38,10 +42,14 @@ TranslationPopup::TranslationPopup(QWidget* parent)
     m_btnClose->setCursor(Qt::PointingHandCursor);
     m_btnClose->setFixedSize(20, 20);
     m_btnClose->setStyleSheet(
-        "QPushButton {"
-        "  color:#6B7280; font-size:13px; font-weight:bold;"
-        "  border:none; border-radius:4px; padding:0; background:transparent; }"
-        "QPushButton:hover { background:#E5E7EB; color:#111827; }");
+        QStringLiteral(
+            "QPushButton {"
+            "  color:%1; font-size:13px; font-weight:bold;"
+            "  border:none; border-radius:4px; padding:0; background:transparent; }"
+            "QPushButton:hover { background:%2; color:%3; }")
+            .arg(BrandTheme::qssColor(BrandTheme::tokens().fgDim),
+                 BrandTheme::qssColor(BrandTheme::tokens().hoverBg),
+                 BrandTheme::qssColor(BrandTheme::tokens().fg)));
 
     auto* hdr = new QHBoxLayout;
     hdr->addWidget(m_btnCopy);
@@ -105,7 +113,7 @@ void TranslationPopup::onCopy() {
 void TranslationPopup::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
-    p.setBrush(QColor(255, 255, 255, 245));
-    p.setPen(QPen(QColor(200, 200, 200), 1));
+    p.setBrush(BrandTheme::toColor(BrandTheme::tokens().bg));
+    p.setPen(QPen(BrandTheme::toColor(BrandTheme::tokens().border), 1));
     p.drawRoundedRect(rect().adjusted(1, 1, -1, -1), 8, 8);
 }

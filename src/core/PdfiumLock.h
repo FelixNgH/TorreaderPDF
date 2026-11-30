@@ -246,10 +246,47 @@ public:
     BoundedPdfiumLock& operator=(const BoundedPdfiumLock&) = delete;
 };
 
+// 🔴 TR-AG7 muc 1 — KHOÁ CÓ HẠN, DÙNG ĐƯỢC Ở MỌI LUỒNG.
+// TryPdfiumLock chỉ "không chờ" ở LUỒNG GUI; ở luồng pool nó vẫn chờ
+// vô hạn ⇒ một lệnh đọc nhẹ (get_metadata) xếp hàng sau lệnh nặng hàng chục giây.
+// Lớp này chờ tối đa `timeoutMs` rồi BỎ (held()==false) để người gọi trả phần đọc
+// được từ cấu trúc thô + ghi "deferred". Không dùng cho việc BẮT BUỘC phải xong.
+class TimeoutPdfiumLock {
+    const char* m_file;
+    int         m_line;
+    int         m_page = -1;
+    bool        m_held = false;
+    QElapsedTimer m_hold;
+public:
+    TimeoutPdfiumLock(const char* file, int line, int timeoutMs, int page = -1)
+        : m_file(file), m_line(line), m_page(page) {
+        QElapsedTimer w; w.start();
+        m_held = s_pdfiumMutex.tryLock(timeoutMs);
+        if (m_held) {
+            m_hold.start();
+        } else {
+            qDebug().noquote() << "[locktimeout] bo qua sau" << w.elapsed() << "ms at"
+                               << m_file << ":" << m_line;
+        }
+    }
+    bool held() const { return m_held; }
+    void unlock() {
+        if (!m_held) return;
+        const qint64 held = m_hold.elapsed();
+        s_pdfiumMutex.unlock();
+        m_held = false;
+        logKhoaSlice(held, m_file, m_page);
+        if (held > 300)
+            qDebug().noquote() << "[lockhold] ms=" << held << "at" << m_file << ":" << m_line;
+    }
+    ~TimeoutPdfiumLock() { unlock(); }
+    TimeoutPdfiumLock(const TimeoutPdfiumLock&) = delete;
+    TimeoutPdfiumLock& operator=(const TimeoutPdfiumLock&) = delete;
+};
+
 // ══════════════════════════════════════════════════════════════════════════════
 // 🔴🔴 0927 LƯỢT 12 — KHOÁ CHUNG PDFium LÀ MẶC ĐỊNH VĨNH VIỄN. ĐỪNG MỞ LẠI.
-// ══════════════════════════════════════════════════════════════════════════════
-// LƯỢT 9 bật khoá pool bằng CỜ THỬ NGHIỆM (TORREADER_POOL_LOCK=1 / --pool-lock) và
+// ══════════════════════════════════════════════════════════════════════════════// LƯỢT 9 bật khoá pool bằng CỜ THỬ NGHIỆM (TORREADER_POOL_LOCK=1 / --pool-lock) và
 // chỉ giảm crash 5/10 → 3/10, nên LƯỢT 10 đi tìm thành phần khác. NHƯNG CEO đã dựng
 // được pdfium 7906 tự build ASan + TSan (crash_dump_evidence_0927/) và đo được:
 //

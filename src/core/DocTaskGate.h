@@ -146,6 +146,14 @@ inline void cancelAll(FPDF_DOCUMENT doc) {
     if (auto f = flagOf(doc)) f->store(true, std::memory_order_release);
 }
 
+// Xem cờ huỷ mà KHÔNG tạo cờ mới (cờ bị forget() khi doc đóng).
+inline bool isCancelled(FPDF_DOCUMENT doc) {
+    if (!doc) return false;
+    QMutexLocker lk(&reg().m);
+    auto it = reg().flags.constFind(doc);
+    return it != reg().flags.cend() && it.value()->load(std::memory_order_acquire);
+}
+
 // (b) Chờ có trần mọi việc nền của doc. KHÔNG giữ s_pdfiumMutex.
 //     trả false = quá trần, còn `*out` việc chưa xong (khi đó KHÔNG được đóng doc).
 inline bool waitIdle(FPDF_DOCUMENT doc, int ms, int* out = nullptr, qint64* outMs = nullptr) {

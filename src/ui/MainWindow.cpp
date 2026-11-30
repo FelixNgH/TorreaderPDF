@@ -1,26 +1,119 @@
+#include <QPainter>
+#include <QRadialGradient>
 #include "MainWindow.h"
+#include "core/BonUiTiming.h"
+#include "annotations/MarqueeSelect.h"
+#include <QTimer>
+#include <QOpenGLWidget>
+#include <memory>
+#include <vector>
+#include <functional>
+#include "core/EarlyOpen.h"
+#include <QTabBar>
+#include <QTabWidget>
+
+namespace {
+// Luna U1: thanh tien trinh mong chay lien tuc (CPU, khong qua GL) — hien ngay luc bam mo tep,
+// tat khi trang dau hien (finishPageDisplay) hoac sau 60 s (an toan khi mo loi).
+class OpenBusyBar : public QWidget {
+public:
+    explicit OpenBusyBar(QWidget* parent) : QWidget(parent) {
+        setFixedHeight(3);
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setAccessibleName(QStringLiteral("Opening document"));
+        m_tick.setInterval(33);
+        QObject::connect(&m_tick, &QTimer::timeout, this, [this] { m_ph += 0.025; if (m_ph > 1.0) m_ph -= 1.0; update(); });
+        m_guard.setSingleShot(true);
+        m_guard.setInterval(60000);
+        QObject::connect(&m_guard, &QTimer::timeout, this, [this] { stop(); });
+        hide();
+    }
+    void start() { m_ph = 0.0; m_tick.start(); m_guard.start(); show(); raise(); }
+    void stop() { m_tick.stop(); m_guard.stop(); hide(); }
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        QColor ac = palette().color(QPalette::Highlight);
+        QColor track = ac; track.setAlpha(40);
+        p.fillRect(rect(), track);
+        const int w = width(), seg = qMax(80, w / 5);
+        const int x = int((w + seg) * m_ph) - seg;
+        p.fillRect(QRect(x, 0, seg, height()), ac);
+    }
+private:
+    QTimer m_tick, m_guard;
+    double m_ph = 0.0;
+};
+}  // namespace
+
+void MainWindow::setOpenBusy(bool on) {
+    auto* bar = static_cast<OpenBusyBar*>(m_openBusy);
+    QWidget* host = m_docTabs ? m_docTabs->parentWidget() : nullptr;   // ContinuousView la con cua m_docTabs va phu len moi widget anh em => bar phai o cap cha
+    if (!bar) { if (!on || !host) return; bar = new OpenBusyBar(host); m_openBusy = bar; }
+    if (!on) { qDebug().noquote() << "[openbusy] TAT t_ms=" << EarlyOpen::sinceProcessStartMs(); bar->stop(); return; }
+    placeOpenBusy();
+    bar->start();
+    bar->repaint();   // ve ngay (openFile con chay dong bo ~100 ms truoc khi tro lai vong lap su kien)
+    qDebug().noquote() << "[openbusy] BAT t_ms=" << EarlyOpen::sinceProcessStartMs();
+}
+
+void MainWindow::placeOpenBusy() {
+    if (!m_openBusy || !m_docTabs || !m_docTabs->parentWidget()) return;
+    const QPoint o = m_docTabs->mapTo(m_docTabs->parentWidget(), QPoint(0, m_docTabs->tabBar()->height()));
+    m_openBusy->setGeometry(o.x(), o.y(), m_docTabs->width(), 3);
+}
+#include "core/EarlyOpen.h"
+#include "core/ShellThumb.h"
 #include "../core/PdfiumLock.h"
 #include "ThemeTokens.h"
+#include "BrandTheme.h"
 #include <QDebug>
 #include "PdfView.h"
+#include "WelcomePage.h"
 #include "PdfGpuView.h"
 #include "ThumbnailPanel.h"
 #include "ContinuousView.h"
 #include "FindBar.h"
+#include "ToastChip.h"
 #include "OcrPanel.h"
 #include "MergeDialog.h"
+#include "ToolCatalog.h"
+#include "ToolRunDialog.h"
+#include "PrinterDialog.h"
+#include "CompareDialog.h"
+#include "CrossCheckDialog.h"
+#include "../core/CrossCheckProject.h"
+#include "InfoDialog.h"
+#include "ConvertDialogs.h"
+#include "AttachDialog.h"
+#include "T3Dialogs.h"
+#include "core/SpoolWatcher.h"
+#include "core/VirtualPrinter.h"
 #include "SignDialog.h"
 #include "AboutDialog.h"
+#include "FeedbackDialog.h"     // TR-A1
+#include <QProgressDialog>
+#include "ToolbarIcons.h"       // TR-AI1 — icon "ai"
+#include <QStackedWidget>
+#include <QJsonDocument>
+#include <QStandardPaths>
+#include <QUuid>
+#include <QDir>
 #include "core/OcrEngine.h"
 #include "core/OcrTextLayer.h"
 #include "core/PdfiumLock.h"
 #include "core/DocTaskGate.h"
+#include "core/SheetCatalogText.h"
+#include "core/AppVersion.h"           // TR-BETA1 — TR_DISPLAY_VERSION cho tiêu đề cửa sổ
 #include "core/Bisect.h"
 #include "core/FastExit.h"
 #include "PrintDialog.h"
 #include "core/PdfDocument.h"
 #include "core/PdfRenderer.h"
 #include "core/PdfEditor.h"
+#include "PageOrderUtil.h"          // TR-TH1: pure page-order algebra
+#include "core/PageOrderPdf.h"      // TR-TH1: one PDFium reorder implementation
+#include <QDateTime>                // TR-TH1: unique temp path per transaction
 #include "core/TextSearch.h"
 #include "core/VectorLayer.h"
 #include "core/ForeignAnnotLayer.h"
@@ -28,6 +121,13 @@
 #include "core/PdfCoords.h"
 #include "core/PdfLinks.h"
 #include "core/PageCache.h"
+#include "core/ExtFeatures.h"
+#include <QSaveFile>
+#include <QJsonDocument>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QBuffer>
+#include <QHostAddress>
 #include "core/VectorCacheFile.h"
 #include "annotations/AnnotationManager.h"
 #include "core/GoogleAuth.h"
@@ -37,6 +137,7 @@
 #include "core/UpdateChecker.h"
 #include "GateDialog.h"
 #include "UiProbe.h"
+#include "CommandRegistry.h"
 
 #include <fpdf_text.h>
 #include <fpdf_doc.h>
@@ -49,11 +150,11 @@
 #include <algorithm>
 #include <vector>
 #include <QList>
-#include <functional>
 
 extern QMutex s_pdfiumMutex;
 
 #include <QApplication>
+#include <QGraphicsDropShadowEffect>
 #include <QSplitter>
 #include <QFutureWatcher>
 #include <QtConcurrent>
@@ -63,6 +164,12 @@ extern QMutex s_pdfiumMutex;
 #include <QActionGroup>
 
 #include <QStatusBar>
+#include <QSettings>
+#include <QStandardPaths>
+#include "DialogDir.h"
+#include "WinOpenDialog.h"
+#include <QIntValidator>
+#include <QSignalBlocker>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QDragEnterEvent>
@@ -74,14 +181,23 @@ extern QMutex s_pdfiumMutex;
 #include <QElapsedTimer>
 #include <QPixmap>
 #include <QColorDialog>
+#include <QComboBox>
 #include <QInputDialog>
 #include <QMenu>
 #include <QMenuBar>
+#include <QOffscreenSurface>
+#include <QOpenGLContext>
+#include <QOpenGLFramebufferObject>
+#include <QOpenGLFunctions>
 #include <QMessageBox>
 #include <QFile>
+#ifndef Q_OS_WIN
+#include <malloc.h>
+#endif
 #include <QPair>
 #include <QTabBar>
 #include <QShortcut>
+#include <QInputDialog>
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <QDir>
@@ -101,6 +217,7 @@ extern QMutex s_pdfiumMutex;
 #include <QSpinBox>
 #include <QCheckBox>
 #include <QDialogButtonBox>
+#include <QTextEdit>
 #include <QPlainTextEdit>   // 0927 L6: probeEditAnnotViaGui tim QPlainTextEdit trong hop
 #include <QPushButton>
 #include <QCoreApplication>
@@ -114,7 +231,27 @@ extern QMutex s_pdfiumMutex;
 #ifdef Q_OS_WIN
 #include <windows.h>   // 🔴 LƯỢT 28 (Thử A): GetProcessHeaps/HeapCompact
 #include <heapapi.h>
+#include <psapi.h>
+#include <tlhelp32.h>
+
 #endif
+
+namespace {
+// Nhan goi y thanh Comment: ve chu bi cat "…" khi hep thay vi ep thanh cong cu tran.
+class ElidedHintLabel : public QLabel {
+public:
+    using QLabel::QLabel;
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        const QRect r = contentsRect().adjusted(0, 0, -8, 0);   // = padding-right cua QSS
+        if (r.width() < 90) return;   // chi con vai chu "P…" thi bo han
+        p.setPen(palette().color(QPalette::WindowText));
+        p.setFont(font());
+        p.drawText(r, int(alignment()), fontMetrics().elidedText(text(), Qt::ElideRight, r.width()));
+    }
+};
+}
 
 namespace {
 struct MarkupDebugWriter {
@@ -160,8 +297,13 @@ static QString makeTmpPath(const QString& pdfPath) {
 bool removeWorkingCopy(const QString& path) {
     if (path.isEmpty()) return false;
     QFileInfo fi(path);
-    const QString tmpDir = QDir::temp().absolutePath();
-    const bool inTmp  = fi.absoluteFilePath().startsWith(tmpDir + "/", Qt::CaseInsensitive);
+    const QString tmpDir = QDir::cleanPath(QDir::temp().absolutePath());
+#ifdef Q_OS_WIN
+    const auto pathCase = Qt::CaseInsensitive;
+#else
+    const auto pathCase = Qt::CaseSensitive;
+#endif
+    const bool inTmp = QDir::cleanPath(fi.absolutePath()).compare(tmpDir, pathCase) == 0;
     const bool isTort = (fi.suffix().compare("tortmp", Qt::CaseInsensitive) == 0);
     if (!inTmp || !isTort) {
         qWarning() << "[safety] TU CHOI xoa file khong phai ban nhap:" << path;
@@ -221,128 +363,120 @@ bool replaceFileAtomically(const QString& srcTmp, const QString& dest, QString* 
     return true;
 }
 
-// ── Theme stylesheets ────────────────────────────────────────────────────────
+// ── Constructor / Destructor ─────────────────────────────────────────────────
 
-// Dung CHUNG mot khuon QSS cho ca 2 theme; mau lay tu bang token.
-// Phong cach High Contrast: ranh gioi do vien 1px (token border) tao ra,
-// hover = DOI MAU VIEN sang token focus, KHONG to nen, KHONG doi do day.
-// Moi thanh phan luon co san vien 1px nen hover khong gay xo lech boc cuc.
-static QString buildQss(const ThemeTokens& t) {
-    // Dung ten thay cho so de trach loi so sot (xem %6 bi thieu truoc day).
-    QString qss = QStringLiteral(R"(
-QMainWindow, QWidget                    { background:@bg@; color:@fg@; }
-QSplitter::handle:horizontal               { background:@border@; width:1px; }
-QSplitter::handle:vertical                 { background:@border@; height:1px; }
-QToolBar                                { background:@bgAlt@; border-bottom:1px solid @border@; spacing:2px; padding:2px 8px; }
-QToolBar::separator                     { background:@border@; width:1px; margin:4px 3px; }
-QToolButton                             { color:@fg@; padding:2px 6px; border:1px solid transparent; background:transparent; }
-QToolButton:hover                       { border:1px dashed @focus@; background:@hoverBg@; }
-QToolButton:checked                     { background:@selBg@; color:@selFg@; border:1px solid @focus@; }
-QToolButton:pressed                     { background:@selBg@; color:@selFg@; border:1px solid @focus@; }
-QToolButton:focus                       { border:1px dotted @focus@; }
-QTabWidget::pane                        { border:none; border-top:1px solid @border@; }
-QTabBar                                 { background:transparent; }
-QTabBar::tab                            { background:@bgAlt@; color:@fgDim@; padding:5px 14px; min-width:80px; border:1px solid transparent; border-bottom:1px solid @border@; margin-right:2px; margin-top:1px; }
-QTabBar::tab:selected                   { background:@selBg@; color:@selFg@; border:1px solid @focus@; border-bottom:1px solid @border@; }
-QTabBar::tab:hover:!selected            { border:1px dashed @focus@; border-bottom:1px solid @border@; background:@hoverBg@; }
-QTabBar::tab:focus                      { border:1px dotted @focus@; border-bottom:1px solid @border@; }
-QTabBar QToolButton                     { background:transparent; color:@fg@; border:1px solid transparent; min-width:20px; font-weight:bold; }
-QTabBar QToolButton:hover               { border:1px dashed @focus@; background:@hoverBg@; }
-QPushButton#sidebarTab                  { background:@bgAlt@; color:@fgDim@; border:1px solid transparent; border-bottom:1px solid @border@; border-right:1px solid @border@; border-radius:0; padding:3px 2px; font-size:11px; }
-QPushButton#sidebarTab:checked          { background:@selBg@; color:@selFg@; border:1px solid @focus@; border-bottom:1px solid @border@; }
-QPushButton#sidebarTab:hover:!checked   { border:1px dashed @focus@; border-bottom:1px solid @border@; background:@bgAlt@; }
-QWidget#sidebarTabGrid                  { background:@bgAlt@; }
-QFrame#sidebarSep                       { color:@border@; }
-QStatusBar                              { background:@bgAlt@; color:@fgDim@; border-top:1px solid @border@; }
-QListWidget, QTreeWidget                { background:@bg@; color:@fg@; border:1px solid @border@; outline:none; }
-QListWidget::item, QTreeWidget::item    { border:1px solid transparent; padding:1px 2px; }
-QListWidget::item:hover,
-QTreeWidget::item:hover                 { border:1px dashed @focus@; background:@hoverBg@; }
-QListWidget::item:selected,
-QTreeWidget::item:selected              { background:@selBg@; color:@selFg@; border:1px solid @focus@; }
-QScrollBar:vertical                     { background:@bgAlt@; width:10px; }
-QScrollBar:horizontal                   { background:@bgAlt@; height:10px; }
-QScrollBar::handle:vertical,
-QScrollBar::handle:horizontal           { background:@sliderBg@; min-height:20px; min-width:20px; }
-QScrollBar::handle:vertical:hover,
-QScrollBar::handle:horizontal:hover     { background:@sliderHover@; }
-QScrollBar::handle:vertical:pressed,
-QScrollBar::handle:horizontal:pressed   { background:@sliderActive@; }
-QScrollBar::add-line:vertical,
-QScrollBar::sub-line:vertical           { height:0; }
-QScrollBar::add-line:horizontal,
-QScrollBar::sub-line:horizontal         { width:0; }
-QWidget#contCorner                      { background:@bgAlt@; }
-QFrame#ocrBar                           { background:@bgAlt@; color:@fg@; border:1px solid @border@; }
-QFrame#ocrBar QLabel                    { background:transparent; color:@fg@; }
-QFrame#ocrBar QPushButton#ocrAction     { background:@bgAlt@; color:@fg@; border:1px solid @border@; padding:2px 10px; }
-QFrame#ocrBar QPushButton#ocrAction:hover { border:1px solid @focus@; }
-QFrame#ocrBar QPushButton#ocrClose      { background:transparent; color:@fg@; border:1px solid transparent; padding:0px; font-size:14px; font-weight:bold; }
-QFrame#ocrBar QPushButton#ocrClose:hover { border:1px dashed @focus@; }
-QMenu                                   { background:@bgAlt@; color:@fg@; border:1px solid @border@; }
-QMenu::item                             { padding:3px 18px; border:1px solid transparent; }
-QMenu::item:hover                       { border:1px dashed @focus@; background:@hoverBg@; }
-QMenu::item:selected                    { background:@selBg@; color:@selFg@; border:1px solid @focus@; }
-QMenu::separator                        { background:@border@; height:1px; margin:2px 0; }
-QDialog, QMessageBox                    { background:@bgAlt@; color:@fg@; border:1px solid @border@; }
-QPushButton                             { background:@bgAlt@; color:@fg@; border:1px solid transparent; padding:4px 14px; }
-QPushButton:hover                       { border:1px dashed @focus@; background:@hoverBg@; }
-QPushButton:pressed                     { background:@selBg@; color:@selFg@; border:1px solid @focus@; }
-QPushButton:default                     { border:1px solid @focus@; }
-QPushButton:focus                       { border:1px dotted @focus@; }
-QTextEdit, QLineEdit                    { background:@bg@; color:@fg@; border:1px solid @border@; padding:3px 6px; }
-QTextEdit:focus, QLineEdit:focus        { border:1px solid @focus@; }
-QComboBox                               { background:@bg@; color:@fg@; border:1px solid @border@; padding:3px 6px; }
-QComboBox:focus                         { border:1px solid @focus@; }
-QComboBox::drop-down                    { border-left:1px solid @border@; width:20px; }
-QLabel                                  { background:transparent; }
-)");
-    qss.replace(QLatin1String("@bg@"),      QLatin1String(t.bg));
-    qss.replace(QLatin1String("@bgAlt@"),   QLatin1String(t.bgAlt));
-    qss.replace(QLatin1String("@fg@"),      QLatin1String(t.fg));
-    qss.replace(QLatin1String("@fgDim@"),   QLatin1String(t.fgDim));
-    qss.replace(QLatin1String("@border@"),  QLatin1String(t.border));
-    qss.replace(QLatin1String("@accent@"),  QLatin1String(t.accent));
-    qss.replace(QLatin1String("@focus@"),   QLatin1String(t.focus));
-    qss.replace(QLatin1String("@selBg@"),   QLatin1String(t.selBg));
-    qss.replace(QLatin1String("@selFg@"),   QLatin1String(t.selFg));
-    qss.replace(QLatin1String("@warnBg@"),  QLatin1String(t.warnBg));
-    qss.replace(QLatin1String("@hoverBg@"), QLatin1String(t.hoverBg));
-    qss.replace(QLatin1String("@sliderBg@"),       QLatin1String(t.sliderBg));
-    qss.replace(QLatin1String("@sliderHover@"),    QLatin1String(t.sliderHover));
-    qss.replace(QLatin1String("@sliderActive@"),   QLatin1String(t.sliderActive));
-    return qss;
+// Ctrl+A / Ctrl+C la ApplicationShortcut: khi focus dang o o nhap chu (popup Comments, o trang, ...)
+// phai tac dong len o do, khong duoc chon/copy chu PDF phia sau. true = da xu ly.
+static bool textInputEdit(bool selectAll) {
+    QWidget* fw = QApplication::focusWidget();
+    if (auto* le = qobject_cast<QLineEdit*>(fw)) { selectAll ? le->selectAll() : le->copy(); return true; }
+    if (auto* pe = qobject_cast<QPlainTextEdit*>(fw)) { selectAll ? pe->selectAll() : pe->copy(); return true; }
+    if (auto* te = qobject_cast<QTextEdit*>(fw)) { selectAll ? te->selectAll() : te->copy(); return true; }
+    return false;
 }
 
-// ── Constructor / Destructor ─────────────────────────────────────────────────
+// Bo nho RIENG (commit) cua tien trinh — cung nghia voi "RIENG(commit)" trong cac bai do.
+static qint64 privateBytesNow() {
+#ifdef Q_OS_WIN
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc)))
+        return qint64(pmc.PrivateUsage);
+    return 0;
+#else
+    QFile f(QStringLiteral("/proc/self/status"));
+    if (!f.open(QIODevice::ReadOnly)) return 0;
+    for (const QByteArray& l : f.readAll().split('\n'))
+        if (l.startsWith("RssAnon:")) return l.mid(8).trimmed().split(' ').first().toLongLong() * 1024;
+    return 0;
+#endif
+}
+static qint64 g_privateBaseline = 0;   // RIENG luc cua so vua dung xong, chua mo tai lieu = "app rong"
+
+// 1028 (7.4): hai khoan RIENG ngoai heap, DO truc tiep (khong uoc): ngan xep luong da commit (TEB StackBase-StackLimit
+// cua moi luong) va vung ghi duoc cua DLL (VirtualQuery MEM_IMAGE, commit, co quyen ghi). Windows; Linux tra 0.
+static void vmBreakdown(qint64& stacks, qint64& dllData, int& nThreads) {
+    stacks = dllData = 0; nThreads = 0;
+#ifdef Q_OS_WIN
+    struct Tbi { LONG st; PVOID teb; PVOID pid; PVOID tid; ULONG_PTR aff; LONG pri; LONG bpri; };
+    typedef LONG (NTAPI* NtQit)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    static NtQit nq = reinterpret_cast<NtQit>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread"));
+    HANDLE snap = nq ? CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) : INVALID_HANDLE_VALUE;
+    if (snap != INVALID_HANDLE_VALUE) {
+        THREADENTRY32 te{}; te.dwSize = sizeof(te);
+        const DWORD me = GetCurrentProcessId();
+        for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+            if (te.th32OwnerProcessID != me) continue;
+            ++nThreads;
+            HANDLE h = OpenThread(THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+            if (!h) continue;
+            Tbi ti{};
+            if (nq(h, 0, &ti, sizeof(ti), nullptr) == 0 && ti.teb) {
+                const NT_TIB* tib = static_cast<const NT_TIB*>(ti.teb);   // dau TEB = NT_TIB, cung tien trinh nen doc truc tiep duoc
+                const char* base = static_cast<const char*>(tib->StackBase);
+                const char* lim  = static_cast<const char*>(tib->StackLimit);
+                if (base > lim) stacks += qint64(base - lim);
+            }
+            CloseHandle(h);
+        }
+        CloseHandle(snap);
+    }
+    MEMORY_BASIC_INFORMATION mbi;
+    for (const char* a = nullptr; VirtualQuery(a, &mbi, sizeof(mbi)) == sizeof(mbi); a = static_cast<const char*>(mbi.BaseAddress) + mbi.RegionSize) {
+        if (mbi.State == MEM_COMMIT && mbi.Type == MEM_IMAGE
+            && (mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
+            dllData += qint64(mbi.RegionSize);
+        if (static_cast<const char*>(mbi.BaseAddress) + mbi.RegionSize <= a) break;
+    }
+#endif
+}
+static qint64 g_stacksBaseline = 0, g_dllDataBaseline = 0;
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     m_editor     = std::make_unique<PdfEditor>(this);
     m_textSearch = new TextSearch(this);
 
-    menuBar()->hide();
+    // Chan doan RAM (M10): TORREADER_MEMLOG=<giay> => ghi bang ke kho anh moi N giay vao nhat ky de biet kho nao tang dan. Tat mac dinh.
+    if (const int memSec = qEnvironmentVariableIntValue("TORREADER_MEMLOG"); memSec > 0) {
+        auto* tm = new QTimer(this);
+        connect(tm, &QTimer::timeout, this, [this] {
+            qDebug().noquote() << "[memlog] RIENG=" << (privateBytesNow() >> 20) << "MB\n" << probeMemBreakdown();
+        });
+        tm->start(memSec * 1000);
+    }
+
     setupActionBar();
-    new QShortcut(QKeySequence(Qt::Key_Delete), this, [this]{
+    setupCommentBar();
+    auto* scDelete = new QAction(QStringLiteral("Delete"), this);
+    scDelete->setShortcut(QKeySequence(Qt::Key_Delete));
+    addAction(scDelete);
+    connect(scDelete, &QAction::triggered, this, [this]{
         // LUOT 41 (30/09): Continuous chi-xem markup — Delete khong xoa khi
         // dang o Continuous (owner chot 30/09). Single (PdfGpuView) giu nguyen.
         if (probeContinuousVisible()) {
-            statusBar()->showMessage(
-                "Chế độ Continuous chỉ xem — sang Single để sửa markup", 2500);
+            showToast(
+                "Continuous mode is view-only — switch to Single page to edit markups", 2500);
             return;
         }
-        if (m_selPage >= 0 && m_selIdx >= 0) deleteSelectedAnnot(m_selPage, m_selIdx);
+        if (groupActive()) deleteSelectedGroup();
+        else if (m_selPage >= 0 && m_selIdx >= 0) deleteSelectedAnnot(m_selPage, m_selIdx);
     });
+    TrCmd::declare("markup.delete.key", "Delete", "shortcut", "Delete");
+    TrCmd::bindAction(scDelete, "markup.delete.key", "shortcut");
     // Ctrl+C trong che do Select → Copy vung chon vao clipboard (SPEC_TEXTSEL_ADOBE).
     {
         auto* a = new QAction(this);
         a->setShortcutContext(Qt::ApplicationShortcut);
         a->setShortcut(QKeySequence::Copy);
         connect(a, &QAction::triggered, this, [this]{
+            if (textInputEdit(false)) return;
             auto* t = currentTab();
             if (!t || !t->textSel.active) return;
             copyTextSelectionToClipboard();
         });
         addAction(a);
+        a->setText(QStringLiteral("Copy"));
+        TrCmd::declare("edit.copytext", "Copy text", "shortcut", "Ctrl+C");   // giu nguyen dong declare cu
+        TrCmd::bindAction(a, "edit.copytext", "shortcut");
     }
     // Ctrl+A trong che do Select → chon toan bo chu trang hien tai.
     {
@@ -350,18 +484,33 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         a->setShortcutContext(Qt::ApplicationShortcut);
         a->setShortcut(QKeySequence(QKeySequence::SelectAll));
         connect(a, &QAction::triggered, this, [this]{
+            if (textInputEdit(true)) return;
             auto* t = currentTab();
             if (!t || !t->doc || !t->doc->isOpen()) return;
 const int page = (m_fastMode && m_continuousView)
                                   ? m_continuousView->currentPage() : t->currentPage;
-            const TextSelection::PageInfo info = TextSelection::pageFor(t->doc->raw(), page);
-            if (!info.tp) return;
-            int total = 0;
-            { TimedPdfiumLock lock(__FILE__, __LINE__); total = FPDFText_CountChars(info.tp); }
-            if (total > 0)
+            // Trang chua nap = FPDF_LoadPage 250 ms+ (r9 q1 Select All 268 ms tren UI):
+            // nap + dem chu o luong nen, ket qua tra ve UI.
+            FPDF_DOCUMENT d = t->doc->raw();
+            auto* w = new QFutureWatcher<int>(this);
+            connect(w, &QFutureWatcher<int>::finished, this, [this, w, t, page, s = t->serial] {
+                const int total = w->result();
+                w->deleteLater();
+                if (!tabAlive(t, s) || t != currentTab() || total <= 0) return;
                 onTextSelectionChanged(page, 0, page, total - 1);
+            });
+            trdoc::Task task(d, "selectAll");   // token dang ky tren UI: doc khong dong khi task con chay
+            w->setFuture(QtConcurrent::run([d, page, task = std::move(task)] {
+                const TextSelection::PageInfo info = TextSelection::pageFor(d, page);
+                if (!info.tp) return 0;
+                TimedPdfiumLock lock(__FILE__, __LINE__);
+                return FPDFText_CountChars(info.tp);
+            }));
         });
         addAction(a);
+        a->setText(QStringLiteral("Select All"));
+        TrCmd::declare("edit.selectall", "Select all", "shortcut", "Ctrl+A");   // giu nguyen dong declare cu
+        TrCmd::bindAction(a, "edit.selectall", "shortcut");
     }
     // Ctrl+Shift+F12: chup cua so + dump mau ra %TEMP% (SPEC_PROBE_LOG_SNAPSHOT muc 3).
     {
@@ -370,24 +519,22 @@ const int page = (m_fastMode && m_continuousView)
         a->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+F12")));
         connect(a, &QAction::triggered, this, &MainWindow::captureUiSnapshot);
         addAction(a);
+        TrCmd::declare("ui.snapshot", "Capture UI snapshot", "shortcut", "Ctrl+Shift+F12");
+        a->setText(QStringLiteral("Capture UI snapshot"));
+        TrCmd::bindAction(a, "ui.snapshot", "shortcut");
     }
     // ── Find bar shortcuts (application-level, don't let widgets eat them) ──
     { auto* a = new QAction(this); a->setShortcutContext(Qt::ApplicationShortcut);
       a->setShortcut(QKeySequence("Ctrl+F"));
       connect(a, &QAction::triggered, this, [this]{
           if (!m_findBar) return;
-          // Position bar at top-right of the right panel
-          if (auto* p = qobject_cast<QWidget*>(m_findBar->parent())) {
-              int bw = m_findBar->sizeHint().width();
-              int x = qMax(0, p->width() - bw - 8);
-              const int tabH = m_docTabs->tabBar()->height();
-              const int bh   = m_findBar->sizeHint().height();
-              const int y    = qMax(0, (tabH - bh) / 2);
-              m_findBar->move(x, y);
-              m_findBar->resize(bw, m_findBar->sizeHint().height());
-          }
+          placeFindBar();
           m_findBar->showAndFocus();
-      }); addAction(a); }
+      }); addAction(a);
+      a->setText(QStringLiteral("Find..."));
+      TrCmd::declare("search.find", "Find", "shortcut", "Ctrl+F");   // giu nguyen dong declare cu
+      TrCmd::bindAction(a, "search.find", "shortcut");
+    }
     { auto* escAction = new QAction(this); escAction->setShortcutContext(Qt::ApplicationShortcut);
       escAction->setShortcut(QKeySequence(Qt::Key_Escape));
       connect(escAction, &QAction::triggered, this, [this]{
@@ -395,11 +542,18 @@ const int page = (m_fastMode && m_continuousView)
               m_findBar->closeBar();
               return;
           }
+          if (isFullScreen()) {   // Adobe: Esc thoat Full Screen
+              if (auto* fs = findChild<QAction*>(QStringLiteral("cmd.view.fullscreen.menu"))) { fs->setChecked(false); return; }
+          }
           clearTextSelection();
           pushToolToViews(PdfGpuView::ViewTool::Pan, 0);
           if (m_selectTextAct) m_selectTextAct->setChecked(false);
           m_selPage = -1; m_selIdx = -1;
-      }); addAction(escAction); }
+      }); addAction(escAction);
+      TrCmd::declare("edit.esc", "Escape", "shortcut", "Esc");
+      escAction->setText(QStringLiteral("Escape"));
+      TrCmd::bindAction(escAction, "edit.esc", "shortcut");
+    }
     { auto* a = new QAction(this); a->setShortcutContext(Qt::ApplicationShortcut);
       a->setShortcut(QKeySequence(Qt::Key_F3));
       connect(a, &QAction::triggered, this, [this]{
@@ -411,57 +565,76 @@ const int page = (m_fastMode && m_continuousView)
               m_findBar->showAndFocus();
               QMetaObject::invokeMethod(m_findBar, "onReturnPressed", Qt::QueuedConnection);
           }
-      }); addAction(a); }
+      }); addAction(a);
+      a->setText(QStringLiteral("Find Next"));
+      TrCmd::declare("search.findnext", "Find next", "shortcut", "F3");   // giu nguyen dong declare cu
+      TrCmd::bindAction(a, "search.findnext", "shortcut");
+    }
     { auto* a = new QAction(this); a->setShortcutContext(Qt::ApplicationShortcut);
       a->setShortcuts({QKeySequence("Shift+F3"), QKeySequence("Ctrl+Shift+F3")});
       connect(a, &QAction::triggered, this, [this]{
           if (m_findBar && m_findBar->isVisible())
               QMetaObject::invokeMethod(m_findBar, "onPrev", Qt::QueuedConnection);
-      }); addAction(a); }
+      }); addAction(a);
+      a->setText(QStringLiteral("Find Previous"));
+      TrCmd::declare("search.findprev", "Find previous", "shortcut", "Shift+F3");   // giu nguyen dong declare cu
+      TrCmd::bindAction(a, "search.findprev", "shortcut");
+    }
 
-    new QShortcut(QKeySequence(Qt::Key_PageDown), this, [this]{
+    auto* scPageDown = new QShortcut(QKeySequence(Qt::Key_PageDown), this, [this]{
         if (auto* t = currentTab()) {
             int n = qMin(t->currentPage + 1, t->doc->pageCount() - 1);
             if (n != t->currentPage) onPageChanged(n);
         }
     });
-    new QShortcut(QKeySequence(Qt::Key_PageUp), this, [this]{
+    TrCmd::declare("nav.next", "Next page", "shortcut", "PageDown");
+    scPageDown->setProperty("cmdId", "nav.next");
+    auto* scPageUp = new QShortcut(QKeySequence(Qt::Key_PageUp), this, [this]{
         if (auto* t = currentTab()) {
             int n = qMax(t->currentPage - 1, 0);
             if (n != t->currentPage) onPageChanged(n);
         }
     });
-    new QShortcut(QKeySequence(Qt::Key_Home), this, [this]{
-        if (auto* t = currentTab()) if (t->currentPage != 0) onPageChanged(0);
-    });
-    new QShortcut(QKeySequence(Qt::Key_End), this, [this]{
-        if (auto* t = currentTab()) {
-            int last = t->doc->pageCount() - 1;
-            if (t->currentPage != last) onPageChanged(last);
-        }
-    });
+    TrCmd::declare("nav.prev", "Previous page", "shortcut", "PageUp");
+    scPageUp->setProperty("cmdId", "nav.prev");
+    // Home/End are bound to the actual navigation actions in setupMenuBar().
+
+    setupMenuBar();
 
     m_splitter = new QSplitter(Qt::Horizontal, this);
+    // LOI_CHU_2510-3: tay cam 5px mac dinh qua mong de nguoc chuot keo co gian
+    // sidebar — nang len 8px (QSS width tren ::handle KHONG doi duoc hinh hoc,
+    // da do: dump van 5px khi QSS ghi 1px). QSS chi lo phan VE.
+    m_splitter->setHandleWidth(8);
 
     m_thumbPanel = new ThumbnailPanel(m_splitter);
+
+    // TR-T1: bấm một tool trong sidebar trái (icon wrench) ⇒ chạy như menu Tools.
+    connect(m_thumbPanel, &ThumbnailPanel::toolsToolActivated, this,
+            [this](const QString& id) { runToolEntry(id); });
 
     // Anh thumbnail cua MOI trang duoc dung lam anh THO cho che do lien tuc:
     // pan/zoom co ngay hinh mo de ve, net dan sau khi khung hinh on dinh.
     connect(m_thumbPanel, &ThumbnailPanel::lowResPageAvailable, this,
-            [this](int pg, const QImage& img) { if (m_continuousView) m_continuousView->setPageLowRes(pg, img); });
+            [this](int pg, const QImage& img) {
+        if (m_continuousView) m_continuousView->setPageLowRes(pg, img);
+        offerPreview(pg, img);
+    });
 
 
-    m_thumbPanel->setMinimumWidth(220);  // 2 tab buttons per row + spacing
+    m_thumbPanel->setMinimumWidth(150);  // rail 40px + noi dung panel
 
     m_docTabs = new QTabWidget;
     m_docTabs->setTabsClosable(true);
     m_docTabs->setMovable(true);
     // documentMode bat khong duoc: Fusion ve them vach trang o vien tab bar
     m_docTabs->setElideMode(Qt::ElideRight);
+    m_docTabs->installEventFilter(this);
     m_docTabs->tabBar()->setAutoHide(false);  // always show tab bar, even with a single file
     addWelcomeTab();
 
     m_continuousView = new ContinuousView;
+    m_continuousView->installEventFilter(this);
 
     // 🔴 SUA 2026-08-31: khoi connect nay TRUOC DAY nam o dong ~415, tuc TRUOC khi
     // m_continuousView duoc tao (dong 431) => Qt bao "connect(ContinuousView, MainWindow):
@@ -476,32 +649,152 @@ const int page = (m_fastMode && m_continuousView)
     });
 
     // Right panel: tab bar always visible; continuous view shown below when active.
+    // B5 (Z4, spec Adobe DC): rightPanel = hang ngang [cot doc | dock Comments phai].
+    // Dock chi mo khi che do Comment bat — them widget BEN TRONG rightPanel nen
+    // khong doi chi so widget cua QSplitter (tranh dung do B1/B4/B6 cua Z2).
     auto* rightPanel = new QWidget(m_splitter);
-    auto* rightLayout = new QVBoxLayout(rightPanel);
+    // LOI_CHU_2510-3: chot minimum nho cho cot giua de tay cam splitter ben phai
+    // co khoi chay keo 2 chieu (min suy ra tu layout cua cac trang tab ~1100px lam
+    // tay cam bi KET: panel Tools bi day ve min 180 va keo khong nhuc).
+    rightPanel->setMinimumWidth(280);
+    // DB-GD v7 (C3b): [cot doc | dock Comments] la QSplitter ngang — keo mep trai dock 220–480 px,
+    // nho do rong (ui/commentsDockWidth), cung tay cam 7px nhu panel Tools.
+    auto* rightRow = new QHBoxLayout(rightPanel);
+    rightRow->setContentsMargins(0, 0, 0, 0);
+    rightRow->setSpacing(0);
+    m_rightSplit = new QSplitter(Qt::Horizontal, rightPanel);
+    m_rightSplit->setObjectName(QStringLiteral("rightSplit"));
+    m_rightSplit->setChildrenCollapsible(false);
+    rightRow->addWidget(m_rightSplit);
+    auto* rightCol = new QWidget(m_rightSplit);
+    auto* rightLayout = new QVBoxLayout(rightCol);
     rightLayout->setContentsMargins(0, 0, 0, 0);
     rightLayout->setSpacing(0);
+    m_commentsDock = new QWidget(m_rightSplit);
+    m_commentsDock->setObjectName(QStringLiteral("commentsDock"));
+    m_commentsDock->setMinimumWidth(220);
+    m_commentsDock->setMaximumWidth(480);
+    m_commentsDockLay = new QVBoxLayout(m_commentsDock);
+    m_commentsDockLay->setContentsMargins(0, 0, 0, 0);
+    m_commentsDockLay->setSpacing(0);
+
+    // Comments keeps the existing dock geometry and its single shared panel.
+    m_dockTabs = new QTabBar(m_commentsDock);
+    m_dockTabs->setObjectName(QStringLiteral("dockTabs"));
+    m_dockTabs->setDrawBase(false);
+    m_dockTabs->setExpanding(false);
+    m_dockTabs->setDocumentMode(true);
+    m_dockTabs->addTab(QStringLiteral("Comments"));
+    m_dockTabs->setStyleSheet(QStringLiteral(
+        "QTabBar#dockTabs { background:%1; border-bottom:1px solid %2; }"
+        "QTabBar#dockTabs::tab { padding:4px 12px; font-size:9pt; color:%3; }"
+        "QTabBar#dockTabs::tab:selected { color:%4; font-weight:600;"
+        "  border-bottom:2px solid %4; }")
+        .arg(BrandTheme::qssColor(BrandTheme::tokens().bgAlt),
+             BrandTheme::qssColor(BrandTheme::tokens().border),
+             BrandTheme::qssColor(BrandTheme::tokens().fgDim),
+             BrandTheme::qssColor(BrandTheme::tokens().accent)));
+    m_commentsDockLay->addWidget(m_dockTabs);
+
+    m_dockStack = new QStackedWidget(m_commentsDock);
+    m_dockStack->setObjectName(QStringLiteral("dockStack"));
+    m_commentsHost = new QWidget(m_dockStack);
+    m_commentsHostLay = new QVBoxLayout(m_commentsHost);
+    m_commentsHostLay->setContentsMargins(0, 0, 0, 0);
+    m_commentsHostLay->setSpacing(0);
+    m_dockStack->addWidget(m_commentsHost);
+    m_commentsDockLay->addWidget(m_dockStack, 1);
+    m_rightSplit->setStretchFactor(0, 1);
+    m_rightSplit->setStretchFactor(1, 0);
+    m_rightSplit->setCollapsible(0, false);
+    m_rightSplit->setCollapsible(1, false);
+    connect(m_rightSplit, &QSplitter::splitterMoved, this, [this](int, int) {
+        const QList<int> sz = m_rightSplit->sizes();
+        if (sz.size() == 2 && m_commentsDock->isVisible() && sz[1] >= 220) {
+            QSettings().setValue(QStringLiteral("ui/commentsDockWidth"), sz[1]);
+            QSettings().sync();
+        }
+    });
+    m_commentsDock->hide();
     rightLayout->addWidget(m_docTabs);
+    if (m_commentBar) rightLayout->addWidget(m_commentBar);
     rightLayout->addWidget(m_continuousView);
     m_continuousView->hide();
 
-    m_splitter->setSizes({180, 820});
+    {
+        const int savedW = QSettings().value(QStringLiteral("ui/leftPanelWidth"), 280).toInt();
+        const int leftW = qBound(150, savedW, 600);
+        m_splitter->setSizes({leftW, qMax(400, 1000 - leftW)});
+    }
     m_splitter->setStretchFactor(0, 0);
     m_splitter->setStretchFactor(1, 1);
+    connect(m_splitter, &QSplitter::splitterMoved, this, [this](int, int) {
+        const QList<int> s = m_splitter->sizes();
+        if (s.isEmpty()) return;
+        if (s.first() >= 150)
+            QSettings().setValue(QStringLiteral("ui/leftPanelWidth"), s.first());
+    });
+
+    m_splitter->setCollapsible(0, false);
+    m_splitter->setCollapsible(1, false);
+
+    if (!QSettings().value(QStringLiteral("ui/navPaneOpen"), true).toBool()) {
+        if (m_thumbPanel) m_thumbPanel->hide();
+        for (const QPointer<QObject>& p : TrCmd::targetsOf(QStringLiteral("view.navpane"))) {
+            if (auto* a = qobject_cast<QAction*>(p.data())) {
+                QSignalBlocker blocker(a);
+                a->setChecked(false);
+            }
+        }
+    }
+
     setCentralWidget(m_splitter);
 
-    // ── Find bar (floating over right panel) ─────────────────────────
-    m_findBar = new FindBar(rightPanel);
+    // ── Find bar (floating over reading column) ─────────────────────
+    m_findBar = new FindBar(rightCol);
     m_findBar->hide();
     // Reposition FindBar on parent resize
-    rightPanel->installEventFilter(this);
+    rightCol->installEventFilter(this);
 
+    // ── Toast chip (Spec DC-B3: thong bao thoáng, góc dưới-trái, tự ẩn) ──
+    m_toast = new ToastChip(rightCol);
+    m_toast->hide();
+
+    // B5 (Z4, vong 16): moi lan DOI TAB (Home/Tools/tep) phai tinh lai thanh Comment
+    // + dock phai. Truoc day placeCommentBar chi duoc goi gian tiep qua
+    // updatePageIndicator (khong chay khi tab Home/Tools hien hanh) nen bar de ke
+    // vi tri cu (roi xuong day khi docTabs keo dai o trang Home). QueuedConnection
+    // de chay SAU khi onTabChanged ap dung xong bo cuc tab.
+    connect(m_docTabs, &QTabWidget::currentChanged, this, [this](int) { placeCommentBar(); },
+            Qt::QueuedConnection);
     connect(m_docTabs, &QTabWidget::currentChanged,    this, &MainWindow::onTabChanged);
     connect(m_docTabs, &QTabWidget::tabCloseRequested, this, &MainWindow::onTabClose);
+    updateWelcomeChrome();
     connect(m_thumbPanel, &ThumbnailPanel::requestComments, this, &MainWindow::onCommentsRequested);
+    // C1b: rail Comments dong/mo dock phai khi Comment Toolbar dang bat.
+    connect(m_thumbPanel, &ThumbnailPanel::commentsDockToggleRequested, this, [this] {
+        if (!m_commentsDock || !m_commentToggleAct) return;
+        auto* t = currentTab();
+        if (m_commentsDock->isVisible()) {
+            setCommentsDockOpen(false);
+            m_thumbPanel->syncRailCommentsDock(false);
+        } else if (t && t->doc && t->doc->isOpen() && m_commentToggleAct->isChecked()) {
+            setCommentsDockOpen(true);
+            m_thumbPanel->syncRailCommentsDock(true);
+        } else {
+            m_thumbPanel->syncRailCommentsDock(false);
+        }
+    });
     connect(m_thumbPanel, &ThumbnailPanel::pageClicked,
             this, &MainWindow::onPageChanged);
     connect(m_thumbPanel, &ThumbnailPanel::pageContextMenu,
             this, &MainWindow::showThumbnailContextMenu);
+    // B6 (SPEC_DC): nut ⋯ cua panel Page Thumbnails -> menu thao tac trang hien co
+    connect(m_thumbPanel, &ThumbnailPanel::pageMenuRequested, this, [this] {
+        auto* t = currentTab();
+        if (!t || !t->doc || !t->doc->isOpen()) return;
+        showThumbnailContextMenu(t->currentPage, QCursor::pos());
+    });
     connect(m_thumbPanel, &ThumbnailPanel::annotToolSelected, this, [this](int id){
         // Dong bo 2 chieu (SPEC_FIX_PICK_TOOL): bam tool khac Select (id != 10)
         // thi tat nut toolbar Select; bam Select o sidebar thi nut toolbar sang.
@@ -561,7 +854,9 @@ const int page = (m_fastMode && m_continuousView)
         m_annotStyle.opacity     = 1.0f;
         QColor fc = color;
         fc.setAlpha(qBound(0, qRound(255.0 * fillOpacityPct / 100.0), 255));
-        m_annotStyle.fillColor = fill ? fc : QColor(Qt::transparent);
+        m_annotStyle.fillColor = fill ? fc : QColor(Qt::transparent);  // bb-ok: mau du lieu chu thich
+        // vong 42: thanh Comment inline soi theo khoi "Markup style" (1 nguon chan ly)
+        syncCommentInlineFromPanel();
     });
 
     // Text search — shared state between FindBar and SearchPanel
@@ -655,6 +950,12 @@ const int page = (m_fastMode && m_continuousView)
     });
 
     // FindBar connections
+    // Vong 16 (Z4): moi lan MOI thanh tim (Ctrl+F / kính lúp) phai dat lai vi tri +
+    // be rong — truoc day chi Resize cua cot doc moi goi placeFindBar nen bar co
+    // the hien o vi tri/du rong cu.
+    connect(m_findBar, &FindBar::findBarOpened, this, [this] { placeFindBar(); });
+    // Vong 16 (Z4): bo dem "n / N" hien/an lam doi be rong noi dung — tinh lai.
+    connect(m_findBar, &FindBar::layoutChanged, this, [this] { placeFindBar(); });
     connect(m_findBar, &FindBar::searchRequested,
             this, [this](const QString& query, Qt::CaseSensitivity cs, bool matchDiacritics) {
         auto* t = currentTab();
@@ -692,7 +993,7 @@ const int page = (m_fastMode && m_continuousView)
         int prevIdx = t->searchCurrentIdx;
         t->searchCurrentIdx = (t->searchCurrentIdx + 1) % t->searchResults.size();
         if (prevIdx > t->searchCurrentIdx)
-            statusBar()->showMessage("Reached end of document, continued from top", 3000);
+            showToast("Reached end of document, continued from top", 3000);
         const auto& r = t->searchResults[t->searchCurrentIdx];
         onPageChanged(r.pageIndex);
         if (m_fastMode && m_continuousView)
@@ -708,7 +1009,7 @@ const int page = (m_fastMode && m_continuousView)
         int prevIdx = t->searchCurrentIdx;
         t->searchCurrentIdx = (t->searchCurrentIdx - 1 + t->searchResults.size()) % t->searchResults.size();
         if (prevIdx < t->searchCurrentIdx)
-            statusBar()->showMessage("Reached beginning of document, continued from end", 3000);
+            showToast("Reached beginning of document, continued from end", 3000);
         const auto& r = t->searchResults[t->searchCurrentIdx];
         onPageChanged(r.pageIndex);
         if (m_fastMode && m_continuousView)
@@ -731,6 +1032,11 @@ const int page = (m_fastMode && m_continuousView)
     });
 
     // Continuous view page/zoom sync
+    // QUICK-SCROLL: cuon do nguoi dung (wheel/keo/phim) khi hang 2 mo → khong khoi phuc cuon cu.
+    connect(m_continuousView->verticalScrollBar(), &QAbstractSlider::actionTriggered, this,
+            [this] { if (m_preBarValid) m_preBarUserScrolled = true; });
+    connect(m_continuousView, &ContinuousView::userPanned, this,
+            [this] { if (m_preBarValid) m_preBarUserScrolled = true; });   // QUICK-PAN: Hand-drag
     connect(m_continuousView, &ContinuousView::pageChanged,
             this, [this](int page) {
         // 🔴 LƯỢT 33b (L): su kien nay cua ContinuousView DUNG — khi o che do Single
@@ -749,8 +1055,8 @@ const int page = (m_fastMode && m_continuousView)
             if (t->renderer) t->renderer->setCurrentPage(page);
             t->fgnDeferred.clear();   // moi lan hien duoc hoan lop bu toi da 1 lan
             m_thumbPanel->setCurrentPage(page);
-            statusBar()->showMessage(
-                QString("Page %1 / %2").arg(page + 1).arg(t->doc->pageCount()), 2000);
+            // Vong 42: "Page n / N" vao o PERMANENT cua status bar (khong con showMessage thoang)
+            updatePageIndicator();   // UI3-01: cuon/keo thanh cuon cap nhat o trang + Prev/Next (giu draft khi dang go)
             refreshAnnotVisuals(t, page);
             schedulePagePrefetch();
         }
@@ -759,8 +1065,10 @@ const int page = (m_fastMode && m_continuousView)
             this, [this](double z) {
         if (auto* t = currentTab()) {
             t->zoom = z;
-            if (m_zoomEdit)
-                m_zoomEdit->setText(QString::number(qRound(z * 100)) + "%");
+            if (m_zoomCombo) {
+                QSignalBlocker zb(m_zoomCombo);
+                m_zoomCombo->setCurrentText(QString::number(qRound(z * 100)) + "%");
+            }
         }
     });
 
@@ -808,7 +1116,7 @@ const int page = (m_fastMode && m_continuousView)
     // ── Link (SPEC_PDF_LINKS): hover hien URI/Page N, click xu ly ──
     connect(m_continuousView, &ContinuousView::linkHovered,
             this, [this](const QString& txt) {
-        statusBar()->showMessage(txt, 4000);
+        showToast(txt, 4000);
     });
     connect(m_continuousView, &ContinuousView::linkActivated,
             this, [this](int page, const PdfLink& link) {
@@ -821,7 +1129,8 @@ const int page = (m_fastMode && m_continuousView)
         auto* t = currentTab();
         if (!t || !t->doc->isOpen() || pageIndices.isEmpty()) return;
         QString out = QFileDialog::getSaveFileName(
-            this, "Extract Pages to New File", {}, "PDF Files (*.pdf)");
+            this, "Extract Pages to New File", dialogStartDir(), "PDF Files (*.pdf)");
+        rememberDialogDir(out);
         if (out.isEmpty()) return;
         if (!out.endsWith(".pdf", Qt::CaseInsensitive)) out += ".pdf";
         QApplication::setOverrideCursor(Qt::WaitCursor);
@@ -842,37 +1151,13 @@ const int page = (m_fastMode && m_continuousView)
         }));
     });
 
-    // Page drag-reorder
+    // TR-TH1 — Pages drag-reorder. Everything (PDFium write, working-copy swap,
+    // current-page tracking, undo entry, overlap guard) lives in
+    // MainWindow::onPagesReordered / MainWindow::commitPageOrder. The old inline
+    // handler mutated currentPage BEFORE knowing whether the write succeeded,
+    // had no undo entry and allowed unlimited overlapping background jobs.
     connect(m_thumbPanel, &ThumbnailPanel::pagesReordered,
-            this, [this](QList<int> newOrder) {
-        auto* t = currentTab();
-        if (!t || !t->doc->isOpen() || newOrder.size() != t->doc->pageCount()) return;
-        QString path = t->doc->filePath();
-        QString tmp  = makeTmpPath(path);
-        int newCurrent = newOrder.indexOf(t->currentPage);
-        if (newCurrent >= 0) t->currentPage = newCurrent;
-        // 🔴🔴 2026-09-01: bao cho bo render biet trang HIEN TAI la trang nao.
-        // Thieu buoc nay thi m_currentPage mai la 0, va MOI anh chat luong day du cua
-        // trang khac 0 deu bi vut o cua cuoi voi "drop reason=notCurrent" — day la ly do
-        // "tao Text o trang 3 khong bao gio hien" (bat duoc trong log cua owner).
-        if (t->renderer && newCurrent >= 0) t->renderer->setCurrentPage(newCurrent);
-        QApplication::setOverrideCursor(Qt::WaitCursor);
-        PdfEditor* editor = m_editor.get();
-        auto* watcher = new QFutureWatcher<bool>(this);
-        connect(watcher, &QFutureWatcher<bool>::finished, this,
-                [this, watcher, t, path, tmp, s = t->serial]() {
-            watcher->deleteLater();
-            QApplication::restoreOverrideCursor();
-            if (!tabAlive(t, s)) return;   // 🔴 L20: tab đóng giữa lúc reorder — đừng chạm reloadTab
-            if (watcher->result())
-                reloadTab(t, path, tmp);
-            else
-                QMessageBox::warning(this, "Reorder Error", m_editor->lastError());
-        });
-        watcher->setFuture(QtConcurrent::run([editor, path, newOrder, tmp]() -> bool {
-            return editor->reorderPages(path, newOrder, tmp);
-        }));
-    });
+            this, &MainWindow::onPagesReordered);
 
     // Bookmark drag-reorder
     connect(m_thumbPanel, &ThumbnailPanel::bookmarksReordered,
@@ -899,26 +1184,76 @@ const int page = (m_fastMode && m_continuousView)
         }));
     });
 
-    setWindowIcon(QIcon(":/icons/TorReader.ico"));
+    // Dung logo thuong hieu (tor.svg) cho ca cua so — About da dung logo nay (DB-01: mot nhan dien)
+    setWindowIcon(QIcon(":/brand/logo/tor.svg"));
     setAcceptDrops(true);
 
     // Start in light mode; TORREADER_FORCE_THEME=dark|light ep theme cho viec
     // nghiem thu bang anh (khong phai bam chuot).
+    BrandTheme::Mode initMode = BrandTheme::Mode::Light;      // MAC DINH SANG khi chay lan dau
+    bool persistInit = true;
     const QByteArray forceTheme = qgetenv("TORREADER_FORCE_THEME");
-    applyTheme(forceTheme == "dark");
-    if (!forceTheme.isEmpty() && m_darkAct)
-        m_darkAct->setChecked(forceTheme == "dark");
+    if (!forceTheme.isEmpty()) { initMode = BrandTheme::modeFromName(QString::fromLatin1(forceTheme)); persistInit = false; }
+    else initMode = BrandTheme::modeFromName(QSettings().value(QStringLiteral("ui/theme"), QStringLiteral("light")).toString());
+    applyThemeMode(initMode, persistInit);
 
-    // Permanent hint bar — shows shortcut hints on the right side of the status bar
-    auto* hintLabel = new QLabel(
-        "Ctrl+Scroll: Zoom  ·  Alt+Drag: Translate  "
-        "·  Scroll: Flip page  ·  Right-click thumbnail: Page options");
-    m_hintLabel = hintLabel;
-    hintLabel->setStyleSheet(QStringLiteral("color:%1; font-size:10px; padding-right:8px;")
-                                 .arg(m_darkMode ? darkHC().fgDim : lightHC().fgDim));
-    statusBar()->addPermanentWidget(hintLabel);
+    // SPEC_PDF_UI_ADOBE §2 status bar: thông báo · trang n/N · kích thước trang · chế độ xem
+    // (vong 42: "Page n / N" la o PERMANENT — lan truoc chi showMessage 2-5,5 s roi mat)
+    auto* pageLbl = new QLabel(QString());
+    m_statusPage = pageLbl;
+    pageLbl->setStyleSheet(QStringLiteral("color:%1; font-size:12px; padding:0 10px;")
+                             .arg(BrandTheme::qssColor(BrandTheme::tokens().fgDim)));
+    auto* paperLbl = new QLabel(QString());
+    m_statusPaper = paperLbl;
+    paperLbl->setStyleSheet(QStringLiteral("color:%1; font-size:12px; padding:0 10px;")
+                             .arg(BrandTheme::qssColor(BrandTheme::tokens().fgDim)));
+    auto* modeLbl = new QLabel(QString());
+    m_statusMode = modeLbl;
+    modeLbl->setStyleSheet(QStringLiteral("color:%1; font-size:12px; padding:0 10px;")
+                           .arg(BrandTheme::qssColor(BrandTheme::tokens().fgDim)));
+    statusBar()->addPermanentWidget(pageLbl);
+    statusBar()->addPermanentWidget(paperLbl);
+    statusBar()->addPermanentWidget(modeLbl);
+    // Spec DC-B3: MAC DINH khong co thanh trang thai co dinh — thong bao qua
+    // toast chip; kich thuoc trang hien o góc duoi-trai khung trang (hover).
+    // Bat lai qua View ▸ Show Status Bar.
+    statusBar()->hide();
+    modeLbl->setText(m_fastMode ? QStringLiteral("View: Fast") : QStringLiteral("View: Quality"));
 
-    statusBar()->showMessage("TorReader PDF  ·  Open a PDF to get started");
+    // B3 (SPEC_DC): bo hang goi y phim o status bar (phim tắt da co trong tooltip
+    // va Help ▸ Keyboard Shortcuts). Status bar an MAC DINH; bat lai bang
+    // View ▸ Show Status Bar. Thong bao thoang di qua chip m_statusChip.
+    statusBar()->setVisible(QSettings().value(QStringLiteral("ui/showStatusBar"), false).toBool());
+    // ⚠️ PHAI la con CUA SO (khong phai centralWidget): centralWidget la QSplitter —
+    // QSplitter tu them moi widget con vao lam PANEL MOI (chip bi day thanh cot
+    // 339px ben phai — loi "panel phai bung 190px khi Ctrl+S", verifier vong 14).
+    m_statusChip = new QLabel(this);
+    m_statusChip->setObjectName(QStringLiteral("statusChip"));
+    m_statusChip->setTextFormat(Qt::PlainText);
+    m_statusChip->setStyleSheet(QStringLiteral(
+        "QLabel#statusChip { background:%1; color:%2; border:1px solid %3; border-radius:12px; padding:3px 14px; font-size:12px; }")
+        .arg(BrandTheme::qssColor(BrandTheme::tokens().bgAlt),
+             BrandTheme::qssColor(BrandTheme::tokens().fg),
+             BrandTheme::qssColor(BrandTheme::tokens().border)));
+    m_statusChip->hide();
+    m_statusChipTimer = new QTimer(this);
+    m_statusChipTimer->setSingleShot(true);
+    connect(m_statusChipTimer, &QTimer::timeout, m_statusChip, &QWidget::hide);
+    connect(statusBar(), &QStatusBar::messageChanged, this, [this](const QString& msg){
+        if (!m_statusChip) return;
+        if (statusBar()->isVisible()) { m_statusChip->hide(); return; }   // bar hien -> thong bao o bar
+        if (msg.isEmpty()) { m_statusChip->hide(); m_statusChipTimer->stop(); return; }
+        m_statusChip->setText(msg);
+        m_statusChip->adjustSize();
+        m_statusChip->move(12, qMax(4, height() - m_statusChip->height() - 12));
+        m_statusChip->show();
+        m_statusChip->raise();
+        m_statusChipTimer->start(4000);
+    });
+    updateWelcomeChrome();
+    statusBar()->setSizeGripEnabled(false);   // DB-01: tay nam he thong lo o goc phai-duoi, lech theme Toi
+
+    showToast("Open a PDF to get started");
 
     // ── Translation feature ───────────────────────────────────────────────────
     m_googleAuth = new GoogleAuth(this);
@@ -931,9 +1266,23 @@ const int page = (m_fastMode && m_continuousView)
     });
     connect(m_translator, &Translator::failed,
             this, [this](const QString& err) {
-        statusBar()->showMessage("Translation failed: " + err, 4000);
+        showToast("Translation failed: " + err, 4000);
     });
 
+    connect(m_continuousView, &ContinuousView::shapeCommitRequested, this,
+            [this](int page, AnnotTool tool, QPointF a, QPointF b) {
+        if (auto* tab = currentTab()) queueMarkup(tab, page, tool, a, b);
+    });
+    connect(m_continuousView, &ContinuousView::freehandCommitRequested, this,
+            [this](int page, const QVector<QPointF>& points) {
+        if (auto* tab = currentTab()) queueMarkup(tab, page, AnnotTool::Freehand, {}, {}, points);
+    });
+    connect(m_continuousView, &ContinuousView::textBoxRequested, this, [this](int page, QRectF rect) {
+        if (auto* tab = currentTab(); tab && tab->view) emit tab->view->textBoxRequested(page, rect);
+    });
+    connect(m_continuousView, &ContinuousView::noteRequested, this, [this](int page, QPointF point) {
+        if (auto* tab = currentTab(); tab && tab->view) emit tab->view->noteRequested(page, point);
+    });
     connect(m_continuousView, &ContinuousView::textRegionSelected,
             this, &MainWindow::onTextRegionSelected);
 
@@ -943,6 +1292,11 @@ const int page = (m_fastMode && m_continuousView)
             this, [this](int page, QPointF pt) {
         if (auto* t = currentTab()) onAnnotPick(t, page, pt);
     });
+    connect(m_continuousView, &ContinuousView::annotationMarqueeRequested,
+            this, [this](int page, QRectF r, int mods) {
+        if (auto* t = currentTab()) onAnnotMarquee(t, page, r, mods);
+    });
+    m_continuousView->setMarkupHitTester([this](int page, const QPointF& pt) { return markupHitAt(currentTab(), page, pt); });
     connect(m_continuousView, &ContinuousView::annotationContextRequested,
             this, [this](int page, QPointF pt, QPoint gpos) {
         if (auto* t = currentTab()) onAnnotContext(t, page, pt, gpos);
@@ -1010,7 +1364,7 @@ const int page = (m_fastMode && m_continuousView)
             if (t == currentTab()) ensureForeignAnnotLayer(t, page);
             return;
         }
-        if (t->visualsCache.contains(page)) {
+        if (t->visualsCache.contains(page) && t->visualsRev.contains(page)) {
             const QList<AnnotVisual> vis = t->visualsCache.value(page);
             m_continuousView->setAnnotVisualsForPage(page, vis);
             if (t == currentTab()) ensureForeignAnnotLayer(t, page);
@@ -1029,6 +1383,7 @@ const int page = (m_fastMode && m_continuousView)
     connect(m_updateChecker, &UpdateChecker::updateAvailable,
             this, [this](const QString& ver, const QString& title,
                          const QString& body, bool blocking) {
+        m_manualUpdateCheck = false;
         qDebug().noquote()
             << "[gate] local=" << FELIXPDF_VERSION
             << "remote=" << ver
@@ -1040,16 +1395,48 @@ const int page = (m_fastMode && m_continuousView)
     connect(m_updateChecker, &UpdateChecker::checkFailed,
             this, [this](const QString& reason) {
         qDebug().noquote() << "[gate] check failed — fail-open, app continues:" << reason;
+        if (m_manualUpdateCheck) {
+            m_manualUpdateCheck = false;
+            QMessageBox::warning(this, QStringLiteral("Check for Updates"), QStringLiteral("Could not check for updates right now.\n") + reason);
+        }
     });
     connect(m_updateChecker, &UpdateChecker::upToDate,
-            this, []() {
+            this, [this]() {
         qDebug().noquote() << "[gate] up to date — no dialog";
+        if (m_manualUpdateCheck) {
+            m_manualUpdateCheck = false;
+            QMessageBox::information(this, QStringLiteral("Check for Updates"), QStringLiteral("You are using the latest version of TorReader PDF."));
+        }
     });
     QTimer::singleShot(0, this, [this]() { m_updateChecker->checkForUpdates(); });
 #else
     m_updateChecker = nullptr;
     qDebug().noquote() << "[gate] store build — update check disabled";
 #endif
+    // 🔴🔴 TR-AG4 (08/11/2026) — WARM-UP MÁY IN KHÔNG ĐƯỢC RƠI VÀO CỬA SỔ MỞ TÀI LIỆU.
+    // Bản cũ: `singleShot(4000, …)` ⇒ đúng 4 s sau khi khởi động, tức đúng lúc người
+    // dùng mở tệp đầu tiên. Đo `--perf-open-probe` (log_ab_after_5, 13:53): spooler
+    // treo ⇒ `[print] warmUp ms= 15576` và cả tiến trình đứng theo từng nhịp 4–5 s
+    // (mở trang 23 783 ms dù `open_call_ms` chỉ 75 ms). Đây là API hệ thống, không
+    // phải việc của app, nhưng app KHÔNG được gọi nó giữa lúc mở trang.
+    // Nay: hoãn tới khi KHÔNG còn tài liệu nào mở; thử lại mỗi 3 s, tối đa 20 lần
+    // (60 s) rồi thôi — hộp Print tự warm khi người dùng bấm in (chỉ chậm lần đầu).
+    {
+        auto* warmTimer = new QTimer(this);
+        warmTimer->setInterval(4000);
+        connect(warmTimer, &QTimer::timeout, this, [this, warmTimer] {
+            if (!m_openDocs.isEmpty()) {                 // đang mở/đang có tài liệu ⇒ nhường
+                const int tries = warmTimer->property("tries").toInt() + 1;
+                warmTimer->setProperty("tries", tries);
+                if (tries >= 20) { warmTimer->stop(); qDebug() << "[print] warmUp BO (ban may)"; }
+                return;
+            }
+            warmTimer->stop();
+            qDebug() << "[print] warmUp bat dau (khong co tai lieu mo)";
+            (void)QtConcurrent::run(&PrintDialog::warmUp);
+        });
+        warmTimer->start();
+    }
 
     // Settle timer: defers full-quality render until 400ms after last page change.
     // During fast scrolling, no renders start — avoids mutex contention.
@@ -1070,8 +1457,10 @@ const int page = (m_fastMode && m_continuousView)
         m_settleStartMs = 0;
         if (!m_fastMode)
             t->renderer->requestPage(t->currentPage, t->zoom);
-        statusBar()->showMessage(
-            QString("Page %1 / %2 — Loading…").arg(t->currentPage + 1).arg(t->doc->pageCount()));
+        // Fast (lien tuc) tu ve trang -> khong co tin hieu "xong" de xoa dong Loading => khong hien Loading o day.
+        // Vong 42: "Page n / N" la o permanent — khong ghép vao showMessage nua (truoc day
+        // chu "Page 1 / 11" hien thoang 5,5 s roi mat, verifier vong 8 chua khang dinh).
+        updateStatusPaper();
     });
 
     // Debounce OCR-status (SPEC_PERF_DESK_ABOUT phan 1.3): lat nhanh qua nhieu
@@ -1140,8 +1529,7 @@ const int page = (m_fastMode && m_continuousView)
         if (t->currentPage != pg) return;   // da lat di noi khac
         FPDF_DOCUMENT d = t->doc->raw();
         const int total = t->doc->pageCount();
-        if (pg - 1 >= 0)        PageCache::prefetch(d, pg - 1);
-        if (pg + 1 < total)     PageCache::prefetch(d, pg + 1);
+        if (pg >= 0 && pg < total) PageCache::prefetch(d, pg);
     });
 
     connect(qApp, &QApplication::applicationStateChanged, this,
@@ -1172,6 +1560,7 @@ const int page = (m_fastMode && m_continuousView)
         });
     }
     cleanupOrphanTorcache();
+    initSpoolWatcher();    // TR-T1 muc 4: nghe thư mục spool của máy in ảo "TorReader PDF"
 }
 void MainWindow::cleanupOrphanTorcache() {
     // Startup cleanup: remove leftover .torcache files from temp directory
@@ -1240,8 +1629,8 @@ void MainWindow::cleanupOrphanTorcache() {
 // Ba đường trước đây tự chế thứ tự riêng và lệch nhau (thoát app / đóng tab /
 // lưu-rồi-nạp-lại) ⇒ đó là lý do "bản GỐC không crash, bản có sửa thì crash":
 //   • ~MainWindow KHÔNG gọi cancelPending()  → task render chạy tiếp 14 s TRONG khi
-//     luồng UI đã bắt đầu phá tài liệu. crash8_quaivat.log: #000032 FORGET-DOC lúc
-//     00:24:11.028 rồi #000035 RENDER-CLOSE + #000036 PAGE-CLOSE (tid=1ef8) lúc
+//     luồng UI đã bắt đầu phá tài liệu. crash8_quaivat.log: no.000032 FORGET-DOC lúc
+//     00:24:11.028 rồi no.000035 RENDER-CLOSE + no.000036 PAGE-CLOSE (tid=1ef8) lúc
 //     00:24:11.716 — chết trong FPDF_ClosePage của task nền, không có PAGE-CLOSE-XONG.
 //   • ~MainWindow KHÔNG đóng `heavyPrivPage` (FPDF_LoadPage thô ở :2448, chỉ
 //     closeHeavyPriv() đóng, mà hàm đó không có caller nào ở đường thoát).
@@ -1287,7 +1676,15 @@ void MainWindow::shutdownTab(DocTab* t, const char* why, int renderWaitMs, bool 
     };
     t->vecGen->fetch_add(1, std::memory_order_acq_rel);
     if (t->doc) trdoc::cancelAll(t->doc->raw());
-    stopThumbPool(t);          // 0903: worker ghi nền .torcache phai het truoc khi UI cham PDFium
+    // Stop render submissions before waiting for thumbnail workers, which share
+    // the PDFium lock with rendering. Otherwise queued renders delay shutdown.
+    if (t->renderer) t->renderer->cancelPending();
+    // TR-AG11 — bộ đệm lớp chữ của tài liệu này không dùng lại được nữa; xoá ngay
+    // để tài liệu 23 trang không giữ vài chục MB vô ích sau khi đóng tab.
+    // UX_THAT (dong tab 214-543 ms): dongTab (waitBgOnUi=false) chi XIN worker thumbnail dung; closeJob nen
+    // cho ho thoat (waitStopped) roi finished-handler goi stopThumbPool (tuc thi). Quit/reload van chan nhu cu.
+    if (waitBgOnUi) stopThumbPool(t);   // 0903: worker ghi nền .torcache phai het truoc khi UI cham PDFium
+    else if (t->thumbPool) t->thumbPool->requestStop();
     PdfLinks::clearCache();
     _phase("huy+stopThumb");
 
@@ -1342,6 +1739,10 @@ void MainWindow::shutdownTab(DocTab* t, const char* why, int renderWaitMs, bool 
     // SAU ~AnnotationManager đã đóng trang của doc chính.
     if (t->renderer) {
         t->renderer->cancelPending();
+        // TR-AG2 (CHI DO, khong doi hanh vi): tach "huy + quet hang doi" (cancelPending)
+        // khoi "cho pool" (waitIdle). Truoc day ca hai nam chung mot pha "cho-render"
+        // nen khong biet 34,9 s cua owner roi vao ve nao. 1 dong log/pha, chi khi dong tab.
+        _phase("huy-render");
         // 🔴 0928 LƯỢT 26 (VIỆC 2): đóng tab ("dongTab") chỉ chờ 300 ms trên UI.
         // ĐO r25: freeze 3549ms step-A lap2 KHÔNG phải waitIdle (0 lần WAIT-POOL-HO
         // trong cả 2 run) — mà là UI chặn xin s_pdfiumMutex tại AnnotationManager
@@ -1415,16 +1816,43 @@ void MainWindow::probeSetZoom(double z) {
 
 QImage MainWindow::probeGrabView() {
     if (m_fastMode && m_continuousView) {
-        // LUOT 38: ContinuousView ve bang QPainter trong paintEvent (khong phai
-        // paintGL) nen QOpenGLWidget::grabFramebuffer() tra FBO tho = DEN.
-        // QWidget::grab() moi ghep duoc noi dung dang thay tren man hinh.
-        return m_continuousView->viewport()->grab().toImage();
+        // Read the rendered framebuffer without repainting its empty paintGL path.
+        auto* gl = qobject_cast<QOpenGLWidget*>(m_continuousView->viewport());
+        if (!gl || !gl->context()) return {};
+        gl->repaint();
+        gl->makeCurrent();
+        auto* functions = gl->context()->functions();
+        const QSize size = gl->size() * gl->devicePixelRatioF();
+        QImage image(size, QImage::Format_RGBA8888);
+        GLint previous = 0;
+        functions->glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previous);
+        functions->glBindFramebuffer(GL_FRAMEBUFFER, gl->defaultFramebufferObject());
+        functions->glReadPixels(0, 0, size.width(), size.height(), GL_RGBA, GL_UNSIGNED_BYTE,
+                                image.bits());
+        functions->glBindFramebuffer(GL_FRAMEBUFFER, previous);
+        gl->doneCurrent();
+        return image.mirrored();
     }
     if (auto* t = currentTab()) {
         if (auto* gl = qobject_cast<QOpenGLWidget*>(t->view))
             return gl->grabFramebuffer();
         if (t->view) return t->view->grab().toImage();
     }
+    return QImage();
+}
+
+QImage MainWindow::probeGrabGl() {
+    if (m_continuousView) {
+        if (auto* gl = qobject_cast<QOpenGLWidget*>(m_continuousView->viewport()))
+            return gl->grabFramebuffer();
+    }
+    if (auto* t = currentTab()) {
+        if (auto* gl = qobject_cast<QOpenGLWidget*>(t->view))
+            return gl->grabFramebuffer();
+    }
+    // Dự phòng: QOpenGLWidget đầu tiên trong cửa sổ (vùng xem trang).
+    if (auto* gl = findChild<QOpenGLWidget*>())
+        return gl->grabFramebuffer();
     return QImage();
 }
 
@@ -1447,7 +1875,22 @@ void MainWindow::probeScrollToPage(int p) {
 
 // Probe-only (--owner3tab-probe LƯỢT 17): chi-doc, khong doi trang thai gi.
 int MainWindow::probeTabCount() const {
-    return m_docTabs ? m_docTabs->count() : 0;
+    int n = 0;   // chi dem tab tai lieu (Home/Tools co dinh khong tinh)
+    if (m_docTabs) for (int i = 0; i < m_docTabs->count(); ++i) if (probeDocTabIndex(n) == i) ++n;
+    return n;
+}
+int MainWindow::probeDocTabIndex(int ord) const {
+    if (!m_docTabs || ord < 0) return -1;
+    for (int i = 0; i < m_docTabs->count(); ++i) {
+        bool isDoc = false;
+        for (const DocTab* d : m_openDocs) if (d->view == m_docTabs->widget(i)) { isDoc = true; break; }
+        if (isDoc && ord-- == 0) return i;
+    }
+    return -1;
+}
+void MainWindow::probeCloseTab(int idx) {
+    const int real = probeDocTabIndex(idx);
+    if (real >= 0) onTabClose(real);
 }
 // LƯỢT 37 muc B: man chao la man chao khi ContinuousView BI AN (applyWelcomeVisibility).
 bool MainWindow::probeContinuousVisible() const {
@@ -1505,29 +1948,428 @@ QString MainWindow::probeZoomAnchor(int page, double zFrom, double zTo, double f
 }
 
 void MainWindow::applyTheme(bool dark) {
-    m_darkMode = dark;
-    const ThemeTokens& t = dark ? darkHC() : lightHC();
-    qApp->setStyleSheet(buildQss(t));
-    if (m_hintLabel)
-        m_hintLabel->setStyleSheet(
-            QStringLiteral("color:%1; font-size:10px; padding-right:8px;").arg(t.fgDim));
-    if (m_zoomEdit)
-        m_zoomEdit->setStyleSheet(
-            QStringLiteral("QLineEdit { background:%1; color:%2; border:1px solid %3; "
-                           "padding:1px 4px; font-size:11px; }")
-                .arg(t.bg, t.fg, t.border));
-    for (auto* t : m_openDocs)
-        if (t->view) t->view->setDarkMode(dark);
-    // LƯỢT 35: tab "Welcome" (PdfView) KHONG nam trong m_openDocs → phai cap nhat
-    // rieng, neu khong man chao van o sang khi Dark Mode bat (owner test 4 ca).
-    if (m_docTabs)
-        for (int i = 0; i < m_docTabs->count(); ++i)
-            if (auto* pv = qobject_cast<PdfView*>(m_docTabs->widget(i))) pv->setDarkMode(dark);
-    if (m_continuousView) m_continuousView->setDarkMode(dark);
-    if (m_thumbPanel) m_thumbPanel->setDarkMode(dark);
+    applyThemeMode(dark ? BrandTheme::Mode::Dark : BrandTheme::Mode::Light);
+}
+
+namespace {
+// UX gate 28/10: thao tac dong bo > 100 ms phai co chi bao. setOverrideCursor ap ngay (khong can vong lap su kien).
+// Rotate View: Ctrl+Shift+Plus / Ctrl+Shift+Minus (ke ca phim "=" cung vi tri dau + va numpad). Tren ban phim My, Ctrl+Shift+=
+// trung "Ctrl++"/"Ctrl+=" cua Zoom In => Qt bao "Ambiguous shortcut overload". Khong doi phim zoom: chiem phim o muc ShortcutOverride.
+struct RotateKeyFilter : QObject {
+    MainWindow* win = nullptr;
+    static int dirOf(const QKeyEvent* k) {
+        if ((k->modifiers() & ~Qt::KeypadModifier) != (Qt::ControlModifier | Qt::ShiftModifier)) return 0;
+        switch (k->key()) {
+            case Qt::Key_Plus: case Qt::Key_Equal: return +1;
+            case Qt::Key_Minus: case Qt::Key_Underscore: return -1;
+            default: return 0;
+        }
+    }
+    bool eventFilter(QObject*, QEvent* e) override {
+        if (e->type() != QEvent::ShortcutOverride && e->type() != QEvent::KeyPress) return false;
+        auto* k = static_cast<QKeyEvent*>(e);
+        const int d = dirOf(k);
+        if (!d || QApplication::activeModalWidget() || QApplication::activeWindow() != win) return false;
+        if (e->type() == QEvent::ShortcutOverride) { k->accept(); return false; }
+        if (!k->isAutoRepeat()) win->rotateView(d);
+        return true;
+    }
+};
+
+struct BusyCursor { BusyCursor() { QApplication::setOverrideCursor(Qt::WaitCursor); } ~BusyCursor() { QApplication::restoreOverrideCursor(); } };
+}
+
+// UX_THAT u7 (28/10): doi theme chia buoc; moi buoc la mot lan chay cua luong UI (Windows u7: 1 lan doi = 300-470 ms dung UI, 30 lan/10 phut).
+// Buoc nang nhat la QSS toan app: Qt repolish de quy qua moi widget da polish (O(widget x do sau)); go QSS roi dat lai la 2 luot
+// qua widget, moi luot 1 lan (Linux 117 ms -> 2 x 30 ms). Cac phan con lai tach tiep de moi buoc ngan; ve lai tat tu dau den cuoi.
+void MainWindow::applyThemeMode(BrandTheme::Mode m, bool persist) {
+    flushThemeSteps();   // dang doi theme chia buoc: cho xong roi moi doi tiep (probe, khoi dong)
+    queueThemeSteps(m, persist);
+    flushThemeSteps();
+}
+
+void MainWindow::applyThemeModeAsync(BrandTheme::Mode m) {
+    if (m_themeRunning) { m_themePending = m; m_themeHasPending = true; return; }   // nguoi dung bam don: chi giu lan cuoi
+    queueThemeSteps(m, true);
+    runThemeStep();   // buoc dau (con tro cho, tat ve lai, bang mau, trang thai nut) chay ngay; cac buoc sau moi buoc mot vong lap
+}
+
+bool MainWindow::runOneThemeStep() {
+    if (m_themeSteps.empty()) return false;
+    auto step = std::move(m_themeSteps.front());
+    m_themeSteps.pop_front();
+    QElapsedTimer t; t.start();
+    step();
+    if (t.elapsed() > 40 || qEnvironmentVariableIsSet("TR_THEME_STEPS")) qInfo("[theme] buoc %d: %lld ms", m_themeStepNo, (long long)t.elapsed());
+    ++m_themeStepNo;
+    return true;
+}
+
+void MainWindow::runThemeStep() {
+    if (runOneThemeStep() && !m_themeSteps.empty()) QTimer::singleShot(0, this, &MainWindow::runThemeStep);
+}
+
+void MainWindow::flushThemeSteps() {
+    while (runOneThemeStep()) {}
+}
+
+void MainWindow::themeLazyPass(bool unpolish) {
+    QElapsedTimer t; t.start();
+    while (!m_themeTodo.empty() && t.elapsed() < 20) {
+        const QPointer<QWidget> w = m_themeTodo.back();
+        m_themeTodo.pop_back();
+        if (!w) continue;
+        if (unpolish) {
+            w->style()->unpolish(w);
+            w->setAttribute(Qt::WA_WState_Polished, false);   // Qt bo qua widget nay trong gỡ/đặt QSS toan app
+        } else {
+            QEvent pol(QEvent::Polish), chg(QEvent::StyleChange);   // dung nhu ensurePolished + vong StyleChange cua QApplication::setStyle
+            QCoreApplication::sendEvent(w, &pol);
+            QCoreApplication::sendEvent(w, &chg);
+        }
+    }
+    if (!m_themeTodo.empty()) m_themeSteps.push_front([this, unpolish] { themeLazyPass(unpolish); });
+}
+
+void MainWindow::queueThemeSteps(BrandTheme::Mode m, bool persist) {
+    m_themeStepNo = 0;
+    m_themeSteps.clear();
+    // 1) con tro cho + tat ve lai + bang mau + trang thai nut
+    m_themeSteps.push_back([this, m] {
+        m_themeRunning = true;
+        m_themeTimer.start();
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+        m_themeMuted.clear();
+        for (auto* w : QApplication::topLevelWidgets()) if (w->updatesEnabled()) { w->setUpdatesEnabled(false); m_themeMuted << w; }
+        BrandTheme::beginApply(m);   // che do + palette
+        m_darkMode = (m != BrandTheme::Mode::Light);   // HC cung coi la "toi"
+        if (m_darkAct) { QSignalBlocker b(m_darkAct); m_darkAct->setChecked(m == BrandTheme::Mode::Dark); }
+        if (m_hcAct) { QSignalBlocker b(m_hcAct); m_hcAct->setChecked(m == BrandTheme::Mode::HighContrast); }
+        if (m_lightAct) { QSignalBlocker b(m_lightAct); m_lightAct->setChecked(m == BrandTheme::Mode::Light); }
+    });
+    // Widget DANG AN (~80% so widget: tab/panel khong thay, thanh cuon, the Tools...) tach khoi vong lap setStyle cua Qt:
+    // gỡ QSS (truoc khi tha) va dat lai (sau khi cai) rieng, moi buoc <= ~20 ms. Qt chi gỡ/dat cho widget co WA_WState_Polished.
+    m_themeSteps.push_back([this] {
+        m_themeLazy.clear();
+        for (QWidget* w : QApplication::allWidgets())
+            if (!w->isWindow() && !w->isVisible() && w->testAttribute(Qt::WA_WState_Polished)) m_themeLazy.emplace_back(w);
+        m_themeTodo = m_themeLazy;
+        themeLazyPass(true);
+    });
+    m_themeSteps.push_back([] { BrandTheme::releaseSheet(); });
+    m_themeSteps.push_back([m] { BrandTheme::installSheet(m); });
+    m_themeSteps.push_back([this] { m_themeTodo = m_themeLazy; themeLazyPass(false); });
+    // 2) nhan, icon, o zoom
+    m_themeSteps.push_back([this] {
+        const ThemeTokens& t = BrandTheme::tokens();
+        if (m_commentHintLabel)
+            m_commentHintLabel->setStyleSheet(QStringLiteral("background:transparent; color:%1; font-size:12px; padding-right:8px;")
+                .arg(BrandTheme::qssColor(t.fgDim)));   // vong 42: bo mono
+        // Vong 16 (Z4): icon FindBar (chevron-up/down, x) to lai theo mode moi —
+        // khong thi ✕ den-tren-den o Toi/HC (verifier vong 15 muc 8c).
+        if (m_findBar) m_findBar->refreshIcons();
+        // DB-GD v7 (HC1/Toi): nut Close thanh Comment tao luc khoi dong voi icon mau theme cu → to lai theo mode.
+        if (m_commentBar)
+            if (auto* cb = m_commentBar->findChild<QToolButton*>(QStringLiteral("commentClose")))
+                cb->setIcon(BrandTheme::icon(QStringLiteral("x")));
+        // Vong 16 (Z4, viec 4): tab Home phai co icon THAY THEO theme (icon to mau luc tao; doi Toi/HC thi icon cu mat tren nen toi).
+        if (m_docTabs && m_homePage) {
+            const int i = m_docTabs->indexOf(m_homePage);
+            if (i >= 0) m_docTabs->setTabIcon(i, BrandTheme::icon(QStringLiteral("house")));
+        }
+        if (m_zoomCombo)
+            m_zoomCombo->setStyleSheet(
+                QStringLiteral("QComboBox, QComboBox QLineEdit { font-family:\"@MONO@\"; background:%1; color:%2; border:1px solid %3; border-radius:14px; "
+                               "padding:1px 4px; min-height:24px; font-size:12px; }"
+                               "QComboBox:disabled, QComboBox QLineEdit:disabled { background:transparent; color:%4; border-color:transparent; }"
+                               "QComboBox:focus, QComboBox QLineEdit:focus { border:2px solid %5; padding:1px 3px; }"
+                               // Vong 16 (verifier vong 15): popup theo khuon Maketo — item cao
+                               // 28px, chu 13px, dong chon nen cTint + chu selFg (KHONG xanh choi).
+                               "QComboBox QAbstractItemView { background:%1; color:%2; border:1px solid %3; border-radius:10px; padding:4px; outline:none; selection-background-color:%7; selection-color:%8; }"
+                               "QComboBox QAbstractItemView::item { min-height:28px; padding:2px 10px; border-radius:8px; font-size:13px; }"
+                               "QComboBox QAbstractItemView::item:selected { background:%7; color:%8; }"
+                               "QComboBox QAbstractItemView::item:hover { background:%7; color:%8; }")
+                    .arg(BrandTheme::qssColor(t.bg), BrandTheme::qssColor(t.fg), BrandTheme::qssColor(t.border),
+                         BrandTheme::qssColor(t.fgDim), BrandTheme::qssColor(t.focus), BrandTheme::qssColor(t.cTint),
+                         BrandTheme::qssColor(t.selFg)).replace(QLatin1String("@MONO@"), BrandTheme::monoFamily()));   // 1 ten that (QSS khong co danh sach ho font)
+    });
+    // 3) cac khung xem
+    m_themeSteps.push_back([this] {
+        for (auto* tab : m_openDocs)
+            if (tab->view) tab->view->setDarkMode(m_darkMode);
+        // LƯỢT 35: tab "Welcome" (PdfView) KHONG nam trong m_openDocs → phai cap nhat
+        // rieng, neu khong man chao van o sang khi Dark Mode bat (owner test 4 ca).
+        if (m_docTabs)
+            for (int i = 0; i < m_docTabs->count(); ++i)
+                if (auto* wp = qobject_cast<WelcomePage*>(m_docTabs->widget(i))) wp->applyTheme();
+        if (m_continuousView) m_continuousView->setDarkMode(m_darkMode);
+        if (m_toast) m_toast->applyTheme();
+    });
+    // 5) panel, icon thanh cong cu, luu
+    m_themeSteps.push_back([this, m, persist] {
+        if (m_thumbPanel) m_thumbPanel->setDarkMode(m_darkMode);
+        if (persist) QSettings().setValue(QStringLiteral("ui/theme"), BrandTheme::modeName(m));
+        syncCommentInlineFromPanel();   // vong 42: swatch mau theo border/focus cua theme moi
+    });
+    m_themeSteps.push_back([this] { applyToolbarIcons(); });
+    // 6) bat ve lai, bo con tro cho, ghi nhat ky; neu nguoi dung bam them trong luc doi thi doi tiep lan cuoi
+    m_themeSteps.push_back([this] {
+        // setUpdatesEnabled(true) khong tu ve lai phan bi bo qua luc tat: tab Home/Tools (khong co khung GL) giu khung cu toi khi di chuot
+        // (M10 HC chu ky 4/12/16; Linux xvfb tai hien) => ve dong bo mot lan. Tab tai lieu da tu ve qua khung GL, khong them viec o do.
+        const bool coKhungGl = m_continuousView && m_continuousView->isVisible();
+        for (const QPointer<QWidget>& w : m_themeMuted) if (w) { w->setUpdatesEnabled(true); w->update(); if (!coKhungGl) w->repaint(); }
+        m_themeMuted.clear();
+        QApplication::restoreOverrideCursor();
+        m_themeRunning = false;
+        qInfo("[theme] applyThemeMode %lld ms (chia buoc; tong thoi gian tu luc bam)", (long long)m_themeTimer.elapsed());
+        if (m_themeHasPending) {
+            m_themeHasPending = false;
+            QTimer::singleShot(0, this, [this] { applyThemeModeAsync(m_themePending); });
+        }
+    });
+}
+
+// ── Toolbar icons (Lucide) ─────────────────────────────────────────────────────
+
+void MainWindow::applyToolbarIcons() {
+    static const struct { const char* id; const char* icon; } kMap[] = {
+        {"file.open","folder-open"}, {"file.save","save"}, {"file.saveas","save-all"},
+        {"edit.undo","undo-2"}, {"edit.redo","redo-2"},
+        {"nav.prev","chevron-left"}, {"nav.next","chevron-right"},
+        {"view.hand","hand"}, {"search.find","search"},
+        {"org.merge","combine"}, {"org.extractall","file-output"},
+        {"sign.place","signature"}, {"sign.finalize","file-check"}, {"sign.cancel","x"},
+        {"file.print","printer"},
+        {"view.mode.quality","file-text"}, {"view.mode.fast","zap"},
+        {"view.rotate.ccw","rotate-ccw"}, {"view.rotate.cw","rotate-cw"},
+        {"view.zoom.fit","maximize"}, {"view.zoom.out","zoom-out"}, {"view.zoom.in","zoom-in"},
+        {"view.select","text-cursor-input"}, {"view.theme.dark","contrast"},
+        {"markup.text","type"}, {"markup.line","minus"}, {"markup.arrow","arrow-up-right"},
+        {"markup.rect","square"}, {"markup.ellipse","circle"}, {"markup.cloud","cloud"},
+        {"markup.freehand","pencil"}, {"markup.highlight","highlighter"}, {"markup.image","image"},
+        {"view.commentbar","message-square"},
+        {"help.about","info"}, {"tools.translate","languages"},
+        {"help.feedback","message-square"},   // TR-A1: bubble icon
+        // TR-AG3: 3 nút tính năng — thanh công cụ chạy chế độ ICON-ONLY (BrandTheme
+        // gọi setToolButtonStyle(IconOnly) cho MỌI thanh), nên nút không có icon sẽ
+        // thành ô RỖNG. Phải khai báo icon ở đây mới thấy được.
+        // TR-AG5 (owner 08/11): đổi 2 icon cho ĐÚNG VIỆC — nút chụp vùng là chữ MD
+        // trong khung, nút cổng AI là chữ AI trong khung (bỏ hình móc xích). Nút
+        // "không ghi đè bản gốc" GIỮ khiên. Hai icon mới vẽ theo cùng lưới 24×24,
+        // cùng nét 1.9 như bộ Lucide ⇒ đứng cạnh nhau không lệch nét.
+        {"ext.protect","shield-check"}, {"ext.capture","badge-md"},
+        {"help.join","users"}, {"help.share","share-2"},
+    };
+    for (const auto& e : kMap) {
+        const QString id = QString::fromLatin1(e.id);
+        const QString name = QString::fromLatin1(e.icon);
+        const QIcon ic = BrandTheme::icon(name);
+        for (const QPointer<QObject>& p : TrCmd::targetsOf(id)) {
+            if (p.isNull()) continue;
+            if (QAction* a = qobject_cast<QAction*>(p)) {
+                a->setIcon(ic);
+                a->setProperty("brandIcon", name);
+                if (a->toolTip().isEmpty()) a->setToolTip(a->text());
+            } else if (QToolButton* b = qobject_cast<QToolButton*>(p)) {
+                b->setIcon(ic);
+                b->setProperty("brandIcon", name);
+                b->setText(QString());
+                b->setToolButtonStyle(Qt::ToolButtonIconOnly);
+            }
+        }
+    }
+    auto styleToolbar = [this](QToolBar* tb) {
+        tb->setToolButtonStyle(Qt::ToolButtonIconOnly);
+        tb->setIconSize(QSize(20, 20));
+        // LOI_CHU_2510-2 (Z2): ghep chieu cao thanh cong cu ve kieu Acrobat —
+        // 42px @100% DPI (do --ui-dump: truoc khi sua la 59px). Cac thanh phan
+        // trong (nut ~35px, o so trang/o zoom 28px, icon 20px) deu vua, khong bi
+        // cat; bo cuc app la px-based nen 125/150% DPI giu nguyen, khong tran.
+        if (tb->minimumHeight() != 42 || tb->maximumHeight() != 42)
+            tb->setFixedHeight(42);
+        if (auto* ext = tb->findChild<QToolButton*>(QStringLiteral("qt_toolbar_ext_button"))) {
+            ext->setIcon(BrandTheme::icon(QStringLiteral("chevron-right")));
+            ext->setIconSize(QSize(16, 16));
+            ext->setToolButtonStyle(Qt::ToolButtonIconOnly);
+            ext->setAutoRaise(true);
+            ext->setToolTip(tr("More tools"));
+            ext->setMinimumWidth(24);
+            ext->setObjectName(QStringLiteral("qt_toolbar_ext_button"));
+        }
+    };
+    // TR-A1: "Feedback" is the ONE button that must keep icon + TEXT (spec §1).
+    // styleToolbar() forces IconOnly on every toolbar on every theme pass, so
+    // re-apply it right after each pass (including the deferred one).
+    auto fixFeedbackButton = [this]() {
+        for (QToolButton* b : findChildren<QToolButton*>(QStringLiteral("feedbackButton"))) {
+            b->setIcon(BrandTheme::icon(QStringLiteral("message-square")));
+            b->setText(QStringLiteral("Feedback"));
+            b->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+            b->setToolTip(QStringLiteral(
+                "Feedback — help us improve the experience, quality and features of TorReader"));
+        }
+    };
+    for (QToolBar* tb : findChildren<QToolBar*>()) {
+        styleToolbar(tb);
+    }
+    fixFeedbackButton();
+    QTimer::singleShot(0, this, [this, styleToolbar, fixFeedbackButton] {
+        for (QToolBar* tb : findChildren<QToolBar*>()) {
+            styleToolbar(tb);
+        }
+        fixFeedbackButton();
+    });
+    if (m_thumbPanel) m_thumbPanel->refreshRailIcons();
 }
 
 // ── Action bar ───────────────────────────────────────────────────────────────
+
+// DB-01: Qt tu day focus vao nut/o dau tien cua toolbar (vong focus xanh o nut zoom-out luc moi
+// mo). Neu focus dang nam trong toolbar ma chuot khong bam, tra ve vung xem de doc/cuon ngay.
+void MainWindow::restoreViewFocus() {
+    if (QApplication::mouseButtons() != Qt::NoButton) return;
+    QWidget* fw = QApplication::focusWidget();
+    if (!fw || !isActiveWindow()) return;
+    for (QWidget* w = fw; w; w = w->parentWidget())
+        if (qobject_cast<QToolBar*>(w)) {
+            auto* t = m_docTabs ? currentTab() : nullptr;
+            if (t && t->doc && t->doc->isOpen() && m_continuousView && m_continuousView->isVisible())
+                m_continuousView->setFocus(Qt::OtherFocusReason);
+            else
+                fw->clearFocus();
+            return;
+        }
+}
+
+// DB-01: trang con o zoom "vua khung" do app tu chon (nguoi dung chua doi) thi tu can lai khi
+// khung xem doi kich thuoc (bat/tat thanh Comment, doi kich thuoc cua so) -> khong bao gio bi cat mep.
+void MainWindow::refitAutoZoom() {
+    auto* tab = currentTab();
+    if (!tab || !tab->doc || !tab->doc->isOpen() || !m_fastMode || !m_continuousView
+        || !m_continuousView->isVisible() || tab->autoFitZoom <= 0
+        || qAbs(tab->zoom - tab->autoFitZoom) > 1e-6)
+        return;
+    const auto sz = tab->doc->pageSize(qBound(0, tab->currentPage, tab->doc->pageCount() - 1));
+    if (sz.isEmpty()) return;
+    QWidget* vp = m_continuousView->viewport();
+    const double fit = qMin((vp->width() - 48.0) / sz.width(), (vp->height() - 44.0) / sz.height());
+    if (fit > 0.05 && qAbs(fit - tab->zoom) > 0.004) {
+        const auto top = m_continuousView->captureTopAlign();
+        onZoomChanged(fit);
+        m_continuousView->restoreTopAlign(top);   // R1b: dinh trang khong truot len khi refit
+        tab->autoFitZoom = tab->zoom;
+    }
+}
+
+// DB-01: zoom mo dau "vua trang" theo viewport that cua ContinuousView. Neu luc do khung chua hien/chua
+// co kich thuoc dung thi thu lai (toi da ~2s) thay vi bo — truoc day thinh thoang trang giu zoom sai (cat mep).
+void MainWindow::tryInitialFit(quint64 serial, double zAtOpen, int tries) {
+    auto* tab = currentTab();
+    if (qEnvironmentVariableIsSet("TR_IFIT_LOG"))
+        qDebug() << "[ifit] try" << tries << "tab=" << (tab != nullptr) << "ser=" << (tab ? int(tab->serial == serial) : -1)
+                 << "fast=" << m_fastMode << "zoom=" << (tab ? tab->zoom : -1) << "z0=" << zAtOpen
+                 << "open=" << (tab && tab->doc && tab->doc->isOpen());
+    if (!tab || tab->serial != serial || !m_fastMode || !m_continuousView
+        || qAbs(tab->zoom - zAtOpen) > 1e-6 || !tab->doc || !tab->doc->isOpen())
+        return;
+    QWidget* vp = m_continuousView->viewport();
+    if (!m_continuousView->isVisible() || vp->height() < 200) {
+        if (tries < 20) QTimer::singleShot(100, this, [this, serial, zAtOpen, tries] { tryInitialFit(serial, zAtOpen, tries + 1); });
+        return;
+    }
+    const auto sz = tab->doc->pageSize(0);
+    if (sz.isEmpty()) return;
+    const double fit = qMin((vp->width() - 48.0) / sz.width(), (vp->height() - 44.0) / sz.height());
+    if (fit > 0.05 && qAbs(fit - tab->zoom) > 0.004) {
+        const auto top = m_continuousView->captureTopAlign();
+        onZoomChanged(fit);
+        m_continuousView->restoreTopAlign(top);   // R1b
+    }
+    tab->autoFitZoom = tab->zoom;
+}
+
+void MainWindow::prewarmGl() { if (m_continuousView) m_continuousView->prewarmGl(); }   // DB-ZOOMNET2
+
+bool MainWindow::event(QEvent* e) {
+    const bool r = QMainWindow::event(e);
+    if (e->type() == QEvent::Resize && m_continuousView) {
+        if (!m_refitTimer) {
+            m_refitTimer = new QTimer(this);
+            m_refitTimer->setSingleShot(true);
+            m_refitTimer->setInterval(150);
+            connect(m_refitTimer, &QTimer::timeout, this, &MainWindow::refitAutoZoom);
+        }
+        m_refitTimer->start();
+    }
+    if (e->type() == QEvent::WindowActivate && !m_initFocusDone) {
+        m_initFocusDone = true;
+        QTimer::singleShot(0, this, [this] { restoreViewFocus(); });
+    }
+    return r;
+}
+
+// TR-T2 — Ctrl+K: bảng lệnh tìm mọi lệnh/tool trong app.
+void MainWindow::showCommandPalette() {
+    CommandPalette dlg(this);
+    connect(&dlg, &CommandPalette::runRequested, this,
+            [this](const QString& id) { runToolEntry(id); },
+            Qt::QueuedConnection);
+    dlg.exec();
+}
+
+// B2 (SPEC_PDF_UI_ADOBE_BOSUNG_DC): File ▸ Properties… (Ctrl+D) — thong tin tai lieu
+// (truoc day nam o khoi "Document" goc trai duoi panel thumbnail — da bo).
+void MainWindow::onFileProperties() {
+    auto* t = currentTab();
+    if (!t || !t->doc || !t->doc->isOpen()) {
+        showToast("Open a PDF first, then choose File ▸ Properties", 4000);
+        return;
+    }
+    const QString path = t->originalPath.isEmpty() ? t->doc->filePath() : t->originalPath;
+    // TR-T1: hộp thoại mới đọc đầy đủ /Info + khổ trang + phiên bản PDF + phông nhúng.
+    InfoDialog dlg(path, this);
+    dlg.exec();
+}
+
+// SPEC_PDF_UI_ADOBE §2: o "kich thuoc trang" + "Page n / N" tren status bar — thuan hien thi
+void MainWindow::updateStatusPaper() {
+    if (!m_statusPaper) return;
+    auto* t = currentTab();
+    const bool open = t && t->doc && t->doc->isOpen();
+    const int total = open ? t->doc->pageCount() : 0;
+    if (m_statusPage)
+        m_statusPage->setText(open
+            ? QStringLiteral("Page %1 / %2").arg(qBound(0, t->currentPage, qMax(0, total - 1)) + 1).arg(total)
+            : QString());
+    if (!open) { m_statusPaper->setText(QString()); return; }
+    const QSizeF pt = t->doc->pageSize(qBound(0, t->currentPage, qMax(0, total - 1)));
+    if (pt.isEmpty()) { m_statusPaper->setText(QString()); return; }
+    m_statusPaper->setText(QStringLiteral("%1 × %2 mm")
+        .arg(qRound(pt.width() * 25.4 / 72.0)).arg(qRound(pt.height() * 25.4 / 72.0)));
+}
+
+void MainWindow::updatePageIndicator() {
+    if (!m_pageEdit || !m_pageTotalLbl) return;
+    auto* t = m_docTabs ? currentTab() : nullptr;
+    const bool open = t && t->doc && t->doc->isOpen();
+    const int total = open ? t->doc->pageCount() : 0;
+    // UI6-01: chi giu nguyen khi nguoi dung dang go do; Enter/mat focus da xoa co 'modified'.
+    if (!(m_pageEdit->hasFocus() && m_pageEdit->isModified()))
+        m_pageEdit->setText(open ? QString::number(t->currentPage + 1) : QStringLiteral("\u2013"));   // DB-01: "– / –" doi xung voi o zoom "–", het "/ –" mo coi
+    m_pageTotalLbl->setText(open ? QStringLiteral("/ %1").arg(total) : QStringLiteral("/ \u2013"));
+    const bool wasEnabled = m_pageEdit->isEnabled();
+    m_pageEdit->setEnabled(open);
+    // DB-01: Qt tu day focus vao o so trang khi no vua duoc bat -> vong focus xanh o toolbar.
+    // Tra focus ve vung xem (nguoi dung chua cham o so trang thi khong ai muon no giu focus).
+    if (open && !wasEnabled)
+        QTimer::singleShot(0, this, [this] { restoreViewFocus(); });
+    if (m_prevPageAct) m_prevPageAct->setEnabled(open && t->currentPage > 0);
+    if (m_nextPageAct) m_nextPageAct->setEnabled(open && t->currentPage < total - 1);
+    updateStatusPaper();
+    placeCommentBar();
+    for (QAction* a : m_commentActs) a->setEnabled(open);
+    for (QAction* a : m_needDocActs) if (a) a->setEnabled(open);
+}
 
 void MainWindow::setupActionBar() {
     auto* tb = addToolBar("Actions");
@@ -1538,71 +2380,385 @@ void MainWindow::setupActionBar() {
 
     // File
     auto* openAct = tb->addAction("Open",    this, &MainWindow::onOpenFile);
+    openAct->setToolTip("Open  (Ctrl+O)");
     openAct->setShortcut(QKeySequence::Open);
     openAct->setShortcutContext(Qt::ApplicationShortcut);
+    TrCmd::bindAction(openAct, "file.open", "toolbar");
     auto* saveAct = tb->addAction("Save",    this, &MainWindow::onSaveFile);
+    saveAct->setToolTip("Save  (Ctrl+S)");
     saveAct->setShortcut(QKeySequence::Save);
     saveAct->setShortcutContext(Qt::ApplicationShortcut);
-    auto* saveAsAct = tb->addAction("Save As", this, &MainWindow::onSaveAsFile);
-    saveAsAct->setShortcut(QKeySequence::SaveAs);
+    TrCmd::bindAction(saveAct, "file.save", "toolbar");
+    auto* saveAsAct = new QAction("Save As", this);
+    connect(saveAsAct, &QAction::triggered, this, &MainWindow::onSaveAsFile);
+    addAction(saveAsAct);   // giu phim tat Ctrl+Shift+S, khong hien tren toolbar
+    saveAsAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+S")));
     saveAsAct->setShortcutContext(Qt::ApplicationShortcut);
+    TrCmd::bindAction(saveAsAct, "file.saveas", "toolbar");
+    // Print
+    auto* printAct = tb->addAction("Print", this, &MainWindow::onPrintFile);
+    printAct->setToolTip("Print  (Ctrl+P)");
+    printAct->setShortcut(QKeySequence::Print);
+    printAct->setShortcutContext(Qt::ApplicationShortcut);
+    TrCmd::bindAction(printAct, "file.print", "toolbar");
     tb->addSeparator();
 
     // Undo / Redo markup
     m_undoAct = tb->addAction(QString::fromUtf8("\xE2\x86\xB6"), this, &MainWindow::doUndo);
     m_undoAct->setToolTip("Undo markup (Ctrl+Z)");
+    m_undoAct->setIconText(m_undoAct->text());
+    m_undoAct->setText(QStringLiteral("Undo"));
     m_undoAct->setShortcut(QKeySequence::Undo);
     m_undoAct->setShortcutContext(Qt::ApplicationShortcut);
+    TrCmd::bindAction(m_undoAct, "edit.undo", "toolbar");
     m_redoAct = tb->addAction(QString::fromUtf8("\xE2\x86\xB7"), this, &MainWindow::doRedo);
     m_redoAct->setToolTip("Redo markup (Ctrl+Y)");
+    m_redoAct->setIconText(m_redoAct->text());
+    m_redoAct->setText(QStringLiteral("Redo"));
     QList<QKeySequence> redoKeys{ QKeySequence(QKeySequence::Redo) };
     for (const QKeySequence& k : { QKeySequence("Ctrl+Y"), QKeySequence("Ctrl+Shift+Z") })
         if (!redoKeys.contains(k)) redoKeys.append(k);
     m_redoAct->setShortcuts(redoKeys);
     m_redoAct->setShortcutContext(Qt::ApplicationShortcut);
+    TrCmd::bindAction(m_redoAct, "edit.redo", "toolbar");
     m_undoAct->setEnabled(false);
     m_redoAct->setEnabled(false);
-    if (QWidget* w = tb->widgetForAction(m_undoAct)) {
-        QFont f = w->font(); f.setPointSizeF(f.pointSizeF() + 5.0); f.setBold(true); w->setFont(f);
-    }
-    if (QWidget* w = tb->widgetForAction(m_redoAct)) {
-        QFont f = w->font(); f.setPointSizeF(f.pointSizeF() + 5.0); f.setBold(true); w->setFont(f);
-    }
     tb->addSeparator();
 
+    // Select — nut chon chu tren TOOLBAR CHINH (dong bo 2 chieu voi nut
+    // "Select" id 10 trong sidebar, SPEC_TEXT_UX_SELECT_COPY muc 1).
+    // Dat CANH cum dieu huong (zoom/Continuous/Fit Page), KHONG de cuoi toolbar
+    // vi de bi tran vao menu overflow, nguoi dung khong nhin thay.
+    m_selectTextAct = new QAction("Select", this);
+    m_selectTextAct->setCheckable(true);
+    m_selectTextAct->setToolTip("Select text (drag to select, Ctrl+C to copy)  (V)");
+    m_selectTextAct->setShortcut(QKeySequence(Qt::Key_V));
+    m_selectTextAct->setShortcutContext(Qt::ApplicationShortcut);
+    connect(m_selectTextAct, &QAction::toggled, this, [this](bool on) {
+        pushToolToViews(on ? PdfGpuView::ViewTool::SelectText : PdfGpuView::ViewTool::Pan,
+                        on ? 10 : 0);
+    });
+    tb->addAction(m_selectTextAct);
+    TrCmd::bindAction(m_selectTextAct, "view.select", "toolbar");
+    // Ten de bo do giao dien (UiProbe) tim duoc nut nay (chi doc, khong co quy
+    // tac QSS nao dung ten nay nen khong doi ve ngoai) — cung kieu m_toolButtons.
+    if (QWidget* w = tb->widgetForAction(m_selectTextAct))
+        w->setObjectName(QStringLiteral("actionSelectText"));
+    tb->addSeparator();
+
+    // Hand tool — pan (mac dinh), exclusive voi Select text
+    m_handAct = tb->addAction("Hand");
+    m_handAct->setCheckable(true);
+    m_handAct->setToolTip("Hand tool — drag to pan  (H)");
+    m_handAct->setShortcut(QKeySequence(Qt::Key_H));
+    m_handAct->setShortcutContext(Qt::ApplicationShortcut);
+    m_handAct->setChecked(true);
+    connect(m_handAct, &QAction::toggled, this, [this](bool on) {
+        if (on) {
+            if (m_selectTextAct) m_selectTextAct->setChecked(false);
+            pushToolToViews(PdfGpuView::ViewTool::Pan, 0);
+        }
+    });
+    tb->addAction(m_handAct);
+    TrCmd::bindAction(m_handAct, "view.hand", "toolbar");
+    {
+        auto* handGroup = new QActionGroup(this);
+        handGroup->setExclusive(true);
+        handGroup->addAction(m_handAct);
+        handGroup->addAction(m_selectTextAct);
+    }
+    tb->addSeparator();
+    // Trang: Previous / go-to / total / Next
+    m_prevPageAct = tb->addAction("Previous Page");
+    m_prevPageAct->setToolTip("Previous page  (PgUp)");
+    connect(m_prevPageAct, &QAction::triggered, this, [this] {
+        if (auto* t = currentTab()) {
+            int n = qMax(t->currentPage - 1, 0);
+            if (n != t->currentPage) onPageChanged(n);
+        }
+    });
+    TrCmd::bindAction(m_prevPageAct, "nav.prev", "toolbar");
+
+    m_pageEdit = new QLineEdit;
+    // my thuat vong 42: so do dung phong mono
+    { QFont mf(BrandTheme::monoFamily()); mf.setPixelSize(12); m_pageEdit->setFont(mf); }
+    m_pageEdit->setFixedWidth(46);
+    m_pageEdit->setAlignment(Qt::AlignCenter);
+    // UI7-01: o trong phai coi la Acceptable, neu khong Qt khong phat editingFinished khi mat focus
+    // (o trong mai) ⇒ khong hoan ve so trang hien tai.
+    struct PageValidator : QIntValidator {
+        using QIntValidator::QIntValidator;
+        State validate(QString& in, int& pos) const override {
+            return in.isEmpty() ? Acceptable : QIntValidator::validate(in, pos);
+        }
+    };
+    m_pageEdit->setValidator(new PageValidator(0, 999999, m_pageEdit));
+    m_pageEdit->setToolTip("Go to page — type a number and press Enter");
+    m_pageEdit->setObjectName(QStringLiteral("cmd.nav.goto"));
+    tb->addWidget(m_pageEdit);
+    TrCmd::bindWidget(m_pageEdit, "view.page.edit", "Go to page", "toolbar");
+    connect(m_pageEdit, &QLineEdit::returnPressed, this, [this] {
+        auto* t = currentTab();
+        if (!t || !t->doc->isOpen()) return;
+        bool ok = false;
+        int pg = m_pageEdit->text().toInt(&ok);
+        if (!ok) pg = t->currentPage + 1;
+        pg = qBound(1, pg, t->doc->pageCount());
+        int idx = pg - 1;
+        m_pageEdit->setModified(false);
+        if (idx != t->currentPage) onPageChanged(idx);
+        updatePageIndicator();
+        m_pageEdit->selectAll();
+    });
+    connect(m_pageEdit, &QLineEdit::editingFinished, this, [this] {
+        m_pageEdit->setModified(false);
+        updatePageIndicator();
+    });
+
+    m_pageTotalLbl = new QLabel(QStringLiteral("/ 0"));
+    // Vong 42 (my thuat: toolbar xservice dich ngang giua tệp "/1" va "/11"): cot cho rong
+    // toi thieu de tong be rong nhom trang khong doi khi so trang tang chu so.
+    m_pageTotalLbl->setMinimumWidth(36);   // vong 16: gom 6px cho het » 1280
+    m_pageTotalLbl->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    { QFont mf(BrandTheme::monoFamily()); mf.setPixelSize(12); m_pageTotalLbl->setFont(mf); }
+    tb->addWidget(m_pageTotalLbl);
+
+    m_nextPageAct = tb->addAction("Next Page");
+    m_nextPageAct->setToolTip("Next page  (PgDown)");
+    connect(m_nextPageAct, &QAction::triggered, this, [this] {
+        if (auto* t = currentTab()) {
+            int n = qMin(t->currentPage + 1, t->doc->pageCount() - 1);
+            if (n != t->currentPage) onPageChanged(n);
+        }
+    });
+    TrCmd::bindAction(m_nextPageAct, "nav.next", "toolbar");
+
+    updatePageIndicator();
+    tb->addSeparator();
+
+    // Zoom − [%] +
+    auto* zoomOutBtn = new QToolButton;
+    zoomOutBtn->setText("−");
+    zoomOutBtn->setToolTip("Zoom out  (Ctrl+−)");
+    m_needDocActs << tb->addWidget(zoomOutBtn);
+    TrCmd::bindWidget(zoomOutBtn, "view.zoom.out", "Zoom out", "toolbar");
+
+    // B4 (SPEC_DC): ô zoom là combobox gõ được với danh sách Fit Page/Fit Width/50…400%.
+    m_zoomCombo = new QComboBox;
+    m_zoomCombo->setEditable(true);
+    m_zoomCombo->setInsertPolicy(QComboBox::NoInsert);
+    m_zoomCombo->addItems({"Fit Page", "Fit Width", "50%", "75%", "100%", "125%", "150%", "200%", "400%"});
+    m_zoomCombo->setFixedWidth(78);   // vong 16: gom 6px cho het » 1280
+    { QFont mf(BrandTheme::monoFamily()); mf.setPixelSize(12); m_zoomCombo->setFont(mf);
+      if (m_zoomCombo->lineEdit()) m_zoomCombo->lineEdit()->setFont(mf); }
+    m_zoomCombo->setToolTip("Zoom level — Fit Page, Fit Width, or type a value (50–400%)");
+    m_zoomCombo->view()->setFixedWidth(150);   // vong 16: popup rong hon ô — "Fit Page/Width" khong bi cat
+    m_needDocActs << tb->addWidget(m_zoomCombo);
+    TrCmd::bindWidget(m_zoomCombo, "view.zoom.edit", "Zoom level", "toolbar");
+
+    auto* zoomInBtn = new QToolButton;
+    zoomInBtn->setText("+");
+    zoomInBtn->setToolTip("Zoom in  (Ctrl+=)");
+    m_needDocActs << tb->addWidget(zoomInBtn);
+    TrCmd::bindWidget(zoomInBtn, "view.zoom.in", "Zoom in", "toolbar");
+
+    // Fit Page — fits page to the smaller of width/height (width-only in Continuous mode)
+    auto* fitAct = tb->addAction("Fit Page", this, [this] {
+         auto* t = currentTab();
+         if (!t || !t->doc->isOpen()) return;
+         auto sz = t->doc->pageSize(t->currentPage);
+         if (sz.isEmpty()) return;
+         if (m_fastMode && m_continuousView) {
+             double z = (m_continuousView->viewport()->width() - 40.0) / sz.width();
+             m_continuousView->setZoom(qBound(0.1, z, 10.0));
+         } else if (t->view) {
+            onZoomChanged(qMin(static_cast<double>(t->view->width())  / sz.width(),
+                               static_cast<double>(t->view->height()) / sz.height()));
+            t->view->centerPage();
+        }
+    });
+    fitAct->setShortcuts({QKeySequence("Ctrl+0"), QKeySequence("Ctrl+Shift+F")});
+    fitAct->setShortcutContext(Qt::ApplicationShortcut);
+    fitAct->setIconVisibleInMenu(false);   // UX gate: menu View chi con moi Fit Page co icon (Zoom In/Out khong) => bo icon, dong nhat voi cac muc khac
+    TrCmd::bindAction(fitAct, "view.zoom.fit", "toolbar");
+
+    // Rotate View (lead 02/11): xoay hien thi 90 do, khong ghi vao tep. Phim: Ctrl+Shift+Plus / Ctrl+Shift+Minus.
+    auto* rotCcwAct = tb->addAction("Rotate View Counterclockwise", this, [this] { rotateView(-1); });
+    rotCcwAct->setToolTip("Rotate view counterclockwise  (Ctrl+Shift+Minus) — display only, the file is not changed");
+    rotCcwAct->setShortcuts({QKeySequence("Ctrl+Shift+-"), QKeySequence("Ctrl+Shift+_")});
+    rotCcwAct->setShortcutContext(Qt::ApplicationShortcut);
+    rotCcwAct->setIconVisibleInMenu(false);
+    TrCmd::bindAction(rotCcwAct, "view.rotate.ccw", "toolbar");
+    auto* rotCwAct = tb->addAction("Rotate View Clockwise", this, [this] { rotateView(+1); });
+    rotCwAct->setToolTip("Rotate view clockwise  (Ctrl+Shift+Plus) — display only, the file is not changed");
+    rotCwAct->setShortcuts({QKeySequence("Ctrl+Shift++"), QKeySequence("Ctrl+Shift+=")});
+    rotCwAct->setShortcutContext(Qt::ApplicationShortcut);
+    rotCwAct->setIconVisibleInMenu(false);
+    TrCmd::bindAction(rotCwAct, "view.rotate.cw", "toolbar");
+    // Owner 30/11: BO tinh nang xoay khoi ban phat hanh 2.5.0 (xoay ket tren may co GPU that) - an nut, bo phim, khong cai bo loc phim.
+    for (QAction* a : {rotCcwAct, rotCwAct}) { a->setVisible(false); a->setEnabled(false); a->setShortcuts({}); }
+
+    connect(zoomOutBtn, &QToolButton::clicked, this, [this] {
+        if (auto* t = currentTab()) onZoomChanged(t->zoom - 0.15);
+    });
+    connect(zoomInBtn,  &QToolButton::clicked, this, [this] {
+        if (auto* t = currentTab()) onZoomChanged(t->zoom + 0.15);
+    });
+    // Gõ tay số % trong ô zoom (B4)
+    connect(m_zoomCombo->lineEdit(), &QLineEdit::editingFinished, this, [this] {
+        QString txt = m_zoomCombo->lineEdit()->text().remove('%').trimmed();
+        bool ok;
+        double pct = txt.toDouble(&ok);
+        if (ok && pct >= 10.0 && pct <= 1000.0) onZoomChanged(pct / 100.0);
+    });
+    // Chọn mục đặt sẵn: Fit Page / Fit Width / 50…400% (B4) — activated = chỉ khi NGƯỜI chọn
+    connect(m_zoomCombo, &QComboBox::activated, this, [this](int i) {
+        switch (i) {
+        case 0: TrCmd::run(QStringLiteral("view.zoom.fit")); return;
+        case 1: TrCmd::run(QStringLiteral("view.zoom.fitwidth")); return;
+        default: {
+            bool ok = false;
+            double pct = m_zoomCombo->itemText(i).remove('%').toDouble(&ok);
+            if (ok) onZoomChanged(pct / 100.0);
+        }
+        }
+    });
+    tb->addSeparator();
+
+
+
+
+     // Tien ich: Edit + Sign (1 nhom)
     // Edit
     auto* mergeAct = tb->addAction("Merge PDFs", this, &MainWindow::onMergeFiles);
     mergeAct->setShortcut(QKeySequence("Ctrl+M"));
     mergeAct->setShortcutContext(Qt::ApplicationShortcut);
+    TrCmd::bindAction(mergeAct, "org.merge", "toolbar");
     auto* extractAct = tb->addAction("Extract All", this, &MainWindow::onExtractAll);
     extractAct->setShortcut(QKeySequence("Ctrl+Shift+E"));
     extractAct->setShortcutContext(Qt::ApplicationShortcut);
-    tb->addSeparator();
-
-    // Sign
+    TrCmd::bindAction(extractAct, "org.extractall", "toolbar");
+    // DB-01: Merge/Extract/Sign remain available from the Tools sidebar and menu.
+    // Hanh dong van ton tai (menu File / Sign, phim tat, sidebar); thay bang nut Comment bat/tat thanh markup.
+    tb->removeAction(mergeAct);
+    tb->removeAction(extractAct);
+    m_commentToggleAct = tb->addAction("Comment Toolbar");   // GIAO-DIEN-ADOBE §3: ten muc View ▸ Side Panels
+    m_commentToggleAct->setCheckable(true);
+    m_commentToggleAct->setToolTip("Comment tools \u2014 show/hide the markup toolbar");
+    // Vong 15 (verifier vong 14): Comment la CONG TAC bat/tat hang 2 (nhu Fast/Dark)
+    // — khong to nen nhu cong cu dang chon → het "Hand + Comment + Tia set cung sang".
+    if (auto* cb = qobject_cast<QToolButton*>(tb->widgetForAction(m_commentToggleAct)))
+        cb->setProperty("plainToggle", true);
+    TrCmd::bindAction(m_commentToggleAct, "view.commentbar", "toolbar");
+    connect(m_commentToggleAct, &QAction::toggled, this, [this](bool on) {
+        if (!m_commentBar) return;
+        auto* t = m_docTabs ? currentTab() : nullptr;
+        Q_UNUSED(t);
+        // Vong 18 (Z4, loi 3): luu zoom + vi tri cuon TRUOC khi bat hang 2; tat
+        // hang 2 thi khoi phuc DUNG lai — refit sau tat lam zoom doi vai phan tram
+        // → trang cuon lech ~33px va lo dai trang 2 (f_comment_closed.png).
+        if (on) {
+            m_preBarValid = false;
+            m_preBarUserScrolled = false;
+            if (t && t->doc && t->doc->isOpen() && m_fastMode && m_continuousView
+                && m_continuousView->isVisible()) {
+                m_preBarZoom = t->zoom;
+                m_preBarScrollY = m_continuousView->scrollY();
+                m_preBarPage = m_continuousView->currentPage();
+                m_preBarTab = t;
+                m_preBarValid = true;
+                // UI1-03: sau khi layout/refit lang xuong, chup lai zoom+cuon; luc tat ma
+                // khac chup nay = nguoi dung da zoom/cuon khi hang 2 mo → khong khoi phuc.
+                m_preBarSettledValid = false;
+                const void* tk = t;
+                QTimer::singleShot(900, this, [this, tk] {
+                    auto* t2 = currentTab();
+                    if (!m_preBarValid || t2 != tk || !m_continuousView) return;
+                    m_preBarSettledZoom = t2->zoom;
+                    m_preBarSettledScrollY = m_continuousView->scrollY();
+                    m_preBarSettledValid = true;
+                });
+            }
+        }
+        placeCommentBar();
+        // Vong 16 (Z4): hang 2 bat/tat lam doi vi tri thanh tim — dat lai neu dang mo.
+        if (m_findBar && m_findBar->isVisible()) placeFindBar();
+        // B5 (SPEC_DC) — Z4: danh sach Comments mo o DOCK PHAI (spec Adobe DC),
+        // khong con switch panel trai sang trang Comments (phan Z2 giu nguyen).
+        m_thumbPanel->setCommentsDockMode(on);
+        if (t && t->doc && t->doc->isOpen()) {
+            // UX31-04 ca2: hang 2 + dock phai doi bo cuc cung mot nhip ve (UpdateRequest 226 ms tren
+            // Windows #2). Hang 2 hien truoc, dock mo nhip sau de moi nhip ve < 200 ms.
+            // shortcut: 1 lan giu co, bam bat/tat nhanh 2 lan van dung vi doc lai isChecked luc chay.
+            QTimer::singleShot(30, this, [this] {
+                const bool want = m_commentToggleAct && m_commentToggleAct->isChecked();
+                auto* t3 = currentTab();
+                if (!t3 || !t3->doc || !t3->doc->isOpen()) return;
+                setCommentsDockOpen(want);
+                m_thumbPanel->syncRailCommentsDock(want);
+            });
+        }
+        // Vong 18 (Z4, loi 3): tat hang 2 → khoi phuc zoom + cuon sau khi layout
+        // ap dung (cac nhip refit 120/320/620 ben duoi co the doi zoom truoc do).
+        // UI1-03: nguoi dung da chuyen sang trang khac (hoac tab khac) khi hang 2 mo
+        // → vi tri luc BAT da cu, khong duoc khoi phuc (se keo ve trang cu).
+        if (!on && m_preBarValid
+            && (t != m_preBarTab || !m_continuousView
+                || m_continuousView->currentPage() != m_preBarPage))
+            m_preBarValid = false;
+        // UI1-03-QUICK: zoom doi bang tay (Ctrl+1...) truoc moc "settled" 900ms: zoom khac
+        // zoom luc bat va khong con la zoom tu can vua → tinh theo nguoi dung, khong khoi phuc.
+        if (!on && m_preBarValid && t
+            && qAbs(t->zoom - m_preBarZoom) > 1e-6
+            && !(t->autoFitZoom > 0 && qAbs(t->zoom - t->autoFitZoom) < 1e-6))
+            m_preBarValid = false;
+        if (!on && m_preBarUserScrolled) m_preBarValid = false;
+        if (!on && m_preBarValid && m_preBarSettledValid && t
+            && (qAbs(t->zoom - m_preBarSettledZoom) > 1e-6
+                || qAbs(m_continuousView->scrollY() - m_preBarSettledScrollY) > 2))
+            m_preBarValid = false;
+        if (!on && m_preBarValid) {
+            const double z = m_preBarZoom;
+            const int sy = m_preBarScrollY;
+            QTimer::singleShot(700, this, [this, z, sy] {
+                auto* t2 = currentTab();
+                if (!t2 || !t2->doc || !t2->doc->isOpen() || !m_continuousView) return;
+                if (qAbs(t2->zoom - z) > 1e-6) onZoomChanged(z);
+                m_continuousView->restoreScrollY(sy);
+            });
+        }
+        // GOP_Y vong 1 (24/10): thanh Comment lam viewport thap ~45px nhung trang
+        // khong duoc vua lai (37% tran day). Refit o 1 nhip 120ms co the chay
+        // TRUOC khi layout ap dung kich thuoc moi — thu lai them 2 nhip.
+        QTimer::singleShot(120, this, [this] { refitAutoZoom(); });
+        QTimer::singleShot(320, this, [this] { refitAutoZoom(); });
+        QTimer::singleShot(620, this, [this] { refitAutoZoom(); });
+    });
+    // B4 (SPEC_DC): nhom [Comment · Sign] — Comment bat/tat hang cong cu thu 2,
+    // Sign mo hop ky so; hai nut cung nhom, khong co vach o giua.
     auto* signAct = tb->addAction("Sign PDF…", this, &MainWindow::onSignPdf);
-    signAct->setToolTip("Digitally sign this document with a certificate (.pfx/.p12)");
+    signAct->setToolTip("Sign PDF…  (digitally sign with a .pfx/.p12 certificate)");
+    TrCmd::bindAction(signAct, "sign.place", "toolbar");
     m_finalizeSigAct = tb->addAction("✔ Finalize Signature", this, &MainWindow::onFinalizeSignature);
     m_cancelSigAct   = tb->addAction("✖ Cancel Signature",   this, &MainWindow::onCancelSignature);
     m_finalizeSigAct->setVisible(false);
     m_cancelSigAct->setVisible(false);
+    TrCmd::bindAction(m_finalizeSigAct, "sign.finalize", "toolbar");
+    TrCmd::bindAction(m_cancelSigAct, "sign.cancel", "toolbar");
     tb->addSeparator();
 
-    // Print
-    auto* printAct = tb->addAction("Print", this, &MainWindow::onPrintFile);
-    printAct->setShortcut(QKeySequence::Print);
-    printAct->setShortcutContext(Qt::ApplicationShortcut);
-    tb->addSeparator();
-// View mode actions
+    // View mode actions
      QActionGroup* viewModeGroup = new QActionGroup(this);
      viewModeGroup->setExclusive(true);
      m_viewQualityAct = viewModeGroup->addAction("View Quality && Edit Comments");   // 0903 owner: ro nghia hon
      m_viewQualityAct->setCheckable(true);
      m_viewQualityAct->setToolTip("High Quality Single Page and Editable");
+     TrCmd::bindAction(m_viewQualityAct, "view.mode.quality", "toolbar");
      m_viewFastAct = viewModeGroup->addAction("View Fast");
      m_viewFastAct->setCheckable(true);
      m_viewFastAct->setToolTip("Continuous scroll — all pages in one strip  (Ctrl+Shift+C)");
      m_viewFastAct->setShortcut(QKeySequence("Ctrl+Shift+C"));
+     TrCmd::bindAction(m_viewFastAct, "view.mode.fast", "toolbar");
      // 🔴 2026-08-31 owner chot: MAC DINH la View Fast (Continuous). Quality chi de xem net 1 to.
      // Truoc day 3 cho mac dinh MAU THUAN nhau: nut sang Quality, MainWindow::m_fastMode=false,
      // nhung ContinuousView::m_fastMode=true => co luc app dang o Continuous ma nut lai la Quality.
@@ -1616,92 +2772,30 @@ void MainWindow::setupActionBar() {
      });
      tb->addAction(m_viewQualityAct);
      tb->addAction(m_viewFastAct);
+     // NGHIEM THU 1.2/1.3 (muc khoa): nut che do dang chay PHAI sang. Vong 16 tung dat plainToggle cho
+     // hai nut nay => khong nut nao sang, nguoi dung khong biet dang o che do nao. Dung :checked chung
+     // (token toolChkBg, ca 3 theme); chi Comment/Dark con plainToggle.
      tb->addSeparator();
 
-    // Fit Page — fits page to the smaller of width/height (width-only in Continuous mode)
-tb->addAction("Fit Page", this, [this] {
-         auto* t = currentTab();
-         if (!t || !t->doc->isOpen()) return;
-         auto sz = t->doc->pageSize(t->currentPage);
-         if (sz.isEmpty()) return;
-         if (m_fastMode && m_continuousView) {
-             double z = (m_continuousView->viewport()->width() - 40.0) / sz.width();
-             m_continuousView->setZoom(qBound(0.1, z, 10.0));
-         } else if (t->view) {
-            onZoomChanged(qMin(static_cast<double>(t->view->width())  / sz.width(),
-                               static_cast<double>(t->view->height()) / sz.height()));
-            t->view->centerPage();
-        }
-    })->setShortcut(QKeySequence("Ctrl+Shift+F"));
-    tb->addSeparator();
+     // B4 (SPEC_DC): day cac nut phu sang PHAI (Search · … · Share) nhu Adobe
+     {
+         auto* rightSpacer = new QWidget;
+         rightSpacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+         rightSpacer->setStyleSheet(QStringLiteral("background:transparent;"));
+         tb->addWidget(rightSpacer);
+     }
+     // Vong 16: khong them vach phan cach truoc nhom phai (bo sung 7px — het » 1280)
 
-    // Zoom − [%] +
-    auto* zoomOutBtn = new QToolButton;
-    zoomOutBtn->setText("−");
-    zoomOutBtn->setToolTip("Zoom out  (Ctrl+−)");
-    zoomOutBtn->setShortcut(QKeySequence::ZoomOut);
-    tb->addWidget(zoomOutBtn);
+     // Find toolbar
+     m_findTbAct = tb->addAction("Find");
+     m_findTbAct->setToolTip("Find in document  (Ctrl+F)");
+     connect(m_findTbAct, &QAction::triggered, this, [this] {
+         if (m_findBar) m_findBar->showAndFocus();
+     });
+     tb->addAction(m_findTbAct);
+     TrCmd::bindAction(m_findTbAct, "search.find", "toolbar");
+     tb->addSeparator();
 
-    m_zoomEdit = new QLineEdit("100%");
-    m_zoomEdit->setFixedWidth(54);
-    m_zoomEdit->setAlignment(Qt::AlignCenter);
-    m_zoomEdit->setToolTip("Zoom level — type a value and press Enter  (e.g. 150%)");
-    // Style theo theme (set lai trong applyTheme).
-    tb->addWidget(m_zoomEdit);
-
-    auto* zoomInBtn = new QToolButton;
-    zoomInBtn->setText("+");
-    zoomInBtn->setToolTip("Zoom in  (Ctrl+=)");
-    zoomInBtn->setShortcut(QKeySequence::ZoomIn);
-    tb->addWidget(zoomInBtn);
-
-    connect(zoomOutBtn, &QToolButton::clicked, this, [this] {
-        if (auto* t = currentTab()) onZoomChanged(t->zoom - 0.15);
-    });
-    connect(zoomInBtn,  &QToolButton::clicked, this, [this] {
-        if (auto* t = currentTab()) onZoomChanged(t->zoom + 0.15);
-    });
-    connect(m_zoomEdit, &QLineEdit::editingFinished, this, [this] {
-        QString txt = m_zoomEdit->text().remove('%').trimmed();
-        bool ok;
-        double pct = txt.toDouble(&ok);
-        if (ok && pct >= 10.0 && pct <= 1000.0) onZoomChanged(pct / 100.0);
-    });
-    tb->addSeparator();
-
-    // Select — nut chon chu tren TOOLBAR CHINH (dong bo 2 chieu voi nut
-    // "Select" id 10 trong sidebar, SPEC_TEXT_UX_SELECT_COPY muc 1).
-    // Dat CANH cum dieu huong (zoom/Continuous/Fit Page), KHONG de cuoi toolbar
-    // vi de bi tran vao menu overflow, nguoi dung khong nhin thay.
-    m_selectTextAct = new QAction("Select", this);
-    m_selectTextAct->setCheckable(true);
-    m_selectTextAct->setToolTip("Select text (drag to select, Ctrl+C to copy)");
-    m_selectTextAct->setShortcut(QKeySequence("Ctrl+Shift+S"));
-    m_selectTextAct->setShortcutContext(Qt::ApplicationShortcut);
-    connect(m_selectTextAct, &QAction::toggled, this, [this](bool on) {
-        pushToolToViews(on ? PdfGpuView::ViewTool::SelectText : PdfGpuView::ViewTool::Pan,
-                        on ? 10 : 0);
-    });
-    tb->addAction(m_selectTextAct);
-    // Ten de bo do giao dien (UiProbe) tim duoc nut nay (chi doc, khong co quy
-    // tac QSS nao dung ten nay nen khong doi ve ngoai) — cung kieu m_toolButtons.
-    if (QWidget* w = tb->widgetForAction(m_selectTextAct))
-        w->setObjectName(QStringLiteral("actionSelectText"));
-    tb->addSeparator();
-
-    // Dark mode
-    auto* darkAct = tb->addAction("Dark Mode");
-    darkAct->setCheckable(true);
-    m_darkAct = darkAct;
-    connect(darkAct, &QAction::toggled, this, &MainWindow::applyTheme);
-    tb->addSeparator();
-
-    // About
-    tb->addAction("About", this, [this] {
-        AboutDialog dlg(m_darkMode, this);
-        dlg.exec();
-    });
-    tb->addSeparator();
 
     // Translate — nut tren toolbar (giua About va Share app).
     m_translateAct = new QAction("Translate", this);
@@ -1710,6 +2804,7 @@ tb->addAction("Fit Page", this, [this] {
         "Works in both Single and Continuous modes\n"
         "Right-click to reset consent");
     m_translateAct->setShortcut(QKeySequence("Ctrl+Shift+T"));
+    TrCmd::bindAction(m_translateAct, "tools.translate", "toolbar");
     connect(m_translateAct, &QAction::triggered, this, [this]() {
         if (GoogleAuth::checkAndRequest(this)) {
             QMessageBox mb(this);
@@ -1728,42 +2823,100 @@ tb->addAction("Fit Page", this, [this] {
     });
     tb->addAction(m_translateAct);
 
+    auto* resetTranslation = new QAction(QStringLiteral("Reset Translation Consent"), this);
+    TrCmd::bindAction(resetTranslation, "tools.translate.reset", "contextmenu.translate");
+    connect(resetTranslation, &QAction::triggered, this, [this] {
+        GoogleAuth::resetConsent();
+        QMessageBox::information(this, "Translation Reset",
+            "Translation consent has been reset.\nClick Translate again to re-enable.");
+    });
     // Chuot phai nut Translate → Reset Translation Consent (vi tri cu).
     if (auto* translateBtn = qobject_cast<QToolButton*>(tb->widgetForAction(m_translateAct))) {
         translateBtn->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(translateBtn, &QToolButton::customContextMenuRequested,
-                this, [this](const QPoint& pos) {
+                this, [this, resetTranslation](const QPoint& pos) {
             QMenu m(this);
-            m.addAction(
-                "\xE2\x9A\xA0 Reset Translation Consent",
-                [this]() {
-                    GoogleAuth::resetConsent();
-                    QMessageBox::information(
-                        this, "Translation Reset",
-                        "Translation consent has been reset.\n"
-                        "Click Translate again to re-enable.");
-                });
+            m.addAction(resetTranslation);
             m.exec(qobject_cast<QWidget*>(sender())->mapToGlobal(pos));
         });
     }
+
+    // ── TR-AG3: 3 tính năng = 3 NÚT, mỗi nút "xin đồng ý" y như nút Translate ──
+    // Thay hộp Settings của TR-AG1 (owner: "Bỏ công tắc trong Settings … Mỗi tính
+    // năng là 1 nút trên giao diện"). Chưa đồng ý ⇒ nút nằm phẳng, không cổng,
+    // không tệp cấu hình, không chấm trạng thái.
+    tb->addSeparator();
+    makeExtButton(tb, ExtProtectOriginal);   // #4 — không ghi đè bản gốc
+    // Dark mode
+    auto* darkAct = tb->addAction("Dark Mode");
+    darkAct->setCheckable(true);
+    m_darkAct = darkAct;
+    TrCmd::bindAction(darkAct, "view.theme.dark", "toolbar");
+    // DB-01: nut doi giao dien la cong tac trang thai, khong phai cong cu dang chon -> khong to nen nhan.
+    if (auto* b = qobject_cast<QToolButton*>(tb->widgetForAction(darkAct))) b->setProperty("plainToggle", true);
+    connect(darkAct, &QAction::toggled, this, [this](bool on) {
+        applyThemeModeAsync(on ? BrandTheme::Mode::Dark : BrandTheme::Mode::Light);
+    });
+    // Light (GIAO-DIEN-ADOBE §3: View ▸ Theme ▸ Light/Dark/High Contrast — khong dua len toolbar)
+    TrCmd::declare("view.theme.light", "Light theme", "menu");
+    m_lightAct = new QAction(QStringLiteral("Light"), this);
+    m_lightAct->setCheckable(true);
+    TrCmd::bindAction(m_lightAct, "view.theme.light", "menu");
+    connect(m_lightAct, &QAction::toggled, this, [this](bool on) {
+        if (on) applyThemeModeAsync(BrandTheme::Mode::Light);
+    });
+
+    // High Contrast (khong dua len toolbar)
+    TrCmd::declare("view.theme.hc", "High Contrast theme", "menu");
+    m_hcAct = new QAction(QStringLiteral("High Contrast"), this);
+    m_hcAct->setCheckable(true);
+    TrCmd::bindAction(m_hcAct, "view.theme.hc", "menu");
+    connect(m_hcAct, &QAction::toggled, this, [this](bool on) {
+        applyThemeModeAsync(on ? BrandTheme::Mode::HighContrast : BrandTheme::Mode::Light);
+    });
+
+    // About
+    auto* aboutAct = tb->addAction("About", this, [this] {
+        AboutDialog dlg(m_darkMode, this);
+        dlg.exec();
+    });
+    TrCmd::bindAction(aboutAct, "help.about", "toolbar");
+
+    // ── TR-A1 — Feedback: bubble icon + TEXT, visible out on the toolbar ─────
+    m_feedbackAct = new QAction(QStringLiteral("Feedback"), this);
+    m_feedbackAct->setToolTip(QStringLiteral(
+        "Feedback — help us improve the experience, quality and features of TorReader"));
+    m_feedbackAct->setStatusTip(m_feedbackAct->toolTip());
+    TrCmd::bindAction(m_feedbackAct, "help.feedback", "toolbar");
+    connect(m_feedbackAct, &QAction::triggered, this, &MainWindow::openFeedbackDialog);
+    tb->addAction(m_feedbackAct);
+    if (auto* fbBtn = qobject_cast<QToolButton*>(tb->widgetForAction(m_feedbackAct))) {
+        fbBtn->setObjectName(QStringLiteral("feedbackButton"));
+        fbBtn->setIcon(BrandTheme::icon(QStringLiteral("message-square")));
+        fbBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    }
+
     tb->addSeparator();
 
-    // 🔴 2026-09-01 (owner): nut "Join TorReader" ngay ben canh "Share app".
-    // Owner chot: BAM LA MO WEB LUON, khong hien hop thoai trung gian.
-    // "Popup" theo y owner = chu chi dan hien khi RE CHUOT vao nut (tooltip), khong phai dialog.
-    // Phan Sign up / dang nhap Google / Microsoft nam o TRANG WEB, app chi mo dung trang do.
+    // Vong 18 (Z4 nhan viec Z2, loi 7/B4): Join + Share KHONG con nam tren thanh
+    // cong cu — o 1280 chung roi vao "»" (k_overflow.png: 2 bieu tuong nguoi/chia se).
+    // Tinh nang giu nguyen qua Help ▸ Join TorReader / Share TorReader (menu da co
+    // san, dung chung QAction qua TrCmd) — khong mat tinh nang 2.4.3.
     {
-        QAction* joinAct = tb->addAction("Join TorReader", this, [] {
-            QDesktopServices::openUrl(QUrl(QStringLiteral("https://torreader.cloud/login")));
+        QAction* joinAct = new QAction("Join Discord", this);
+        connect(joinAct, &QAction::triggered, this, [] {
+            QDesktopServices::openUrl(QUrl(QStringLiteral("https://discord.gg/GMQYM59rAt")));
         });
+        TrCmd::bindAction(joinAct, "help.join", "toolbar");
         // ⚠️ Moi chu HIEN RA cho nguoi dung phai la TIENG ANH — app khong co tieng Viet
         //    trong menu/tooltip (owner chot 2026-09-01).
         joinAct->setToolTip(QStringLiteral(
-            "Join TorReader for more apps — read DWF, SKP and IFC files"));
+            "Join the TorReader Discord community"));
         joinAct->setStatusTip(joinAct->toolTip());
     }
 
-    tb->addAction("Share app", this, [this] {
+    QAction* shareAct = new QAction("Share app", this);
+    connect(shareAct, &QAction::triggered, this, [this] {
         const QString url = QStringLiteral("https://torreader.cloud/#download");
         QDialog dlg(this);
         dlg.setWindowTitle("Share TorReader PDF");
@@ -1807,12 +2960,22 @@ tb->addAction("Fit Page", this, [this] {
         connect(copyBtn, &QPushButton::clicked, &dlg, [this, url, copyBtn] {
             QGuiApplication::clipboard()->setText(url);
             copyBtn->setText("Copied!");
-            if (statusBar()) statusBar()->showMessage("Link copied to clipboard", 3000);
+            if (statusBar()) showToast("Link copied to clipboard", 3000);
         });
         connect(openBtn, &QPushButton::clicked, &dlg, [url] { QDesktopServices::openUrl(QUrl(url)); });
         connect(closeBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
         dlg.exec();
     });
+    TrCmd::bindAction(shareAct, "help.share", "toolbar");
+
+    // LOI_CHU_2510-2 (Z1): QToolBar het padding-ngang QSS (le vao margin doc) nen
+    // lề PHAI phải tự lo — spacer 6px chốt mép, pill hover của nút cuối không dính cạnh.
+    {
+        auto* trailPad = new QWidget;
+        trailPad->setFixedWidth(6);
+        trailPad->setStyleSheet(QStringLiteral("background:transparent;"));
+        tb->addWidget(trailPad);
+    }
 
     // F1 opens AboutDialog → Shortcuts tab
     auto* f1Act = new QAction(this);
@@ -1823,6 +2986,834 @@ tb->addAction("Fit Page", this, [this] {
         dlg.exec();
     });
     addAction(f1Act);
+    f1Act->setText(QStringLiteral("Keyboard Shortcuts"));
+    TrCmd::declare("help.about.f1", "About / Shortcuts", "shortcut", "F1");   // giu nguyen dong declare cu
+    TrCmd::bindAction(f1Act, "help.about.f1", "shortcut");
+
+    // ── UI-00: khai báo command ngữ cảnh (menu chuột phải dựng lúc bấm) ──
+    // declare an toàn khi gọi nhiều lần (id trùng chỉ bổ sung where, không ghi đè Info đầu tiên).
+    TrCmd::declare("edit.copytext", "Copy text", "contextmenu.page");
+    TrCmd::declare("ocr.page", "Recognize text on this page", "contextmenu.page");
+    TrCmd::declare("ocr.all", "Recognize text on all pages", "contextmenu.page");
+    TrCmd::declare("markup.edittext", "Edit text…", "contextmenu.page");
+    TrCmd::declare("markup.properties", "Properties…", "contextmenu.page");
+    TrCmd::declare("markup.delete", "Delete", "contextmenu.page");
+    TrCmd::declare("page.insert_before", "Insert Pages from File… > Before This Page", "contextmenu.thumbnail");
+    TrCmd::declare("page.insert_after", "Insert Pages from File… > After This Page", "contextmenu.thumbnail");
+    TrCmd::declare("page.delete", "Delete Page…", "contextmenu.thumbnail");
+    TrCmd::declare("page.extract", "Extract to New File…", "contextmenu.thumbnail");
+    TrCmd::declare("page.sendtab", "Send to Tab ▸", "contextmenu.thumbnail");
+    TrCmd::declare("tools.translate.reset", "Reset Translation Consent", "contextmenu.translate");
+
+    // DB-01: chua mo tep thi cac nut can tai lieu bi lam mo (khong co nut "bam duoc ma khong lam gi").
+    m_needDocActs << saveAct << printAct << fitAct << m_selectTextAct << m_handAct
+                  << m_viewQualityAct << m_viewFastAct << m_findTbAct << extractAct << signAct
+                  << m_commentToggleAct;
+    for (QAction* a : m_needDocActs) if (a) a->setEnabled(false);
+}
+
+// ── TR-A1 — Feedback dialog ────────────────────────────────────────────────
+// Non-blocking show() (no nested exec loop): the main window stays responsive
+// while the user records it, and hidden acceptance probes can drive the dialog.
+// Nothing network-related happens until this is called — i.e. until the user
+// actually clicks the Feedback button.
+void MainWindow::openFeedbackDialog()
+{
+    QDesktopServices::openUrl(QUrl(QStringLiteral(
+        "https://discord.com/channels/1571703423479320606/1571704630105342013")));
+}
+
+void MainWindow::setupCommentBar() {
+    // DB-01: thanh Comment nam TRONG vung noi dung (rightPanel), khong chiem ngang rail trai/phai.
+    m_commentBar = new QToolBar("Comment", this);
+    m_commentBar->setObjectName("commentBar");
+    m_commentBar->setMovable(false);
+    m_commentBar->setFloatable(false);
+    m_commentBar->setIconSize(QSize(20, 20));
+    m_commentBar->setToolButtonStyle(Qt::ToolButtonIconOnly);
+
+    m_commentGroup = new QActionGroup(this);
+    m_commentGroup->setExclusive(true);
+
+    struct CmdDef { int id; const char* cmdId; const char* text; const char* tooltip; const char* key; };
+    static const CmdDef kCmds[] = {
+        {7, "markup.text",  "Text",  "Add text  (T)",  "T"},
+        {2, "markup.line",  "Line",  "Line  (L)",      "L"},
+        {3, "markup.arrow", "Arrow", "Arrow",          ""},
+        {4, "markup.rect",  "Rectangle", "Rectangle  (R)", "R"},
+        {5, "markup.ellipse","Ellipse","Ellipse  (E)",  "E"},
+        {6, "markup.cloud", "Cloud", "Cloud  (C)",     "C"},
+        {8, "markup.freehand","Draw", "Draw freehand  (D)", "D"},
+        {9, "markup.highlight","Highlight","Highlight  (K)", "K"},
+    };
+    for (const auto& d : kCmds) {
+        QAction* a = m_commentBar->addAction(QString::fromLatin1(d.text));
+        a->setCheckable(true);
+        a->setToolTip(QString::fromLatin1(d.tooltip));
+        if (d.key && d.key[0] != '\0') {
+            a->setShortcut(QKeySequence(QString::fromLatin1(d.key)));
+            a->setShortcutContext(Qt::ApplicationShortcut);
+        }
+        m_commentGroup->addAction(a);
+        m_commentActs.insert(d.id, a);
+        TrCmd::bindAction(a, QString::fromLatin1(d.cmdId), "commentbar");
+        connect(a, &QAction::triggered, this, [this, d] {
+            if (m_thumbPanel) m_thumbPanel->activateToolFromGrid(d.id);
+        });
+    }
+    m_commentBar->addSeparator();
+    QAction* img = m_commentBar->addAction("Image");
+    img->setToolTip("Insert image");
+    TrCmd::bindAction(img, "markup.image", "commentbar");
+    connect(img, &QAction::triggered, this, &MainWindow::onInsertImage);
+    m_commentActs.insert(100, img);
+
+    // GIAO-DIEN-ADOBE §4.3 (vong 42): mau · day · mo NGAY TREN thanh Comment — keo
+    // dung trang thai voi khoi "Markup style" cua panel trai (mot nguon chan ly,
+    // khong them state thu 2). Chua sync gia tri dau o day vi setupCommentBar chay
+    // TRUOC khi tao ThumbnailPanel — syncCommentInlineFromPanel lam viec do khi bar mo.
+    m_commentBar->addSeparator();
+    m_commentColorBtn = new QPushButton(m_commentBar);
+    m_commentColorBtn->setObjectName("commentSwatch");
+    m_commentColorBtn->setFixedSize(20, 20);
+    m_commentColorBtn->setToolTip(QStringLiteral("Markup color"));
+    m_commentBar->addWidget(m_commentColorBtn);
+    connect(m_commentColorBtn, &QPushButton::clicked, this, [this]{
+        if (!m_thumbPanel) return;
+        const QColor c = QColorDialog::getColor(m_thumbPanel->annotColor(), this, "Markup color");
+        if (c.isValid()) m_thumbPanel->setAnnotColor(c);
+    });
+
+    m_commentWidthCombo = new QComboBox(m_commentBar);
+    m_commentWidthCombo->setObjectName("commentWidth");
+    m_commentWidthCombo->addItems({"1 px", "2 px", "3 px", "4 px", "5 px", "6 px",
+                                   "8 px", "10 px", "12 px", "16 px", "20 px", "24 px"});
+    m_commentWidthCombo->setToolTip(QStringLiteral("Line width"));
+    { QFont mf(BrandTheme::monoFamily()); mf.setPixelSize(12);
+      m_commentWidthCombo->setFont(mf);
+      if (m_commentWidthCombo->lineEdit()) m_commentWidthCombo->lineEdit()->setFont(mf); }
+    m_commentBar->addWidget(m_commentWidthCombo);
+    connect(m_commentWidthCombo, &QComboBox::currentIndexChanged, this, [this](int i){
+        if (!m_thumbPanel || i < 0) return;
+        static const double kVals[] = { 1,2,3,4,5,6,8,10,12,16,20,24 };
+        m_thumbPanel->setAnnotWidth(kVals[qBound(0, i, 11)]);
+    });
+
+    m_commentOpacityCombo = new QComboBox(m_commentBar);
+    m_commentOpacityCombo->setObjectName("commentOpacity");
+    m_commentOpacityCombo->addItems({"25%", "50%", "75%", "100%"});
+    m_commentOpacityCombo->setToolTip(QStringLiteral("Fill opacity"));
+    { QFont mf(BrandTheme::monoFamily()); mf.setPixelSize(12);
+      m_commentOpacityCombo->setFont(mf);
+      if (m_commentOpacityCombo->lineEdit()) m_commentOpacityCombo->lineEdit()->setFont(mf); }
+    m_commentBar->addWidget(m_commentOpacityCombo);
+    connect(m_commentOpacityCombo, &QComboBox::currentIndexChanged, this, [this](int i){
+        if (!m_thumbPanel || i < 0) return;
+        static const int kPct[] = {25, 50, 75, 100};
+        m_thumbPanel->setAnnotFillOpacity(kPct[qBound(0, i, 3)]);
+    });
+
+    // Goi y theo cong cu dang chon (can phai) + nut Close nam CHUNG mot widget gian no:
+    // goi y co the thu hep/cat bot (Ignored + elide) nen Close luon hien, khong bi
+    // dau `>` cua QToolBar nuot khi dock Comments keo rong (B5-CLOSE-OVERFLOW).
+    auto* tail = new QWidget(m_commentBar);
+    tail->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    // Selector theo ID: khai bao tran "background:transparent;" lan xuong con VA vao tooltip cua nut Close
+    // (QToolTip ke thua stylesheet cua widget) => nen tooltip den thui, chu khong doc duoc (UX_THAT r16).
+    tail->setObjectName(QStringLiteral("commentTail"));
+    tail->setStyleSheet(QStringLiteral("QWidget#commentTail { background:transparent; }"));
+    auto* tl = new QHBoxLayout(tail);
+    tl->setContentsMargins(0, 0, 0, 0);
+    tl->setSpacing(0);
+    m_commentHintLabel = new ElidedHintLabel(tail);
+    m_commentHintLabel->setObjectName("commentHint");
+    m_commentHintLabel->setStyleSheet(QStringLiteral("background:transparent; color:%1; font-size:12px; padding-right:8px;")
+        .arg(BrandTheme::qssColor(BrandTheme::tokens().fgDim)));
+    m_commentHintLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    m_commentHintLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    tl->addWidget(m_commentHintLabel, 1);
+
+    // B5 (SPEC_DC): nut Close ben phai thanh Comment — an hang thu 2 + panel
+    // Comments, ve che do doc.
+    auto* closeBtn = new QToolButton(tail);
+    closeBtn->setObjectName(QStringLiteral("commentClose"));
+    closeBtn->setIcon(BrandTheme::icon(QStringLiteral("x")));
+    closeBtn->setIconSize(QSize(18, 18));
+    closeBtn->setFixedSize(28, 28);
+    closeBtn->setAutoRaise(true);
+    closeBtn->setToolTip(QStringLiteral("Close comment tools"));
+    tl->addWidget(closeBtn);
+    m_commentBar->addWidget(tail);
+    connect(closeBtn, &QToolButton::clicked, this, [this] {
+        if (m_commentToggleAct) m_commentToggleAct->setChecked(false);
+    });
+
+    m_commentBar->setVisible(false);
+}
+
+// GIAO-DIEN-ADOBE §4.3: do swatch/cỡ/mo tren thanh Comment theo khoi "Markup style"
+// (panel trai). QSignalBlocker de khong quay lai setter cua panel (vo han).
+void MainWindow::syncCommentInlineFromPanel() {
+    if (!m_thumbPanel) return;
+    if (m_commentColorBtn) {
+        const QColor c = m_thumbPanel->annotColor();
+        m_commentColorBtn->setStyleSheet(
+            QStringLiteral("QPushButton { background:%1; border:1px solid %2; border-radius:10px; padding:0; min-width:20px; max-width:20px; min-height:20px; max-height:20px; }"
+                           "QPushButton:hover { border:1px solid %3; }")
+                .arg(c.name(), BrandTheme::qssColor(BrandTheme::tokens().border),
+                     BrandTheme::qssColor(BrandTheme::tokens().focus)));
+    }
+    if (m_commentWidthCombo && m_thumbPanel->sizeCombo()) {
+        QSignalBlocker b(m_commentWidthCombo);
+        m_commentWidthCombo->setCurrentIndex(m_thumbPanel->sizeCombo()->currentIndex());
+    }
+    if (m_commentOpacityCombo) {
+        QSignalBlocker b(m_commentOpacityCombo);
+        const int pct = m_thumbPanel->annotFillOpacity();
+        m_commentOpacityCombo->setCurrentIndex(pct <= 25 ? 0 : pct <= 50 ? 1 : pct <= 75 ? 2 : 3);
+    }
+}
+
+// DB-01: thanh Comment dung vi tri theo che do xem.
+//  - Fast: nam giua thanh tab va khung xem lien tuc (trong rightLayout).
+//  - Quality: trang nam TRONG QTabWidget nen thanh phai nam ngay duoi thanh tab, trong
+//    chinh m_docTabs, va vung trang bi day xuong bang `pane margin-top`.
+void MainWindow::placeCommentBar() {
+    if (!m_commentBar || !m_docTabs) return;
+    syncCommentInlineFromPanel();   // vong 42: gia tri dau cua mau·day·mo theo panel
+    auto* t = currentTab();
+    const bool open = t && t->doc && t->doc->isOpen();
+    const bool wantVis = open && m_commentToggleAct && m_commentToggleAct->isChecked();
+    // B5 (Z4): dong DOCK PHAI khi tat che do Comment hoac het tai lieu mo. Con o
+    // tab Home/Tools (con tep, che do con bat) thi GIU dock — quay lai tab tep la dung vi tri cu.
+    // TR-AI1: khi sidebar AI đang mở thì khung bên phải thuộc về AI — không đóng.
+    if (m_commentsDock && m_commentsDock->isVisible()
+        && (m_openDocs.isEmpty() || !m_commentToggleAct->isChecked()))
+        setCommentsDockOpen(false);
+    auto* hostLayout = qobject_cast<QVBoxLayout*>(m_docTabs->parentWidget() ? m_docTabs->parentWidget()->layout() : nullptr);
+    const bool inQuality = wantVis && !m_fastMode;
+    if (inQuality) {
+        if (m_commentBar->parentWidget() != m_docTabs) {
+            if (hostLayout) hostLayout->removeWidget(m_commentBar);
+            m_commentBar->setParent(m_docTabs);
+        }
+        const int bh = qMax(40, m_commentBar->sizeHint().height());
+        const QString qss = QStringLiteral("QTabWidget::pane { margin-top:%1px; }").arg(bh);
+        if (m_docTabs->styleSheet() != qss) m_docTabs->setStyleSheet(qss);
+        const int y = m_docTabs->tabBar()->geometry().bottom() + 1;
+        m_commentBar->setGeometry(0, y, m_docTabs->width(), bh);
+        m_commentBar->show();
+        m_commentBar->raise();
+    } else {
+        if (m_commentBar->parentWidget() == m_docTabs) {
+            m_commentBar->setParent(m_docTabs->parentWidget());
+            if (hostLayout) hostLayout->insertWidget(hostLayout->indexOf(m_docTabs) + 1, m_commentBar);
+        }
+        if (!m_docTabs->styleSheet().isEmpty()) m_docTabs->setStyleSheet(QString());
+        m_commentBar->setVisible(wantVis);
+        // B5 (Z4, vong 16): khi hang Comment HIEN o che do Fast ma docTabs van giu
+        // chieu dai toan phan (vua roi khoi tab Home/Tools — applyWelcomeVisibility
+        // cua vong 17b bi gate chua chay) thi bar bi day xuong day. Khoi phuc chieu
+        // cao thanh tab (idempotent) — CHI khi bar thuc su hien va tab tep hien hanh.
+        if (wantVis && m_fastMode && open
+            && m_docTabs->maximumHeight() > m_docTabs->tabBar()->sizeHint().height() + 8)
+            applyWelcomeVisibility();
+    }
+}
+
+// ── B5 (Z4, spec Adobe DC): mo/dong DOCK PHAI chua danh sach Comments ────────
+// ON  : widget Comments cua ThumbnailPanel doi cha sang dock phai (280px) — moi
+//       ket noi/su kien giu nguyen vi no van la cung mot widget, khong nhan ban.
+// OFF : tra ve panel trai (o stack idx 2), dong dock.
+void MainWindow::setCommentsDockOpen(bool on) {
+    if (!m_thumbPanel || !m_commentsDock || !m_commentsDockLay) return;
+    QWidget* panel = m_thumbPanel->commentsPanelWidget();
+    if (!panel) return;
+    QWidget* host = m_commentsHost ? static_cast<QWidget*>(m_commentsHost)
+                                   : static_cast<QWidget*>(m_commentsDock);
+    QLayout* hostLay = m_commentsHostLay ? static_cast<QLayout*>(m_commentsHostLay)
+                                         : static_cast<QLayout*>(m_commentsDockLay);
+    if (on) {
+        if (panel->parentWidget() != host) {
+            panel->setParent(nullptr);
+            hostLay->addWidget(panel);             // reparent + hien trong dock
+        }
+        panel->show();   // B5: panel dang an tu luc tra ve panel trai — phai show
+        m_thumbPanel->setCommentsDetached(true);
+        m_commentsDock->show();
+        // TR-AI1: tab Comments là trang 0 của stack; mở dock ⇒ hiện đúng tab đó.
+        if (m_dockStack && m_commentsHost)
+            m_dockStack->setCurrentWidget(m_commentsHost);
+        if (m_dockTabs && m_dockTabs->currentIndex() != 0) {
+            QSignalBlocker b(m_dockTabs);
+            m_dockTabs->setCurrentIndex(0);
+        }
+        if (m_rightSplit) {   // DB-GD v7: ap lai do rong da keo (mac dinh 280)
+            const int dw = qBound(220, QSettings().value(QStringLiteral("ui/commentsDockWidth"), 280).toInt(), 480);
+            const int tot = m_rightSplit->width();
+            if (tot > 440) m_rightSplit->setSizes({tot - dw, dw});
+        }
+        // Duong nap LAZY cua danh sach Comments truoc day chay khi rail chuyen sang
+        // trang idx 2 — bay gio rail khong con chuyen nua, nen tu goi o day.
+        onCommentsRequested();
+    } else {
+        if (panel->parentWidget() != m_thumbPanel) {
+            panel->setParent(m_thumbPanel);
+            panel->hide();
+        }
+        m_thumbPanel->setCommentsDetached(false);
+        m_commentsDock->hide();
+        // Rail trai khong duoc de o trang Comments (bay gio la o trong).
+        m_thumbPanel->ensureCommentsHome();
+    }
+}
+
+void MainWindow::syncCommentBar(int toolId) {
+    if (!m_commentGroup) return;
+    // DB-01: chon cong cu markup (phim tat T/L/R... hoac luoi) -> tu mo thanh Comment.
+    if (toolId >= 2 && toolId <= 9 && m_commentToggleAct && !m_commentToggleAct->isChecked())
+        m_commentToggleAct->setChecked(true);
+    {
+        QSignalBlocker bg(m_commentGroup);
+        if (auto* c = m_commentGroup->checkedAction()) c->setChecked(false);
+    }
+    for (auto it = m_commentActs.constBegin(); it != m_commentActs.constEnd(); ++it) {
+        if (it.key() == 100) continue;
+        QAction* a = it.value();
+        QSignalBlocker b(a);
+        a->setChecked(it.key() == toolId);
+    }
+    if (m_handAct) {
+        QSignalBlocker b(m_handAct);
+        m_handAct->setChecked(toolId == 0);
+    }
+    if (m_commentHintLabel) {
+        QString h;
+        switch (toolId) {
+        case 2: case 3: h = QStringLiteral("Drag to draw  \u00B7  Shift: constrain angle  \u00B7  Esc: done"); break;
+        case 4: case 5: h = QStringLiteral("Drag to draw  \u00B7  Shift: square / circle  \u00B7  Esc: done"); break;
+        case 6: h = QStringLiteral("Drag to draw a cloud  \u00B7  Esc: done"); break;
+        case 7: h = QStringLiteral("Click to place text  \u00B7  Esc: done"); break;
+        case 8: h = QStringLiteral("Hold and drag to draw  \u00B7  Esc: done"); break;
+        case 9: h = QStringLiteral("Drag across text to highlight  \u00B7  Esc: done"); break;
+        default: h = QStringLiteral("Pick a tool, then click or drag on the page"); break;
+        }
+        m_commentHintLabel->setText(h);
+    }
+}
+
+void MainWindow::setupMenuBar() {
+    auto act = [](const char* id) -> QAction* {
+        for (const QPointer<QObject>& p : TrCmd::targetsOf(QString::fromLatin1(id)))
+            if (auto* a = qobject_cast<QAction*>(p.data())) return a;
+        return nullptr;
+    };
+    auto addShared = [&](QMenu* m, const char* id) {   // dung CHUNG QAction voi toolbar / phim tat
+        if (QAction* a = act(id)) m->addAction(a);
+    };
+
+    QMenuBar* mb = menuBar();
+    mb->setNativeMenuBar(false);
+    mb->show();
+
+    // File
+    {
+        QMenu* m = mb->addMenu(QStringLiteral("&File"));
+        // SPEC_PDF_UI_ADOBE §3: tim action theo id de doi ten/ghim lai (menu dung chung object voi toolbar)
+        auto act_for = [](const char* id) -> QAction* {
+            for (const QPointer<QObject>& p : TrCmd::targetsOf(QString::fromLatin1(id)))
+                if (auto* a = qobject_cast<QAction*>(p.data())) return a;
+            return nullptr;
+        };
+        addShared(m, "file.open");
+        addShared(m, "file.save");
+        addShared(m, "file.saveas");
+        m->addSeparator();
+        addShared(m, "file.print");
+        m->addSeparator();
+        // SPEC_PDF_UI_ADOBE §3: File ▸ Combine Files… · File ▸ Export ▸ Extract All Pages…
+        // Vong 42 (verifier vong 8): phai addAction(aMerge) — lan truoc chi doi TEN action
+        // ma khong gim vao menu nen "Combine Files…" khong hien, Ctrl+M khong co moc menu.
+        if (QAction* aMerge = act_for("org.merge")) {
+            aMerge->setText(QStringLiteral("Combine Files…"));
+            m->addAction(aMerge);
+        } else {
+            addShared(m, "org.merge");
+        }
+        if (QAction* aEx = act_for("org.extractall")) aEx->setText(QStringLiteral("Extract All Pages…"));
+        if (QAction* aEx2 = act_for("org.extractall")) {
+            QMenu* ex = m->addMenu(QStringLiteral("Export"));
+            ex->addAction(aEx2);
+        } else {
+            addShared(m, "org.extractall");
+        }
+        // B2 (SPEC_DC 24/10): File ▸ Properties… (Ctrl+D) — thay khoi "Document" panel trai
+        TrCmd::declare("file.properties", "Properties", "menu", "Ctrl+D");
+        auto* propAct = new QAction(QStringLiteral("Properties…"), this);
+        connect(propAct, &QAction::triggered, this, &MainWindow::onFileProperties);
+        TrCmd::bindAction(propAct, "file.properties", "menu");
+        propAct->setShortcut(QKeySequence("Ctrl+D"));
+        propAct->setShortcutContext(Qt::ApplicationShortcut);
+        m->addAction(propAct);
+        m->addSeparator();
+
+        TrCmd::declare("file.close", "Close Tab", "menu");
+        auto* closeAct = new QAction(QStringLiteral("Close Tab"), this);
+        connect(closeAct, &QAction::triggered, this, [this]{
+            if (m_docTabs && m_docTabs->count() > 0) onTabClose(m_docTabs->currentIndex());
+        });
+        TrCmd::bindAction(closeAct, "file.close", "menu");
+        closeAct->setShortcut(QKeySequence("Ctrl+W"));
+        closeAct->setShortcutContext(Qt::ApplicationShortcut);
+        m->addAction(closeAct);
+
+        TrCmd::declare("file.exit", "Exit", "menu");
+        auto* exitAct = new QAction(QStringLiteral("Exit"), this);
+        connect(exitAct, &QAction::triggered, this, [this]{ close(); });
+        TrCmd::bindAction(exitAct, "file.exit", "menu");
+        m->addAction(exitAct);
+    }
+
+    // Edit
+    {
+        QMenu* m = mb->addMenu(QStringLiteral("&Edit"));
+        addShared(m, "edit.undo");
+        addShared(m, "edit.redo");
+        m->addSeparator();
+        addShared(m, "edit.copytext");
+        addShared(m, "edit.selectall");
+        QMenu* markupMenu = m->addMenu(QStringLiteral("Markup"));
+        auto addMarkup = [this, markupMenu](const char* id, const QString& title,
+                                          std::function<void(int, int)> run) {
+            auto* a = new QAction(title, this);
+            TrCmd::bindAction(a, QString::fromLatin1(id), "menu, contextmenu.page");
+            connect(a, &QAction::triggered, this, [this, run] {
+                if (probeContinuousVisible() || m_selPage < 0 || m_selIdx < 0) return;
+                run(m_selPage, m_selIdx);
+            });
+            a->setEnabled(false);
+            markupMenu->addAction(a);
+            return a;
+        };
+        auto* editMarkup = addMarkup("markup.edittext", QStringLiteral("Edit text…"),
+            [this](int page, int idx) { editSelectedAnnot(page, idx); });
+        auto* propertiesMarkup = addMarkup("markup.properties", QStringLiteral("Properties…"),
+            [this](int page, int idx) { showAnnotProperties(page, idx); });
+        auto* deleteMarkup = addMarkup("markup.delete", QStringLiteral("Delete"),
+            [this](int page, int idx) { deleteSelectedAnnot(page, idx); });
+        connect(markupMenu, &QMenu::aboutToShow, this, [this, editMarkup, propertiesMarkup, deleteMarkup] {
+            bool selected = false;
+            QString type;
+            if (auto* t = currentTab(); t && t->annotMgr && !probeContinuousVisible() && m_selPage >= 0 && m_selIdx >= 0) {
+                bool ok = false;
+                const auto& list = annotsForPage(t, m_selPage, &ok);
+                selected = ok && m_selIdx < list.size();
+                if (selected) type = list[m_selIdx].type;
+            }
+            propertiesMarkup->setEnabled(selected);
+            deleteMarkup->setEnabled(selected);
+            editMarkup->setEnabled(selected && (type == QLatin1String("FreeText") || type == QLatin1String("Note")));
+        });
+        m->addSeparator();
+        // SPEC_PDF_UI_ADOBE §3: Edit ▸ Pages (loi vao page.* hien co — khong tinh nang moi)
+        // Vong 42 (verifier vong 8): 4 muc menu truoc day cmd="" — gim vao id page.* da
+        // declare o tren (A1: moi control = mot command, parity khong con lo hong).
+        {
+            QMenu* pg = m->addMenu(QStringLiteral("Pages"));
+            QMenu* insMenu = pg->addMenu(QStringLiteral("Insert Pages from File…"));
+            auto* insBefore = new QAction(QStringLiteral("Before Current Page"), this);
+            connect(insBefore, &QAction::triggered, this, [this]{
+                auto* t = currentTab(); if (!t || !t->doc || !t->doc->isOpen()) return;
+                pageInsertFromFile(t->currentPage);
+            });
+            TrCmd::bindAction(insBefore, "page.insert_before", "menu");
+            insMenu->addAction(insBefore);
+            auto* insAfter = new QAction(QStringLiteral("After Current Page"), this);
+            connect(insAfter, &QAction::triggered, this, [this]{
+                auto* t = currentTab(); if (!t || !t->doc || !t->doc->isOpen()) return;
+                pageInsertFromFile(t->currentPage + 1);
+            });
+            TrCmd::bindAction(insAfter, "page.insert_after", "menu");
+            insMenu->addAction(insAfter);
+            auto* delAct = new QAction(QStringLiteral("Delete Page…"), this);
+            connect(delAct, &QAction::triggered, this, [this]{
+                auto* t = currentTab(); if (!t || !t->doc || !t->doc->isOpen()) return; pageDeleteAt(t->currentPage);
+            });
+            TrCmd::bindAction(delAct, "page.delete", "menu");
+            pg->addAction(delAct);
+            auto* extAct = new QAction(QStringLiteral("Extract to New File…"), this);
+            connect(extAct, &QAction::triggered, this, [this]{
+                auto* t = currentTab(); if (!t || !t->doc || !t->doc->isOpen()) return; pageExtractAt(t->currentPage);
+            });
+            TrCmd::bindAction(extAct, "page.extract", "menu");
+            pg->addAction(extAct);
+            auto* sendAct = new QAction(QStringLiteral("Send to Tab ▸"), this);
+            connect(sendAct, &QAction::triggered, this, [this]{
+                auto* t = currentTab(); if (!t || !t->doc || !t->doc->isOpen()) return; showThumbnailContextMenu(t->currentPage, QCursor::pos());
+            });
+            TrCmd::bindAction(sendAct, "page.sendtab", "menu");
+            pg->addAction(sendAct);
+        }
+        addShared(m, "view.select");
+        m->addSeparator();
+        addShared(m, "search.find");
+        // Vong 42 (verifier vong 8): muc Find trong menu khong hien Ctrl+F — action
+        // duoc gim vao menu (addShared lay target dau cua search.find) chua co shortcut.
+        // Z4-fix: KHONG gan Ctrl+F khi da co action khac cua cung lenh mang phim nay
+        // (2 action cung Ctrl+F => "Ambiguous shortcut overload" => Ctrl+F khong chay).
+        if (QAction* fa = act("search.find")) {
+            bool taken = false;
+            for (const auto& p2 : TrCmd::targetsOf(QStringLiteral("search.find")))
+                if (auto* a2 = qobject_cast<QAction*>(p2.data()); a2 && a2 != fa
+                    && a2->shortcut() == QKeySequence("Ctrl+F")) { taken = true; break; }
+            if (!taken && fa->shortcut().isEmpty())
+                fa->setShortcut(QKeySequence("Ctrl+F"));
+        }
+        addShared(m, "search.findnext");
+        addShared(m, "search.findprev");
+        m->addSeparator();
+        addShared(m, "tools.translate");
+    }
+
+    // View
+    {
+        QMenu* m = mb->addMenu(QStringLiteral("&View"));
+        QMenu* vm = m->addMenu(QStringLiteral("Viewing Mode"));
+        addShared(vm, "view.mode.fast");
+        addShared(vm, "view.mode.quality");
+        m->addSeparator();
+        addShared(m, "view.zoom.fit");
+        {
+            QMenu* rm = m->addMenu(QStringLiteral("Rotate View"));
+            addShared(rm, "view.rotate.cw");
+            addShared(rm, "view.rotate.ccw");
+            rm->menuAction()->setVisible(false);   // owner 30/11: bo tinh nang xoay
+        }
+
+        // ── TR-T2: hai trang canh nhau ──────────────────────────────────────
+        m->addSeparator();
+        m_twoUpAct = new QAction(QStringLiteral("Two Pages Side by Side"), this);
+        m_twoUpAct->setCheckable(true);
+        m_twoUpAct->setToolTip(QStringLiteral(
+            "Show pages 1+2, 3+4, … on one row (fast viewing mode only)"));
+        connect(m_twoUpAct, &QAction::toggled, this, [this](bool on) {
+            if (on && !m_fastMode) TrCmd::run(QStringLiteral("view.mode.fast"));
+            if (m_continuousView) m_continuousView->setTwoUp(on);
+            showToast(on ? QStringLiteral("Two pages side by side.")
+                         : QStringLiteral("One page at a time."),
+                      2500);
+        });
+        m->addAction(m_twoUpAct);
+
+        // ── TR-T2: bảng lệnh Ctrl+K ─────────────────────────────────────────
+        auto* palAct = new QAction(QStringLiteral("Command Palette…"), this);
+        palAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+K")));
+        palAct->setShortcutContext(Qt::ApplicationShortcut);
+        connect(palAct, &QAction::triggered, this, [this] { showCommandPalette(); });
+        m->addAction(palAct);
+
+        auto* zoomInAct = new QAction(QStringLiteral("Zoom In"), this);
+        connect(zoomInAct, &QAction::triggered, this, []{
+            TrCmd::run(QStringLiteral("view.zoom.in"));
+        });
+        zoomInAct->setProperty("cmdId", "view.zoom.in");
+        zoomInAct->setObjectName("cmd.view.zoom.in.menu");
+        zoomInAct->setShortcuts({QKeySequence("Ctrl+="), QKeySequence("Ctrl++")});
+        zoomInAct->setShortcutContext(Qt::ApplicationShortcut);
+        m->addAction(zoomInAct);
+
+        auto* zoomOutAct = new QAction(QStringLiteral("Zoom Out"), this);
+        connect(zoomOutAct, &QAction::triggered, this, []{
+            TrCmd::run(QStringLiteral("view.zoom.out"));
+        });
+        zoomOutAct->setProperty("cmdId", "view.zoom.out");
+        zoomOutAct->setObjectName("cmd.view.zoom.out.menu");
+        zoomOutAct->setShortcut(QKeySequence("Ctrl+-"));
+        zoomOutAct->setShortcutContext(Qt::ApplicationShortcut);
+        m->addAction(zoomOutAct);
+
+        TrCmd::declare("view.zoom.actual", "Actual Size", "menu");
+        auto* actualSizeAct = new QAction(QStringLiteral("Actual Size"), this);
+        connect(actualSizeAct, &QAction::triggered, this, [this]{
+            if (auto* t = currentTab()) {
+                if (t->doc && t->doc->isOpen()) onZoomChanged(1.0);
+            }
+        });
+        actualSizeAct->setProperty("cmdId", "view.zoom.actual");
+        actualSizeAct->setObjectName("cmd.view.zoom.actual.menu");
+        actualSizeAct->setShortcut(QKeySequence("Ctrl+1"));
+        actualSizeAct->setShortcutContext(Qt::ApplicationShortcut);
+        TrCmd::bindAction(actualSizeAct, "view.zoom.actual", "menu");
+        m->addAction(actualSizeAct);
+
+        TrCmd::declare("view.zoom.fitwidth", "Fit Width", "menu");
+        auto* fitWidthAct = new QAction(QStringLiteral("Fit Width"), this);
+        connect(fitWidthAct, &QAction::triggered, this, [this]{
+            auto* t = currentTab();
+            if (!t || !t->doc || !t->doc->isOpen()) return;
+            auto sz = t->doc->pageSize(t->currentPage);
+            if (sz.isEmpty()) return;
+            if (m_fastMode && m_continuousView) {
+                m_continuousView->setZoom(qBound(0.1, (m_continuousView->viewport()->width() - 40.0) / sz.width(), 10.0));
+                m_continuousView->centerPageHorizontally(t->currentPage);
+            } else if (t->view) {
+                onZoomChanged(static_cast<double>(t->view->width()) / sz.width());
+                t->view->centerPage();
+            }
+        });
+        fitWidthAct->setProperty("cmdId", "view.zoom.fitwidth");
+        fitWidthAct->setObjectName("cmd.view.zoom.fitwidth.menu");
+        fitWidthAct->setShortcut(QKeySequence("Ctrl+2"));
+        fitWidthAct->setShortcutContext(Qt::ApplicationShortcut);
+        TrCmd::bindAction(fitWidthAct, "view.zoom.fitwidth", "menu");
+        m->addAction(fitWidthAct);
+
+        m->addSeparator();
+        {   // Go To: gom 4 lenh nav.* (cac QShortcut van giu phim tat; day la ban menu goi cung ham onPageChanged)
+            QMenu* gm = m->addMenu(QStringLiteral("Go To"));
+            auto addNav = [&](const char* id, const QString& text, std::function<int(DocTab*)> target, const QKeySequence& key = QKeySequence()) {
+                auto* a = new QAction(text, this);
+                connect(a, &QAction::triggered, this, [this, target]{
+                    if (auto* t = currentTab()) {
+                        if (!t->doc || t->doc->pageCount() <= 0) return;
+                        const int n = target(t);
+                        if (n != t->currentPage) onPageChanged(n);
+                    }
+                });
+                if (!key.isEmpty()) {
+                    a->setShortcut(key);
+                    a->setShortcutContext(Qt::ApplicationShortcut);
+                }
+                a->setProperty("cmdId", QString::fromLatin1(id));
+                a->setObjectName(QStringLiteral("cmd.%1.menu").arg(QString::fromLatin1(id)));
+                TrCmd::bindAction(a, QString::fromLatin1(id), QStringLiteral("menu"));
+                gm->addAction(a);
+            };
+            addNav("nav.first", QStringLiteral("First Page"),    [](DocTab*)   { return 0; }, QKeySequence(Qt::Key_Home));
+            addNav("nav.prev",  QStringLiteral("Previous Page"), [](DocTab* t) { return qMax(t->currentPage - 1, 0); });
+            addNav("nav.next",  QStringLiteral("Next Page"),     [](DocTab* t) { return qMin(t->currentPage + 1, t->doc->pageCount() - 1); });
+            addNav("nav.last",  QStringLiteral("Last Page"),     [](DocTab* t) { return t->doc->pageCount() - 1; }, QKeySequence(Qt::Key_End));
+
+            TrCmd::declare("nav.gotopage", "Go to Page…", "menu");
+            auto* goPageAct = new QAction(QStringLiteral("Go to Page…"), this);
+            connect(goPageAct, &QAction::triggered, this, [this]{
+                if (m_pageEdit && m_pageEdit->isEnabled()) {
+                    m_pageEdit->setFocus();
+                    m_pageEdit->selectAll();
+                }
+            });
+            goPageAct->setProperty("cmdId", "nav.gotopage");
+            goPageAct->setObjectName("cmd.nav.gotopage.menu");
+            goPageAct->setShortcut(QKeySequence("Ctrl+Shift+N"));
+            goPageAct->setShortcutContext(Qt::ApplicationShortcut);
+            TrCmd::bindAction(goPageAct, "nav.gotopage", "menu");
+            gm->addAction(goPageAct);
+        }
+        {   // Side Panels: moi muc bam vao nut tab sidebar da dang ky (TrCmd::run luc bam, nen khong can nut ton tai luc dung menu)
+            QMenu* pm = m->addMenu(QStringLiteral("Side Panels"));
+            struct P { const char* id; const char* text; };
+            const P panels[] = {
+                {"sidebar.tab.thumbnails", "Page Thumbnails"}, {"sidebar.tab.bookmarks", "Bookmarks"},
+                {"sidebar.tab.comments", "Comments"}, {"sidebar.tab.properties", "Properties"},
+                {"sidebar.tab.search", "Search"}, {"sidebar.tab.ocr", "OCR"},
+                {"sidebar.tab.signatures", "Signatures"},
+            };
+            for (const P& p : panels) {
+                auto* a = new QAction(QString::fromLatin1(p.text), this);
+                const QString id = QString::fromLatin1(p.id);
+                connect(a, &QAction::triggered, this, [id]{ TrCmd::run(id); });
+                a->setProperty("cmdId", id);
+                a->setObjectName(QStringLiteral("cmd.%1.menu").arg(id));
+                pm->addAction(a);
+            }
+            // SPEC_PDF_UI_ADOBE §3: Show/Hide ▸ Comment Toolbar (toggle da co tren toolbar)
+            if (m_commentToggleAct) pm->addAction(m_commentToggleAct);
+        }
+        {   // F4: Navigation Pane (panel trai: rail + thumbnail...) - nho trang thai trong ui/navPaneOpen
+            TrCmd::declare("view.navpane", "Navigation Pane", "menu", "F4");
+            auto* navPaneAct = new QAction(QStringLiteral("Navigation Pane"), this);
+            navPaneAct->setCheckable(true);
+            navPaneAct->setChecked(true);
+            navPaneAct->setShortcut(QKeySequence(Qt::Key_F4));
+            navPaneAct->setShortcutContext(Qt::ApplicationShortcut);
+            TrCmd::bindAction(navPaneAct, "view.navpane", "menu");
+            connect(navPaneAct, &QAction::toggled, this, [this](bool on) {
+                if (!m_thumbPanel) return;
+                m_thumbPanel->setVisible(on);
+                QSettings().setValue(QStringLiteral("ui/navPaneOpen"), on);
+                if (on && m_splitter) {
+                    QList<int> s = m_splitter->sizes();
+                    if (!s.isEmpty() && s.first() < 150) {
+                        const int w = qBound(150, QSettings().value(QStringLiteral("ui/leftPanelWidth"), 280).toInt(), 600);
+                        const int diff = w - s.first();
+                        s[0] = w;
+                        if (s.size() > 1) s[1] = qMax(200, s[1] - diff);
+                        m_splitter->setSizes(s);
+                    }
+                }
+            });
+            m->addAction(navPaneAct);
+        }
+        {   // Ctrl+L: Full Screen Mode
+            TrCmd::declare("view.fullscreen", "Full Screen Mode", "menu", "Ctrl+L");
+            auto* fsAct = new QAction(QStringLiteral("Full Screen Mode"), this);
+            fsAct->setCheckable(true);
+            fsAct->setShortcut(QKeySequence("Ctrl+L"));
+            fsAct->setShortcutContext(Qt::ApplicationShortcut);
+            TrCmd::bindAction(fsAct, "view.fullscreen", "menu");
+            fsAct->setObjectName(QStringLiteral("cmd.view.fullscreen.menu"));   // Esc thoat Full Screen (escAction)
+            connect(fsAct, &QAction::toggled, this, [this](bool on) {
+                // Windows T4: showNormal() sau Ctrl+L bo trang thai phong to => nho lai truoc khi vao
+                if (on) { setProperty("trFsWasMax", isMaximized()); showFullScreen(); }
+                else if (property("trFsWasMax").toBool()) showMaximized();
+                else showNormal();
+            });
+            m->addAction(fsAct);
+        }
+        QAction* toolsPaneAct = new QAction(tr("Tools Sidebar"), this);
+        toolsPaneAct->setShortcut(QKeySequence(Qt::Key_F9));
+        toolsPaneAct->setShortcutContext(Qt::ApplicationShortcut);
+        TrCmd::bindAction(toolsPaneAct, QStringLiteral("view.toolspane"), QStringLiteral("menu"));
+        connect(toolsPaneAct, &QAction::triggered, this, [this]{
+            if (m_thumbPanel) m_thumbPanel->selectTab(7);
+        });
+        m->addAction(toolsPaneAct);
+        m->addSeparator();
+        {   // B3 (SPEC_DC): View ▸ Show Status Bar — bat/tat thanh trang thai (an mac dinh)
+            TrCmd::declare("view.showstatusbar", "Show Status Bar", "menu");
+            auto* sbAct = new QAction(QStringLiteral("Show Status Bar"), this);
+            sbAct->setCheckable(true);
+            sbAct->setChecked(QSettings().value(QStringLiteral("ui/showStatusBar"), false).toBool());
+            TrCmd::bindAction(sbAct, "view.showstatusbar", "menu");
+            connect(sbAct, &QAction::toggled, this, [this](bool on) {
+                statusBar()->setVisible(on);
+                QSettings().setValue(QStringLiteral("ui/showStatusBar"), on);
+                if (m_statusChip) { m_statusChip->hide(); m_statusChipTimer->stop(); }
+                forceViewRepaint();   // dai GL duoi cung bi sot khi layout doi
+            });
+            m->addAction(sbAct);
+        }
+        {   // GIAO-DIEN-ADOBE §3: View ▸ Theme ▸ Light / Dark / High Contrast
+            QMenu* tm = m->addMenu(QStringLiteral("Theme"));
+            if (m_lightAct) tm->addAction(m_lightAct);
+            addShared(tm, "view.theme.dark");
+            addShared(tm, "view.theme.hc");
+        }
+    }
+
+    {
+        QMenu* m = mb->addMenu(QStringLiteral("&Sign"));
+        addShared(m, "sign.place");
+        addShared(m, "sign.finalize");
+        addShared(m, "sign.cancel");
+    }
+
+    // Tools. Moi muc chay DUNG lenh cua the Tools cu
+    // (quay ve tab tep truoc, roi TrCmd::run) — muc can tai lieu thi mo di khi chua co tep, nhu the cu.
+    // Finalize/Cancel Signature la hai muc cua menu Sign cu (dung chung QAction nhu truoc).
+    {
+        QMenu* m = mb->addMenu(QStringLiteral("&Tools"));
+        m->setObjectName(QStringLiteral("toolsMenu"));
+        auto needDocActs = std::make_shared<QList<QAction*>>();
+        auto item = [this, m, needDocActs](const QString& key, const QString& text, bool needDoc, std::function<void()> fn) {
+            auto* a = new QAction(text, this);
+            a->setObjectName(QStringLiteral("cmd.tools.%1.menu").arg(key));
+            connect(a, &QAction::triggered, this, [this, fn] {
+                if (!m_openDocs.isEmpty()) ensureFileTabActive();   // lenh phia sau do currentTab() quyet
+                fn();
+            });
+            if (needDoc) needDocActs->append(a);
+            m->addAction(a);
+        };
+        const auto cmd = [](const char* id) { return [id] { TrCmd::run(QString::fromLatin1(id)); }; };
+        m->addSection(QStringLiteral("Pages && Files"));
+        item(QStringLiteral("organize"), QStringLiteral("Organize Pages…"), true, [this] {
+            auto* t = currentTab();
+            if (t && t->doc && t->doc->isOpen()) showThumbnailContextMenu(t->currentPage, QCursor::pos());
+        });
+        item(QStringLiteral("combine"), QStringLiteral("Combine Files…"), false, cmd("org.merge"));
+        item(QStringLiteral("export"), QStringLiteral("Export — Extract All Pages…"), true, cmd("org.extractall"));
+        item(QStringLiteral("print"), QStringLiteral("Print…"), true, cmd("file.print"));
+        m->addSection(QStringLiteral("Review && Sign"));
+        item(QStringLiteral("comment"), QStringLiteral("Comment"), true, [this] { if (m_commentToggleAct) m_commentToggleAct->setChecked(true); });
+        item(QStringLiteral("sign"), QStringLiteral("Sign / Certify…"), true, cmd("sign.place"));
+        addShared(m, "sign.finalize");
+        addShared(m, "sign.cancel");
+        item(QStringLiteral("ocr"), QStringLiteral("Recognize Text"), true, cmd("ocr.page"));
+        item(QStringLiteral("translate"), QStringLiteral("Translate"), true, cmd("tools.translate"));
+        // ── TR-T1: 10 nhóm theo SPEC_TOOLS_MENU_250 §1 (cấp 1 = nhóm, cấp 2 = tool).
+        // Chỉ nhóm ĐÃ CÓ tool mới được dựng ⇒ không có mục chết.
+        m->addSeparator();
+        for (const toolcat::Group& g : toolcat::groups()) {
+            QMenu* sub = m->addMenu(g.label);
+            sub->setObjectName(QStringLiteral("toolsGroup.%1").arg(g.id));
+            sub->setIcon(BrandTheme::icon(g.icon));
+            for (const toolcat::Entry& e : g.tools) {
+                auto* a = new QAction(e.label, this);
+                a->setObjectName(QStringLiteral("cmd.tool.%1").arg(e.id));
+                a->setStatusTip(e.hint);
+                a->setToolTip(e.hint);
+                const QString id = e.id;
+                connect(a, &QAction::triggered, this, [this, id] { runToolEntry(id); });
+                if (e.needsDoc) needDocActs->append(a);
+                sub->addAction(a);
+            }
+        }
+        // TR-AG3: KHÔNG còn mục "Settings…" — 3 tính năng mở rộng nay là 3 nút
+        // trên thanh công cụ (xem makeExtButton trong setupToolBar).
+        connect(m, &QMenu::aboutToShow, this, [this, needDocActs] {
+            const bool haveDoc = !m_openDocs.isEmpty();
+            for (QAction* a : *needDocActs) a->setEnabled(haveDoc);
+        });
+    }
+
+    // Window
+    {
+        QMenu* m = mb->addMenu(QStringLiteral("&Window"));
+
+        TrCmd::declare("window.nexttab", "Next Tab", "menu");
+        auto* nextAct = new QAction(QStringLiteral("Next Tab"), this);
+        connect(nextAct, &QAction::triggered, this, [this]{
+            if (!m_docTabs || m_docTabs->count() < 2) return;
+            m_docTabs->setCurrentIndex((m_docTabs->currentIndex() + 1) % m_docTabs->count());
+        });
+        nextAct->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_Tab)});
+        TrCmd::bindAction(nextAct, "window.nexttab", "menu");
+        m->addAction(nextAct);
+
+        TrCmd::declare("window.prevtab", "Previous Tab", "menu");
+        auto* prevAct = new QAction(QStringLiteral("Previous Tab"), this);
+        connect(prevAct, &QAction::triggered, this, [this]{
+            if (!m_docTabs || m_docTabs->count() < 2) return;
+            const int n = m_docTabs->count();
+            m_docTabs->setCurrentIndex((m_docTabs->currentIndex() - 1 + n) % n);
+        });
+        prevAct->setShortcuts({QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Tab)});
+        TrCmd::bindAction(prevAct, "window.prevtab", "menu");
+        m->addAction(prevAct);
+    }
+
+    // Help
+    {
+        QMenu* m = mb->addMenu(QStringLiteral("&Help"));
+        addShared(m, "help.about.f1");
+        addShared(m, "help.about");
+#ifndef TORREADER_STORE_BUILD
+        m->addSeparator();
+        TrCmd::declare("help.update", "Check for Updates...", "menu");
+        auto* updAct = new QAction(QStringLiteral("Check for Updates…"), this);
+        connect(updAct, &QAction::triggered, this, [this]{
+            if (!m_updateChecker) return;
+            m_manualUpdateCheck = true;
+            m_updateChecker->checkForUpdates();
+        });
+        TrCmd::bindAction(updAct, "help.update", "menu");
+        m->addAction(updAct);
+#endif
+        m->addSeparator();
+        addShared(m, "help.join");
+        addShared(m, "help.share");
+    }
 }
 
 // ── File operations ──────────────────────────────────────────────────────────
@@ -1845,6 +3836,166 @@ void MainWindow::probeCloseOpenDoc(int docIdx) {
     if (ti >= 0) onTabClose(ti);
 }
 
+qint64 MainWindow::probePrivateBytes() { return privateBytesNow(); }
+
+void MainWindow::probeHeapStats(qint64& allocated, qint64& committed) {
+    allocated = committed = 0;
+#ifdef Q_OS_WIN
+    const unsigned n = GetProcessHeaps(0, nullptr);
+    if (n == 0 || n > 1024) return;
+    std::vector<HANDLE> heaps(n);
+    if (!GetProcessHeaps(static_cast<DWORD>(n), heaps.data())) return;
+    for (HANDLE h : heaps) {
+        HEAP_SUMMARY hs{}; hs.cb = sizeof(hs);
+        if (HeapSummary(h, 0, &hs)) { allocated += qint64(hs.cbAllocated); committed += qint64(hs.cbCommitted); }
+    }
+#else
+    const struct mallinfo2 mi = mallinfo2();
+    allocated = qint64(mi.uordblks) + qint64(mi.hblkhd);
+    committed = qint64(mi.arena) + qint64(mi.hblkhd);
+#endif
+}
+
+void MainWindow::probeReleaseGlAll() {
+    for (DocTab* t : m_openDocs) if (t && t->view) t->view->probeReleaseGl();
+    if (m_continuousView) m_continuousView->probeReleaseGl();
+}
+
+int MainWindow::probeEvictPageCacheAll() {
+    int n = 0;
+    TimedPdfiumLock lock(__FILE__, __LINE__);
+    const int before = PageCache::entryCount();
+    for (DocTab* t : m_openDocs) {
+        if (!t || !t->doc) continue;
+        const int pc = t->doc->pageCount();
+        for (int p = 0; p < pc; ++p) PageCache::invalidate(t->doc->raw(), p);
+    }
+    n = before - PageCache::entryCount();
+    return n;
+}
+
+qint64 MainWindow::probeGlContextBytes() {
+    QOffscreenSurface surf; surf.create();
+    QOpenGLContext ctx; ctx.setFormat(QSurfaceFormat::defaultFormat());
+    if (!ctx.create() || !ctx.makeCurrent(&surf)) return 0;
+    const qint64 a = privateBytesNow();
+    QOpenGLContext* c2 = new QOpenGLContext; c2->setFormat(QSurfaceFormat::defaultFormat()); c2->setShareContext(&ctx);
+    qint64 d = 0;
+    if (c2->create() && c2->makeCurrent(&surf)) {
+        QOpenGLFramebufferObject fbo(16, 16);
+        c2->functions()->glClear(GL_COLOR_BUFFER_BIT); c2->functions()->glFinish();
+        d = privateBytesNow() - a;
+        c2->doneCurrent();
+    }
+    delete c2;
+    ctx.doneCurrent();
+    return qMax<qint64>(0, d);
+}
+
+QString MainWindow::probeBangKe(qint64 r0, qint64 r1, int nPoolClosed, qint64 r2, qint64 r3, int nPagesEvicted, qint64 pageCacheBytes,
+                                qint64 glFreed, qint64 heapAlloc, qint64 heapCommit, qint64 glCtxOne,
+                                const std::function<qint64()>& closeAll) const {
+    auto MB = [](qint64 b){ return double(b) / 1048576.0; };
+    // Tung khoan DEM TRUC TIEP (bo nho ma app tu cap phat va biet kich thuoc).
+    qint64 tabCache = 0, regionCache = 0, gpuImg = 0, gpuVec = 0, vecCpu = 0, previewB = 0;
+    int nDocMain = 0;
+    for (DocTab* t : m_openDocs) {
+        if (!t) continue;
+        ++nDocMain;
+        if (t->renderer) { tabCache += t->renderer->tabCacheBytes(); regionCache += t->renderer->regionCacheBytes(); }
+        if (t->view) { gpuImg += t->view->bytesHeldImages(); gpuVec += t->view->bytesVectorLayer(); }
+        for (const QImage& pi : t->previewImgs) previewB += pi.sizeInBytes();   // 1.6 (C/D): anh xem truoc giu trong DocTab
+        for (const auto& vl : t->vecLayers) if (vl) vecCpu += vl->approxBytes();
+    }
+    const qint64 contImg = m_continuousView ? m_continuousView->bytesPageImages() : 0;
+    const qint64 contLow = m_continuousView ? m_continuousView->bytesPageLowRes() : 0;
+    const qint64 overlays = m_continuousView ? m_continuousView->bytesOverlays() : 0;
+    int nThumb = 0;
+    const qint64 thumbB = m_thumbPanel ? m_thumbPanel->bytesThumbs(&nThumb) : 0;
+    const qint64 pageCache = pageCacheBytes;   // chup TRUOC khi quy khoan 2 dong het trang
+    const qint64 gpuTex = g_gpuTexBytes.loadRelaxed();
+    // Khoan DO GIAN TIEP (quy khoan): dong cac pool doc ranh roi do RIENG tut bao nhieu = bo nho noi bo
+    // PDFium (cay doi tuong, xref, font, anh giai nen) cua cac doc do. Tai lieu chinh cung la FPDF_DOCUMENT
+    // cung tep ⇒ UOC bang cung muc MB/doc (ghi ro la uoc).
+    const qint64 poolFreed   = qMax<qint64>(0, r0 - r1);
+    const double perDoc      = nPoolClosed > 0 ? double(poolFreed) / nPoolClosed : 0.0;
+    const qint64 mainDocsEst = qint64(perDoc * nDocMain);
+    const qint64 pagesFreed  = qMax<qint64>(0, r2 - r3);   // FPDF_PAGE da parse trong PageCache (khong nam trong "anh trang")
+    const qint64 nen         = g_privateBaseline;
+    int nViews = 0; for (DocTab* t : m_openDocs) if (t && t->view) ++nViews;
+    const qint64 glCtxEst = glCtxOne * nViews;   // moi tab = mot QOpenGLWidget = mot context GL (driver cap bo nho rieng cho no)
+    // 1028: pageCache la UOC LUONG (w*h*4) cua chinh cac FPDF_PAGE ma quy khoan 2 da DO (pagesFreed) -> KHONG cong hai lan.
+    const qint64 tabCounted = tabCache + regionCache + contImg + contLow + overlays + gpuImg + gpuVec + vecCpu + thumbB + previewB;
+    const qint64 direct = tabCounted + gpuTex;
+    // Heap da commit nhung dang TRONG (phan manh / bo dem cua bo cap phat) — DO truc tiep (HeapSummary | mallinfo2)
+    // o CUOI quy khoan (sau khi r3 da tra phan tra duoc) nen khong trung voi phan RIENG tut (poolFreed/pagesFreed).
+    // Khong phai ro ri: bo nho nay chua duoc tra ve he dieu hanh nhung khong thuoc doi tuong nao.
+    const qint64 heapFree = qMax<qint64>(0, heapCommit - heapAlloc);
+    qint64 stacksNow = 0, dllNow = 0; int nThr = 0; vmBreakdown(stacksNow, dllNow, nThr);
+    const qint64 stackGrow = qMax<qint64>(0, stacksNow - g_stacksBaseline);   // phan tang them so voi "nen"
+    const qint64 dllGrow   = qMax<qint64>(0, dllNow - g_dllDataBaseline);
+    // 1028: quy khoan 4 — dong HET tab roi do RIENG tut. Phan tut tru cac khoan da dem rieng cua tab va context GL
+    // = tai lieu chinh + moi doi tuong khac cua tab (annot, widget, vung lam viec...) — DO, thay cho UOC "so doc x MB/doc".
+    // Phan RIENG con lai sau khi dong het tab (so voi nen) KHONG thuoc tab nao = cap tien trinh.
+    const qint64 rBefore = r3 - glFreed;   // = RIENG ngay sau quy khoan 3 (khong tinh phan do probeGlContextBytes de lai)
+    const qint64 rClosed = closeAll ? closeAll() : -1;
+    const bool measuredClose = rClosed >= 0;
+    const qint64 closeDrop = measuredClose ? qMax<qint64>(0, rBefore - rClosed) : 0;
+    const qint64 mainDocs = measuredClose ? qMax<qint64>(0, closeDrop - tabCounted - gpuTex - glCtxEst) : mainDocsEst;
+    const qint64 conLai = r0 - nen - direct - poolFreed - mainDocs - pagesFreed - glFreed - heapFree - glCtxEst
+                        - stackGrow - dllGrow;
+    const double pct = r0 > 0 ? 100.0 * double(conLai) / double(r0) : 0.0;
+    auto row = [&](const QString& ten, qint64 b, const QString& ghiChu = QString()) {
+        return QStringLiteral("BANGKE | %1 | %2 MB%3\n").arg(ten, -62).arg(MB(b), 7, 'f', 0)
+                   .arg(ghiChu.isEmpty() ? QString() : QStringLiteral("  (") + ghiChu + QLatin1Char(')'));
+    };
+    QString o;
+    o += row(QStringLiteral("RIENG (commit) truoc quy khoan"), r0);
+    o += row(QStringLiteral("nen app rong (RIENG luc mo tep dau)"), nen, QStringLiteral("do"));
+    o += row(QStringLiteral("anh raster theo tab (kho anh renderer)"), tabCache, QStringLiteral("dem"));
+    o += row(QStringLiteral("cache vung/tile trong RAM (renderer)"), regionCache, QStringLiteral("dem"));
+    o += row(QStringLiteral("ContinuousView anh day du + anh tho"), contImg + contLow, QStringLiteral("dem"));
+    o += row(QStringLiteral("ContinuousView lop chu thich ngoai/vung net/ban ve do"), overlays, QStringLiteral("dem"));
+    o += row(QStringLiteral("PdfGpuView (Single) anh + lop vector"), gpuImg + gpuVec, QStringLiteral("dem"));
+    o += row(QStringLiteral("lop vector CPU (Continuous)"), vecCpu, QStringLiteral("dem"));
+    o += row(QStringLiteral("thumbnail (%1 o)").arg(nThumb), thumbB, QStringLiteral("dem"));
+    o += row(QStringLiteral("anh xem truoc tu cache dia (DocTab::previewImgs; ban trong view da nam o dong tren)"), previewB, QStringLiteral("dem"));
+    {   // 1.6: cache tren DIA va handle mo som — KHONG tinh vao RAM (de ban ke minh bach)
+        qint64 diskB = 0; int diskN = 0;
+        const QDir pd(PreviewCache::dir());
+        for (const QFileInfo& fi : pd.entryInfoList({QStringLiteral("*.trpv")}, QDir::Files)) { diskB += fi.size(); ++diskN; }
+        o += QStringLiteral("BANGKE | bo dem anh xem truoc TREN DIA (%1 tep, tran %2 MB) | %3 MB  (dia, khong phai RAM; khong cong)\n")
+                 .arg(diskN).arg(PreviewCache::kMaxBytes / 1048576).arg(MB(diskB), 7, 'f', 1);
+        o += QStringLiteral("BANGKE | handle PDFium mo som (EarlyOpen) | 0 MB  (CHINH la tai lieu cua tab dau: khong them handle, da tinh trong 'tai lieu chinh')\n");
+    }
+    o += row(QStringLiteral("PageCache (UOC w*h*4, KHONG cong: da nam trong dong FPDF_PAGE ben duoi)"), pageCache, QStringLiteral("dem, khong cong"));
+    o += row(QStringLiteral("GPU texture"), gpuTex, QStringLiteral("dem"));
+    o += row(QStringLiteral("PDFium noi bo: %1 pool doc ranh").arg(nPoolClosed), poolFreed,
+             QStringLiteral("DO bang quy khoan %1 MB/doc").arg(perDoc / 1048576.0, 0, 'f', 0));
+    o += row(QStringLiteral("tai lieu chinh + doi tuong khac cua %1 tab").arg(nDocMain), mainDocs,
+             measuredClose ? QStringLiteral("DO bang quy khoan 4: dong het tab tut %1 MB, tru cac khoan dem rieng cua tab").arg(MB(closeDrop), 0, 'f', 0)
+                           : QStringLiteral("UOC = so doc x MB/doc o tren"));
+    o += row(QStringLiteral("PDFium noi bo: %1 FPDF_PAGE da parse trong PageCache").arg(nPagesEvicted), pagesFreed,
+             QStringLiteral("DO bang quy khoan: dong trang roi do RIENG"));
+    o += row(QStringLiteral("bo nho phia driver GL (FBO, texture, VBO cua cac view)"), glFreed,
+             QStringLiteral("DO bang quy khoan: tra tai nguyen GL roi do RIENG"));
+    o += row(QStringLiteral("context GL cua %1 tab (driver)").arg(nViews), glCtxEst,
+             QStringLiteral("DO: tao them 1 context GL = %1 MB, nhan so tab").arg(MB(glCtxOne), 0, 'f', 0));
+    o += row(QStringLiteral("heap con TRONG sau thu hoi (phan manh / dem cap phat)"), heapFree,
+             QStringLiteral("DO cuoi: commit %1 MB - dang cap phat %2 MB").arg(MB(heapCommit), 0, 'f', 0).arg(MB(heapAlloc), 0, 'f', 0));
+    o += row(QStringLiteral("ngan xep %1 luong da commit (tang them so voi nen)").arg(nThr), stackGrow,
+             QStringLiteral("DO: tong StackBase-StackLimit moi luong = %1 MB, nen = %2 MB").arg(MB(stacksNow), 0, 'f', 1).arg(MB(g_stacksBaseline), 0, 'f', 1));
+    o += row(QStringLiteral("vung ghi duoc cua DLL (tang them so voi nen)"), dllGrow,
+             QStringLiteral("DO: VirtualQuery MEM_IMAGE ghi duoc = %1 MB, nen = %2 MB").arg(MB(dllNow), 0, 'f', 1).arg(MB(g_dllDataBaseline), 0, 'f', 1));
+    o += row(QStringLiteral("CON LAI chua giai thich (cap tien trinh, khong thuoc tab nao)"), conLai,
+             measuredClose ? QStringLiteral("RIENG sau khi dong het tab = %1 MB, nen = %2 MB, ngoai heap luc cuoi quy khoan = %3 MB")
+                                 .arg(MB(rClosed), 0, 'f', 0).arg(MB(nen), 0, 'f', 0).arg(MB(r3 - glFreed - heapCommit), 0, 'f', 0)
+                           : QStringLiteral("cuoi quy khoan: ngoai heap = RIENG - heap commit = %1 MB").arg(MB(r3 - glFreed - heapCommit), 0, 'f', 0));
+    o += QStringLiteral("BANGKE: CON LAI = %1 MB = %2% RIENG (muc an toan <= 10%) => %3\n")
+             .arg(MB(conLai), 0, 'f', 0).arg(pct, 0, 'f', 1).arg(qAbs(pct) <= 10.0 ? QStringLiteral("DAT") : QStringLiteral("CHUA"));
+    return o;
+}
+
 QString MainWindow::probeMemBreakdown() const {
     // Bai do 31/08: liet ke TUNG kho anh dang giu, de biet 95% RAM nam o dau.
     auto MB = [](qint64 b){ return double(b) / 1048576.0; };
@@ -1865,8 +4016,31 @@ QString MainWindow::probeMemBreakdown() const {
     qint64 contLow = m_continuousView ? m_continuousView->bytesPageLowRes() : 0;
     int    nImg    = m_continuousView ? m_continuousView->countPageImages() : 0;
     int    nLow    = m_continuousView ? m_continuousView->countPageLowRes() : 0;
-    const qint64 tong = tabCache + contImg + contLow
-                      + PdfRenderer::globalCacheBytes() + PageCache::totalBytes();
+    // Cac khoan khac: vector CPU cua cac tab (Continuous), thumbnail, thumbnail pixmap.
+    qint64 vecCpu = 0; int nVec = 0;
+    for (DocTab* t : m_openDocs) {
+        if (!t) continue;
+        for (const auto& vl : t->vecLayers) if (vl) { vecCpu += vl->approxBytes(); ++nVec; }
+    }
+    int nThumb = 0;
+    const qint64 thumbB = m_thumbPanel ? m_thumbPanel->bytesThumbs(&nThumb) : 0;
+    // 🔴 1027 (CHECKLIST 7.4): globalCacheBytes() = TONG cua tabCacheBytes() tung tab (cung kho anh)
+    // nen KHONG cong lan nua — ban cu cong ca hai => "dem duoc" phong len 164 MB va che mat khoang
+    // chua giai thich. Them thumbnail + lop vector CPU; con lai ghi rieng, ro rang, o dong "CON LAI".
+    const qint64 tong = tabCache + contImg + contLow + PageCache::totalBytes() + vecCpu + thumbB;
+    const qint64 tongAll = tong + gpuImg + gpuVec;
+    const qint64 riengNow = privateBytesNow();
+    const qint64 nen = g_privateBaseline;
+    const qint64 conLai = riengNow - nen - tongAll;
+    const int nDocLive = PdfCloseTrace::liveDocs();
+    const QString extra = QStringLiteral(
+        "  Thumbnail=%1MB (%2 o) | lop vector CPU (Continuous)=%3MB (%4 lop)\n"
+        "  RIENG hien tai=%5MB | nen app rong (luc mo tep dau)=%6MB | dem duoc=%7MB\n"
+        "  CON LAI chua dem truc tiep=%8MB = bo nho noi bo PDFium cua %9 doc dang mo (tai lieu chinh + pool handle:"
+        " cay doi tuong, xref, font, anh giai nen cache) + heap Qt/GL/driver\n")
+        .arg(MB(thumbB), 0, 'f', 0).arg(nThumb).arg(MB(vecCpu), 0, 'f', 0).arg(nVec)
+        .arg(MB(riengNow), 0, 'f', 0).arg(MB(nen), 0, 'f', 0).arg(MB(tongAll), 0, 'f', 0)
+        .arg(MB(conLai), 0, 'f', 0).arg(nDocLive);
     return QString("  so tab=%1 | anh raster theo tab=%2MB | globalCache=%3MB | PageCache=%4MB (%5 trang)\n"
                    "  ContinuousView: anh day du=%6MB (%7 trang) | anh tho=%8MB (%9 trang)\n"
                    "  PdfGpuView (view Single, MOI TAB mot bo, giu ca khi an):"
@@ -1874,10 +4048,8 @@ QString MainWindow::probeMemBreakdown() const {
                     "  GPU texture: %13MB (%14 cai)\n"
                     // 🔴 LƯỢT 27 (săn rò): CÂN BẰNG handle PDFium TOÀN CỤC — đọc được
                     // cả khi tab đã đóng (m_openDocs rong). docMo/poolMo=0 ⇒ moi
-                    // FPDF_DOCUMENT/pool doc da FPDF_CloseDocument. pageMo AM la do
-                    // trang ve bang pool handle + heavyPrivPage mo FPDF_LoadPage THÔ
-                    // (khong tang g_pdfiumPageOpen) nhung dong qua closePage (tang
-                    // g_pdfiumPageClose) => lech dem, KHONG phai ro handle. doomed/
+                    // FPDF_DOCUMENT/pool doc da FPDF_CloseDocument. pageMo AM (da sua 1027:
+                    // mo dem o PdfCloseTrace::openPage, dong o closePage). doomed/
                     // orphan>0 luc docMo=0 moi la ro FPDF_PAGE that; liveDocs=0 ⇒
                     // PdfCloseTrace khong con doc nao.
                     "  SO HANDLER: docMo=%15 poolMo=%16 pageMo=%17 | liveDocs=%18 PageCache doomed=%19 orphan=%20 deadDocs=%21\n"
@@ -1887,14 +4059,15 @@ QString MainWindow::probeMemBreakdown() const {
         .arg(MB(PageCache::totalBytes()), 0, 'f', 0).arg(PageCache::entryCount())
         .arg(MB(contImg), 0, 'f', 0).arg(nImg)
         .arg(MB(contLow), 0, 'f', 0).arg(nLow)
-        .arg(MB(tong + gpuImg + gpuVec), 0, 'f', 0)
+        .arg(MB(tongAll), 0, 'f', 0)
         .arg(MB(gpuImg), 0, 'f', 0).arg(MB(gpuVec), 0, 'f', 0)
         .arg(MB(g_gpuTexBytes.loadRelaxed()), 0, 'f', 0).arg(g_gpuTexAlive.loadRelaxed())
         .arg(g_pdfiumDocOpen.loadRelaxed()  - g_pdfiumDocClose.loadRelaxed())
         .arg(g_pdfiumPoolOpen.loadRelaxed() - g_pdfiumPoolClose.loadRelaxed())
         .arg(g_pdfiumPageOpen.loadRelaxed() - g_pdfiumPageClose.loadRelaxed())
         .arg(PdfCloseTrace::liveDocs())
-        .arg(PageCache::doomedCount()).arg(PageCache::orphanCount()).arg(PageCache::deadDocCount());
+        .arg(PageCache::doomedCount()).arg(PageCache::orphanCount()).arg(PageCache::deadDocCount())
+        + QLatin1Char('\n') + extra.trimmed();
 }
 
 // 🔴 LƯỢT 30 (VIỆC 1 — DO RAM): các hàm soi kho bo nho cho --ram-probe.
@@ -1960,6 +4133,9 @@ QString MainWindow::probeRamBreakdown() const {
 
 void MainWindow::setViewMode(bool fastMode) {
     m_fastMode = fastMode;
+    // SPEC_ADOBE §2: ô chế độ xem trên status bar
+    if (m_statusMode) m_statusMode->setText(fastMode ? QStringLiteral("View: Fast") : QStringLiteral("View: Quality"));
+    placeCommentBar();
     // 🔴 Dong bo NUT theo mode THUC TE. setChecked() khong phat triggered() nen khong lap vo tan.
     // Thieu buoc nay thi moi duong doi mode KHONG qua thanh cong cu (khoi dong, phim tat, phuc hoi
     // phien cu) deu lam nut lech voi trang thai that.
@@ -2006,6 +4182,19 @@ void MainWindow::setViewMode(bool fastMode) {
             // scrollToPage(currentPage) — currentPage la trang o TAM, scrollToPage no
             // keo DINH trang do len dau ⇒ tam lech, vi tri bi troi dan moi lan doi che do.
             m_continuousView->restoreScrollY(t->contPosSaved ? t->contScrollY : 0);
+            // L4: dam bao ContinuousView co ngay ban mo cho trang hien tai tu cache muc thap
+            if (!m_continuousView->hasPageImage(t->currentPage)) {
+                QImage ph = t->renderer ? t->renderer->bestCachedForPage(t->currentPage) : QImage();
+                if (ph.isNull() && m_thumbPanel)
+                    ph = m_thumbPanel->thumbnailForPage(t->currentPage);
+                if (!ph.isNull())
+                    m_continuousView->setPageLowRes(t->currentPage, ph);
+            }
+            // Checklist 3.3: o Quality nguoi dung da doi trang (contScrollY chi cap nhat khi o Fast) ⇒ offset da
+            // luu la cua trang CU. Neu trang giua khung khac trang hien hanh thi dua ve dung trang do; khi da
+            // khop thi khong dong vao (giu nguyen chong troi vi tri cua 33b).
+            if (m_continuousView->currentPage() != t->currentPage)
+                m_continuousView->scrollToPage(t->currentPage, "setViewMode-sync");
         }
     } else {
         // Quality mode: show tab widget normally, hide continuous view
@@ -2016,8 +4205,17 @@ void MainWindow::setViewMode(bool fastMode) {
         if (t && t->doc->isOpen()) {
             t->view->setZoom(t->zoom);
             t->renderer->cancelPending();
+            // L4: Nap ngay placeholder tu cache muc thap de khong bi trang man hinh trong luc cho render
+            QImage ph = t->renderer ? t->renderer->bestCachedForPage(t->currentPage) : QImage();
+            if (ph.isNull() && m_thumbPanel)
+                ph = m_thumbPanel->thumbnailForPage(t->currentPage);
+            if (!ph.isNull())
+                t->view->setPlaceholder(ph);
             t->renderer->setSuppressFullQuality(t->currentPage, false);
             t->renderer->requestPage(t->currentPage, t->zoom);
+            PageCache::pin(t->doc->raw(), t->currentPage);
+            PageCache::prefetch(t->doc->raw(), t->currentPage);
+            schedulePagePrefetch();
         }
     }
     // 🔴 LƯỢT 37 (reviewer lỗi 2): setViewMode(true) ở trên LUÔN show ContinuousView + ép
@@ -2030,9 +4228,32 @@ void MainWindow::setViewMode(bool fastMode) {
 // ── File operations ──────────────────────────────────────────────────────────
 
 void MainWindow::onOpenFile() {
+#ifdef Q_OS_WIN
+    // UX_THAT u7: hop thoai cua he thong chay o luong rieng (xem WinOpenDialog.h); UI khong dung 220-350 ms luc mo/dong hop thoai.
+    if (m_openDlgBusy) return;
+    m_openDlgBusy = true;
+    const QString start = dialogStartDir();
+    const quintptr owner = quintptr(winId());
+    QPointer<MainWindow> self(this);
+    QtConcurrent::run([self, start, owner] {
+        bool ok = false;
+        const QString path = winPickPdfOpen(owner, QStringLiteral("Open PDF"), start, &ok);
+        QMetaObject::invokeMethod(qApp, [self, path, ok] {
+            if (!self) return;
+            self->m_openDlgBusy = false;
+            QString p = path;
+            if (!ok) p = QFileDialog::getOpenFileName(self, "Open PDF", dialogStartDir(), "PDF Files (*.pdf)");   // khong tao duoc hop thoai: dung QFileDialog
+            rememberDialogDir(p);
+            if (!p.isEmpty()) self->openFile(p);
+        }, Qt::QueuedConnection);
+    });
+    return;
+#else
     QString path = QFileDialog::getOpenFileName(
-        this, "Open PDF", {}, "PDF Files (*.pdf)");
+        this, "Open PDF", dialogStartDir(), "PDF Files (*.pdf)");
+    rememberDialogDir(path);
     if (!path.isEmpty()) openFile(path);
+#endif
 }
 
 void MainWindow::showNotePopup(const QString& text, const QString& author) {
@@ -2057,13 +4278,37 @@ void MainWindow::hideNotePopup() {
 }
 
 void MainWindow::onSaveFile() {
-    auto* t = currentTab();
+    saveFile(currentTab());
+}
+
+void MainWindow::saveFile(DocTab* t) {
     if (!t) return;
+    if (deferForMarkup(t, [this, t] { saveFile(t); })) return;
     if (!t->dirty) {
-        statusBar()->showMessage("No unsaved changes", 2000);
+        showToast("No unsaved changes", 2000);
         return;
     }
-    const QString original = t->originalPath;
+    BusyCursor busy;   // UX gate 28/10: luu dong bo 0,5-0,6 s tren tai lieu nhieu binh luan => con tro cho
+    // ── TR-AG1 #4 (SPEC_AGENTIC §3): "Không bao giờ ghi đè bản gốc" ──────────
+    // Bật công tắc ⇒ ĐỔI ĐÍCH GHI sang "<tên> (TorReader).pdf" / "(TorReader 2).pdf"
+    // cạnh tệp gốc; mọi bước còn lại (ghi tmp, thay tệp, mở lại, xoá bản nháp) dùng
+    // CHUNG đường cũ nên không có đường ghi thứ hai. Tắt ⇒ đi tiếp y nguyên.
+    QString original = t->originalPath;
+    if (!m_pendingCopyDest.isEmpty()) {
+        // Lần lưu trước CHƯA xong (đường lưu của 2.5.0 chia nhiều nhịp). Không
+        // được tính lại đích giữa chừng — sẽ ghi đè đúng bản sao vừa tạo.
+        showToast(QStringLiteral("Save already in progress…"), 1500);
+        return;
+    }
+    if (extfeat::protectOriginal() && !t->pristinePath.isEmpty()) {
+        const QString dest = nextCopyPath(t->pristinePath);
+        if (!dest.isEmpty()) {
+            original = dest;
+            m_pendingCopyDest = dest;
+            qWarning().noquote() << "[ext4] Ctrl+S -> ban sao:" << dest
+                                 << "(goc giu nguyen:" << t->pristinePath << ")";
+        }
+    }
     const QString prevFile = t->doc->filePath();
     const QString tmp      = makeTmpPath(original);
 
@@ -2076,28 +4321,133 @@ void MainWindow::onSaveFile() {
 
     // 2. Flush the in-memory document (page edits + annotations) to a temp file
     //    (the document is still open, so FPDF_SaveAsCopy can read it).
+    auto saveFailed = [this, t, tmp]() {
+        // P1b (0921): bao RO ly do — nhat la khi /AP FreeText ngoai khong va duoc.
+        // tmp la ban nhap, KHONG duoc thay the tep goc ⇒ don no di.
+        QFile::remove(tmp);
+        QMessageBox::warning(this, "Save",
+            "Couldn't save — your original file has not been changed.\n\n" + t->annotMgr->userError());
+        onSaveAsFile();
+    };
     if (t->annotMgr) {
         t->annotMgr->setDocument(t->doc->raw(), tmp);
-        if (!t->annotMgr->saveDocument()) {
-            // P1b (0921): bao RO ly do — nhat la khi /AP FreeText ngoai khong va duoc.
-            // tmp la ban nhap, KHONG duoc thay the tep goc ⇒ don no di.
-            QFile::remove(tmp);
-            QMessageBox::warning(this, "Save",
-                "Lưu thất bại — tệp gốc CHƯA bị thay đổi.\n\n" + t->annotMgr->lastError());
-            onSaveAsFile(); return;
-        }
+        if (m_saveSync) {
+            if (!t->annotMgr->saveDocument()) { saveFailed(); return; }
+        } else if (!t->annotMgr->saveDocumentWrite()) { saveFailed(); return; }
     }
 
+    // UX_THAT 6.3: ghi tmp xong (~70 ms) thi tra vong lap 1 nhip roi moi dong+mo lai (~170 ms), de
+    // khong chan UI >200 ms lien. Trong nhip do chan chuot/phim/dong cua so (tai lieu van mo, tmp da
+    // ghi: thao tac chen vao se mat khi mo lai). Probe dong bo (m_saveSync) chay lien nhu cu.
+    // v139: va /AP bang QPDF (~180 ms voi FreeText cua ta) cung tach thanh nhip rieng sau khi ghi tmp.
+    if (m_saveSync) { finishSave(t, original, prevFile, tmp, dirtyPages); return; }
+    struct Gate : QObject {
+        bool eventFilter(QObject*, QEvent* e) override {
+            switch (e->type()) {
+            case QEvent::KeyPress: case QEvent::KeyRelease: case QEvent::ShortcutOverride: case QEvent::Shortcut:
+            case QEvent::MouseButtonPress: case QEvent::MouseButtonRelease: case QEvent::MouseButtonDblClick:
+            case QEvent::Wheel: case QEvent::ContextMenu: case QEvent::Close:
+            case QEvent::TabletPress: case QEvent::TouchBegin: case QEvent::TouchUpdate: case QEvent::TouchEnd:
+                return true;
+            default: return false;
+            }
+        }
+    };
+    auto* gate = new Gate;
+    qApp->installEventFilter(gate);
+    QTimer::singleShot(0, this, [=]() {
+        if (!m_openDocs.contains(t)) { qApp->removeEventFilter(gate); delete gate; return; }
+        if (!t->annotMgr) { saveStage(t, original, prevFile, tmp, dirtyPages, gate, 0, 0); return; }
+        // UX_THAT 6.3: va /AP bang QPDF (mo+va+ghi+thay tep ~205-215 ms voi 1 FreeText cua ta) chay o luong nen —
+        // chi doc/ghi tep tmp bang QPDF, khong cham PDFium/Qt; cong chan input van giu, UI chi ve lai.
+        auto* w = new QFutureWatcher<bool>(this);
+        AnnotationManager* mgr = t->annotMgr.get();
+        connect(w, &QFutureWatcher<bool>::finished, this, [=]() {
+            const bool ok = w->result();
+            w->deleteLater();
+            if (!ok) {
+                qApp->removeEventFilter(gate); delete gate;
+                if (m_openDocs.contains(t)) saveFailed();
+                return;
+            }
+            saveStage(t, original, prevFile, tmp, dirtyPages, gate, 0, 0);   // tu kiem tra m_openDocs
+        });
+        w->setFuture(QtConcurrent::run([mgr]() { return mgr->saveDocumentPatch(); }));
+    });
+}
+
+// 1029 (checklist 6.1): TimedPdfiumLock o day tung cho 1-11 ms tren luong GUI khi luong nen dang giu khoa
+// (log [guilock] cho= N ms, MainWindow.cpp:7917 o moi luot do 27-29/10); neu luong nen giu khoa lau thi GUI dung theo.
+// Lay duoc khoa thi dung lai ngay; khong lay duoc thi thu lai sau 8 ms (toi da ~5 s, qua thi bo + ghi log).
+void MainWindow::rebuildNoteTilesNonBlocking(DocTab* t, quint64 serial, int page, int tries) {
+    if (!tabAlive(t, serial) || !t->doc || !t->vecLayers.contains(page)) return;
+    {
+        TryPdfiumLock lk(__FILE__, __LINE__);
+        if (!lk.held()) {
+            if (tries < 600)
+                QTimer::singleShot(8, this, [=]() { rebuildNoteTilesNonBlocking(t, serial, page, tries + 1); });
+            else
+                qDebug().noquote() << "[notetiles] bo sau" << tries << "lan khong lay duoc khoa page=" << page;
+            return;
+        }
+        FPDF_PAGE pg = PageCache::acquire(t->doc->raw(), page);
+        if (pg) {
+            PageCache::PageBorrow _b(t->doc->raw(), page);   // R1: cap doi acquire()
+            t->vecLayers.value(page)->rebuildNoteTiles(t->doc->raw(), pg);
+        }
+    }
+    if (t->view) t->view->invalidateTileTextures();
+    if (tries > 0 && t == currentTab() && t->view) t->view->update();
+}
+
+// UX_THAT 6.3: dong+mo lai chia nhieu nhip (moi nhip < ~100 ms): huy viec nen -> cho viec nen nha doc
+// (khong chan UI) -> dong bot trang theo ngan sach 40 ms -> dong doc + ghi de + mo lai.
+void MainWindow::saveStage(DocTab* t, const QString& original, const QString& prevFile, const QString& tmp,
+                           const QSet<int>& dirtyPages, QObject* gate, int stage, int waitedMs) {
+    auto endGate = [&]() { qApp->removeEventFilter(gate); delete gate; };
+    if (!m_openDocs.contains(t)) { endGate(); return; }
+    auto next = [=](int st, int delayMs, int w) {
+        QTimer::singleShot(delayMs, this, [=]() { saveStage(t, original, prevFile, tmp, dirtyPages, gate, st, w); });
+    };
+    FPDF_DOCUMENT raw = t->doc->raw();
+    switch (stage) {
+    case 0:
+        PdfLinks::clearCache();
+        cancelForeignAnnotTasks(t);
+        stopThumbPool(t);
+        trdoc::cancelAll(raw);           // khong cho: viec nen dung o ranh gioi lat
+        next(1, 0, 0);
+        return;
+    case 1:
+        if (trdoc::inflight(raw) > 0 && waitedMs < 2500) { next(1, 10, waitedMs + 10); return; }
+        next(2, 0, 0);
+        return;
+    case 2: {
+        int left = 0;
+        { BoundedPdfiumLock lock(__FILE__, __LINE__); left = PageCache::trimDocument(raw, 40); }
+        if (left > 0) { next(2, 0, 0); return; }
+        break;
+    }
+    }
+    endGate();   // truoc khi co the hien hop thoai loi trong saveCommit
+    BusyCursor busy;
+    saveCommit(t, original, prevFile, tmp, dirtyPages);
+}
+
+void MainWindow::finishSave(DocTab* t, const QString& original, const QString& prevFile,
+                            const QString& tmp, const QSet<int>& dirtyPages) {
+    BusyCursor busy;
+    PdfLinks::clearCache();
+    cancelForeignAnnotTasks(t);
+    stopThumbPool(t);
+    saveCommit(t, original, prevFile, tmp, dirtyPages);
+}
+
+void MainWindow::saveCommit(DocTab* t, const QString& original, const QString& prevFile,
+                            const QString& tmp, const QSet<int>& dirtyPages) {
     // 2. Release our own handles on the original so it can be overwritten
     //    (the open PDFium document + thumbnail pool lock the file on Windows).
     //    Huy ca request link dang bay truoc khi doc bi dong (SPEC_NO_SYNC_PAGELOAD).
-    PdfLinks::clearCache();
-    // 🔴 Huy + cho xong tac vu lop bu truoc khi dong doc de ghi de file (crash 30/08).
-    cancelForeignAnnotTasks(t);
-    // R1/0903: thumbPool workers dung CHUNG doc — phai stop + CHO thoat HAN truoc khi
-    // UI cham PDFium (closeDocument, doc->close) de ghi de file.
-    stopThumbPool(t);
-    qWarning() << "[probeSave] step5 stopThumbPool xong";
     TextSelection::closeDocument(t->doc->raw());
     t->doc->close();
     if (t->renderer) t->renderer->setTileCache(nullptr);
@@ -2112,9 +4462,17 @@ void MainWindow::onSaveFile() {
             for (int pg : dirtyPages)
                 t->thumbPool->requestThumbnail(pg, /*priority=*/2);
         if (prevFile != original) removeWorkingCopy(prevFile);   // discard any page-edit working copy
+        // TR-AG1 #4: ghi ra BẢN SAO ⇒ tab nhận bản mới làm tệp của mình + nhãn "⧉".
+        if (!m_pendingCopyDest.isEmpty() && m_pendingCopyDest == original) {
+            t->originalPath = original;
+            t->isCopy = true;
+            m_pendingCopyDest.clear();
+        }
         t->dirty = false;
         updateTabDirty(t);
-        statusBar()->showMessage("Saved: " + QFileInfo(original).fileName(), 3000);
+        showToast(t->isCopy ? "Saved a copy: " + QFileInfo(original).fileName().normalized(QString::NormalizationForm_C)
+                              + " — original file untouched"
+                            : "Saved: " + QFileInfo(original).fileName().normalized(QString::NormalizationForm_C), 3000);
         return;
     }
     qWarning() << "[save] replaceFileAtomically failed:" << err;
@@ -2122,12 +4480,29 @@ void MainWindow::onSaveFile() {
     // 4. Couldn't overwrite — reopen from the temp so the tab keeps its edits, then offer Save As.
     loadTabFile(t, tmp);
     QMessageBox::information(this, "Save",
-        "Không ghi đè được file gốc — có thể nó đang mở ở chương trình khác, chỉ-đọc, "
-        "hoặc OneDrive đang khoá để đồng bộ.\n"
-        "File gốc của bạn VẪN CÒN NGUYÊN, không bị mất gì.\n"
-        "Các thay đổi đang được giữ lại — hãy chọn nơi lưu mới.\n\n"
-        "Chi tiết: " + err);
+        "Couldn't overwrite the original file — it may be open in another program, read-only, "
+        "or locked by OneDrive while syncing.\n"
+        "Your original file is untouched and nothing was lost.\n"
+        "Your changes are kept — please choose a new place to save.\n\n"
+        "Details: " + err);
     onSaveAsFile();
+}
+
+// Z2 vong 38 — probe-only: mo MergeDialog voi 2 tep gia de chup trang thai nut
+// khi n>=2 (Add files phai xam, Merge xanh). KHONG dung ngoai harness.
+void MainWindow::probeMergeShot(const QString& pngPath, bool withFiles) {
+    MergeDialog dlg(m_editor.get(), this);
+    if (withFiles) {
+        dlg.probeAddFile(QStringLiteral("/tmp/z2mgdir/m1.pdf"));
+        dlg.probeAddFile(QStringLiteral("/tmp/z2mgdir/m2.pdf"));
+    }
+    dlg.show();
+    for (int i = 0; i < 8; ++i) {
+        QApplication::processEvents(QEventLoop::AllEvents, 80);
+        QThread::msleep(60);
+    }
+    dlg.grab().save(pngPath);
+    dlg.close();
 }
 
 // 0927 LƯỢT 2 — probe hook. KHÔNG dùng ngoài harness.
@@ -2142,7 +4517,9 @@ QString MainWindow::probeSaveViaGui(QString* errOut) {
     qWarning().noquote() << "[probeSave] goi onSaveFile, target=" << target
                          << " annotMgr=" << (t->annotMgr ? "co" : "khong")
                          << " pagesNeedGenerate=" << t->pagesNeedGenerate.size();
+    m_saveSync = true;
     onSaveFile();
+    m_saveSync = false;
     qWarning().noquote() << "[probeSave] onSaveFile xong, size="
                          << QFileInfo(target).size();
     // onSaveFile() báo lỗi bằng QMessageBox (modal) — probe không bấm được.
@@ -2214,11 +4591,39 @@ bool MainWindow::probeSaveViaGuiAsync(QString* errOut) {
 void MainWindow::onSaveAsFile() {
     auto* t = currentTab();
     if (!t) return;
+#ifdef Q_OS_WIN
+    // UX_THAT: hop thoai Save As cua he thong ton ~400 ms de tao tren luong UI (J7, 2/2 lan 384-402 ms) => chay o luong rieng nhu Open.
+    if (m_openDlgBusy) return;
+    m_openDlgBusy = true;
+    const QString init = t->originalPath;
+    const quintptr owner = quintptr(winId());
+    const quint64 serial = t->serial;
+    QPointer<MainWindow> self(this);
+    QtConcurrent::run([self, init, owner, t, serial] {
+        bool ok = false;
+        const QString p = winPickPdfSave(owner, QStringLiteral("Save As"), init, &ok);
+        QMetaObject::invokeMethod(qApp, [self, p, ok, init, t, serial] {
+            if (!self) return;
+            self->m_openDlgBusy = false;
+            QString dest = p;
+            if (!ok) dest = QFileDialog::getSaveFileName(self, "Save As", init, "PDF Files (*.pdf)");   // khong tao duoc hop thoai: QFileDialog
+            if (dest.isEmpty()) return;
+            if (!self->tabAlive(t, serial)) return;   // tab da dong trong luc hop thoai mo
+            self->saveAsContinue(t, dest);
+        }, Qt::QueuedConnection);
+    });
+#else
     QString dest = QFileDialog::getSaveFileName(
         this, "Save As",
         t->originalPath.isEmpty() ? QString() : t->originalPath,
         "PDF Files (*.pdf)");
     if (dest.isEmpty()) return;
+    saveAsContinue(t, dest);
+#endif
+}
+
+void MainWindow::saveAsContinue(DocTab* t, QString dest) {
+    if (deferForMarkup(t, [this, t, dest] { saveAsContinue(t, dest); })) return;
     if (!dest.endsWith(".pdf", Qt::CaseInsensitive)) dest += ".pdf";
 
     const QString srcOriginal = t->originalPath;
@@ -2233,7 +4638,7 @@ void MainWindow::onSaveAsFile() {
         t->annotMgr->setDocument(t->doc->raw(), tmp);
         if (!t->annotMgr->saveDocument()) {
             QMessageBox::warning(this, "Save As",
-                "Could not write to:\n" + dest + "\n\n" + t->annotMgr->lastError());
+                "Could not write to:\n" + dest + "\n\n" + t->annotMgr->userError());
             QFile::remove(tmp);
             return;
         }
@@ -2250,12 +4655,42 @@ void MainWindow::onSaveAsFile() {
     }
 
     t->originalPath = dest;      // the tab now belongs to the new file
+    saveAsReload(t, dest, prevFile, srcOriginal, 0, 0);
+}
+
+// UX_THAT: Save As gom ghi tep + dong 11 trang + mo lai trong 1 nhip (266 ms > 200). Chia nhip nhu saveStage
+// (dong bot trang theo ngan sach 40 ms/nhip) roi moi loadTabFile.
+void MainWindow::saveAsReload(DocTab* t, const QString& dest, const QString& prevFile, const QString& srcOriginal,
+                              int stage, int waitedMs) {
+    if (!m_openDocs.contains(t) || !t->doc) return;   // tab da dong giua chung
+    FPDF_DOCUMENT raw = t->doc->raw();
+    auto next = [=](int st, int delayMs, int w) {
+        QTimer::singleShot(delayMs, this, [=]() { saveAsReload(t, dest, prevFile, srcOriginal, st, w); });
+    };
+    if (stage == 0) {
+        PdfLinks::clearCache();
+        cancelForeignAnnotTasks(t);
+        stopThumbPool(t);
+        trdoc::cancelAll(raw);
+        next(1, 0, 0);
+        return;
+    }
+    if (stage == 1) {
+        if (trdoc::inflight(raw) > 0 && waitedMs < 2500) { next(1, 10, waitedMs + 10); return; }
+        next(2, 0, 0);
+        return;
+    }
+    if (stage == 2) {
+        int left = 0;
+        { BoundedPdfiumLock lock(__FILE__, __LINE__); left = PageCache::trimDocument(raw, 40); }
+        if (left > 0) { next(2, 0, 0); return; }
+    }
     loadTabFile(t, dest);
     if (prevFile != srcOriginal && prevFile != dest)
         removeWorkingCopy(prevFile); // discard a page-edit working copy, never the source original
     t->dirty = false;
     updateTabDirty(t);
-    statusBar()->showMessage("Saved as: " + QFileInfo(dest).fileName(), 4000);
+    showToast("Saved as: " + QFileInfo(dest).fileName().normalized(QString::NormalizationForm_C), 4000);
 }
 
 const QList<AnnotInfo>& MainWindow::annotsForPage(DocTab* t, int page, bool* outOk) {
@@ -2313,6 +4748,9 @@ const QList<AnnotInfo>& MainWindow::annotsForPage(DocTab* t, int page, bool* out
                     refreshCommentsForPage(t, pg);
                     refreshAnnotVisuals(t, pg);
                 }
+                auto cb = t->annotWaiters.take(pg);   // bam chon dang doi trang nay
+                if (t->annotWaiters.isEmpty() && t->annotMgr) t->annotMgr->setUserBusy(false);
+                if (cb) cb();
             });
         }
         if (t->annotPageCache.contains(page))
@@ -2677,11 +5115,208 @@ void MainWindow::stopThumbPool(DocTab* t) {
     if (t && t->thumbPool) t->thumbPool->close();
 }
 
+bool MainWindow::deferForMarkup(DocTab* t, std::function<void()> action) {
+    if (t->markupCommits.isEmpty()) return false;
+    QTimer::singleShot(8, this, [this, t, serial = t->serial, action] {
+        if (tabAlive(t, serial) && !deferForMarkup(t, action)) action();
+    });
+    return true;
+}
+
+void MainWindow::queueMarkup(DocTab* t, int page, AnnotTool tool, QPointF start, QPointF end,
+                             const QVector<QPointF>& points) {
+    if (!t->annotLayer) return;
+    const bool wasEmpty = t->markupCommits.isEmpty();
+    t->markupCommits.append({page, tool, m_annotStyle, start, end, points});
+    if (wasEmpty) t->markupUrgency = std::make_shared<UrgentPdfiumScope>(true);
+    if (t->annotMgr) t->annotMgr->setUserBusy(true);
+    // The idle trimmer must preserve a page while its accepted strokes are queued.
+    if (t->renderer) t->renderer->markAnnotDirty(page);
+    t->dirty = true;
+    updateTabDirty(t);
+    updateUndoActions();
+    if (m_selectTextAct) m_selectTextAct->setChecked(false);
+    pushToolToViews(PdfGpuView::ViewTool::Pan, 0);
+    if (wasEmpty) processMarkupCommits(t, t->serial);
+}
+
+void MainWindow::queueMarkupAction(DocTab* t, int page, std::function<bool()> tryRun) {
+    if (!t || !t->annotLayer) return;
+    const bool wasEmpty = t->markupCommits.isEmpty();
+    DocTab::MarkupCommit request{};
+    request.page = page;
+    request.tryRun = std::move(tryRun);
+    t->markupCommits.append(std::move(request));
+    if (wasEmpty) t->markupUrgency = std::make_shared<UrgentPdfiumScope>(true);
+    if (t->annotMgr) t->annotMgr->setUserBusy(true);
+    if (t->renderer) t->renderer->markAnnotDirty(page);
+    updateUndoActions();
+    if (wasEmpty) QTimer::singleShot(0, this, [this, t, serial = t->serial] {
+        processMarkupCommits(t, serial);
+    });
+}
+
+void MainWindow::queueNoteMarkup(DocTab* t, int page,
+                                 std::function<AnnotationManager::TryCreateResult()> tryCreate,
+                                 MarkupUndoEntry undo, bool returnToPan) {
+    if (!t || !t->annotLayer) return;
+    queueMarkupAction(t, page, [this, t, page, serial = t->serial,
+                                tryCreate = std::move(tryCreate), undo = std::move(undo),
+                                returnToPan]() mutable {
+        if (!tabAlive(t, serial)) return true;
+        const auto result = tryCreate();
+        if (result == AnnotationManager::TryCreateResult::Busy) return false;
+        if (result == AnnotationManager::TryCreateResult::Failed) {
+            showToast("Couldn't create the annotation. Please try again.", 5000);
+            return true;
+        }
+        undo.uid = t->annotMgr->lastCreatedUid();
+        if (!undo.uid.isEmpty()) pushUndo(t, undo);
+        t->dirty = true;
+        updateTabDirty(t);
+        invalidateAnnotPage(t, page);
+        t->pagesNeedGenerate.insert(page);
+        refreshAnnotVisuals(t, page);
+        const bool vector = baseIsVector(t, page);
+        if (undo.noteIsPopup) {
+            qDebug().noquote() << "[notetool] tao Note page=" << page
+                               << "zoom=" << t->zoom << "nenLaVector=" << vector
+                               << "cheDoFast=" << m_fastMode;
+        } else {
+            qDebug().noquote() << "[textool] tao Text page=" << page
+                               << "zoom=" << t->zoom << "nenLaVector=" << vector
+                               << "cheDoFast=" << m_fastMode
+                               << "veChuThichVaoAnh=" << (t->renderer ? t->renderer->pageAnnotRenderOf(page) : -1)
+                               << "giauMarkupCuaTa=" << (t->renderer ? t->renderer->pageAnnotOverlayOf(page) : -1);
+        }
+        if (t->renderer) {
+            if (t->view) { t->view->invalidateTiles(); t->view->invalidateSharp(); }
+            t->renderer->invalidatePage(page);
+            if (!m_fastMode && t == currentTab()) t->renderer->requestPage(page, t->zoom);
+        }
+        if (t->view) t->view->update();
+        refreshCommentsForPage(t, page);
+        if (returnToPan) {
+            if (m_selectTextAct) m_selectTextAct->setChecked(false);
+            pushToolToViews(PdfGpuView::ViewTool::Pan, 0);
+        }
+        return true;
+    });
+}
+
+void MainWindow::processMarkupCommits(DocTab* t, quint64 serial) {
+    if (!tabAlive(t, serial) || t->markupCommits.isEmpty()) return;
+    const auto request = t->markupCommits.first();
+    if (request.tryRun) {
+        if (!request.tryRun()) {
+            QTimer::singleShot(1, this, [this, t, serial] { processMarkupCommits(t, serial); });
+            return;
+        }
+        t->markupCommits.removeFirst();
+        if (t->markupCommits.isEmpty()) {
+            t->markupUrgency.reset();
+            if (t->annotWaiters.isEmpty() && t->annotMgr) t->annotMgr->setUserBusy(false);
+        } else {
+            QTimer::singleShot(0, this, [this, t, serial] { processMarkupCommits(t, serial); });
+        }
+        return;
+    }
+    const int page = request.page;
+    const bool byOverlay = request.tool == AnnotTool::Rectangle || request.tool == AnnotTool::Ellipse
+        || request.tool == AnnotTool::Line || request.tool == AnnotTool::Arrow
+        || request.tool == AnnotTool::Cloud || request.tool == AnnotTool::Freehand;
+    t->skipRasterPage = byOverlay ? page : -1;
+    QElapsedTimer timer; timer.start();
+    if (!t->annotLayer->tryCommitAnnotation(page, request.tool, request.style,
+                                           request.start, request.end, request.points)) {
+        t->skipRasterPage = -1;
+        // Keep every stroke in order; a busy renderer must neither block the GUI nor drop edits.
+        QTimer::singleShot(1, this, [this, t, serial] { processMarkupCommits(t, serial); });
+        return;
+    }
+    clearSkipRasterAfterQueued(t);
+    qDebug().noquote() << "[perf] markup commit ms=" << timer.elapsed();
+    const QString uid = t->annotLayer->lastCreatedUid();
+    if (uid.isEmpty()) {
+        qWarning() << "[markup] annotation creation failed page=" << page;
+        showToast("Couldn't create the annotation. Please try again.", 5000);
+    } else {
+        MarkupUndoEntry ue; ue.kind = MarkupUndoEntry::AddShape; ue.page = page;
+        ue.uid = uid;
+        ue.snap = t->annotLayer->lastCreatedSnapshot();
+        if (ue.snap.valid) pushUndo(t, ue);
+        invalidateAnnotPage(t, page);
+        refreshAnnotVisuals(t, page);
+        if (qEnvironmentVariableIsSet("TORREADER_DUMP")) {
+            TimedPdfiumLock lock(__FILE__, __LINE__);
+            MarkupDebugWriter fw;
+            fw.base.version = 1;
+            fw.base.WriteBlock = MarkupDebugWriter::writeBlock;
+            fw.file.setFileName(QCoreApplication::applicationDirPath() + "/markup_debug.pdf");
+            const bool saveOk = fw.file.open(QIODevice::WriteOnly)
+                && FPDF_SaveAsCopy(t->doc->raw(), &fw.base, FPDF_NO_INCREMENTAL);
+            fw.file.close();
+            FPDF_PAGE fpage = FPDF_LoadPage(t->doc->raw(), page);
+            const int annotCount = fpage ? FPDFPage_GetAnnotCount(fpage) : -1;
+            if (fpage) FPDF_ClosePage(fpage);
+            qDebug().noquote() << "[dump] saved markup_debug.pdf ok=" << saveOk << "annots=" << annotCount;
+        }
+        t->pagesNeedGenerate.insert(page);
+        QElapsedTimer refresh; refresh.start();
+        if (canFastPath(t, page) || newMarkupByOverlay(t, page, uid)) {
+            if (t->view) t->view->update();
+            qDebug().noquote() << "[perf] markup FAST path page=" << page << "ms=" << refresh.elapsed();
+        } else {
+            forceRasterPage(t, page);
+            if (t->view) t->view->addPendingMarkup(request.tool, request.style,
+                                                  request.start, request.end, request.points);
+            qDebug().noquote() << "[perf] markup SLOW path (overlay incapable) page=" << page;
+            if (t->renderer) {
+                if (t->view) { t->view->invalidateTiles(); t->view->invalidateSharp(); }
+                t->renderer->markAnnotDirty(page);
+                t->renderer->invalidatePage(page);
+                if (!m_fastMode && t == currentTab()) t->renderer->requestPage(page, t->zoom);
+                if (m_continuousView && t == currentTab()) m_continuousView->invalidatePage(page);
+            }
+        }
+        if (t == currentTab()) refreshCommentsForPage(t, page);
+    }
+    t->markupCommits.removeFirst();
+    if (t->markupCommits.isEmpty()) {
+        t->markupUrgency.reset();
+        if (t->annotWaiters.isEmpty() && t->annotMgr) t->annotMgr->setUserBusy(false);
+    } else {
+        QTimer::singleShot(0, this, [this, t, serial] { processMarkupCommits(t, serial); });
+    }
+}
+
+// pageContentChanged ket noi QueuedConnection toi `this` ⇒ handler chay SAU khi lambda commit tra ve.
+// Su kien xoa co duoc dang CUNG doi tuong, sau handler (FIFO) ⇒ co con hieu luc dung luc handler doc.
+void MainWindow::clearSkipRasterAfterQueued(DocTab* tab) {
+    QMetaObject::invokeMethod(this, [this, tab, s = tab->serial]() {
+        if (tabAlive(tab, s)) tab->skipRasterPage = -1;
+    }, Qt::QueuedConnection);
+}
+
 bool MainWindow::canFastPath(DocTab* t, int page) const {
     // 🔴 2026-09-01: dung co RIENG, KHONG dung `overlayCapablePage` (co do con phuc vu
     // viec khac). "Duong tat" chi hop le khi overlay ve HET — con mot annot khong ve duoc
     // thi van phai dung LOP BU, neu khong chu thich ngoai se khong ai ve tren nen vector.
     return t->overlayVeHetPage.value(page, t->overlayCapablePage.value(page, false));
+}
+
+// 🔴 1027 (CHECKLIST 4.5/4.6): trang co chu thich NGOAI ⇒ overlayVeHetPage = false ⇒ moi markup moi
+// bi day sang "SLOW path" (dat lai nen raster, ~700 ms). Nhung markup CUA TA (TRUID) luon do overlay
+// ve va nen raster van GIAU no (TACH DOI, setPageAnnotOverlay), con chu thich ngoai da nam san trong
+// nen do PDFium dung ⇒ nen khong doi. Hoi dung cau: "markup vua tao co duoc overlay ve khong?".
+bool MainWindow::newMarkupByOverlay(DocTab* t, int page, const QString& uid) const {
+    if (!t || uid.isEmpty()) return false;
+    for (const AnnotVisual& av : t->visualsCache.value(page))
+        if (av.uid == uid) return av.paintByOverlay;
+    if (t->annotMgr)
+        for (const VisualDelta& delta : t->annotMgr->visualDeltas(page))
+            if (!delta.removed && delta.av.uid == uid) return delta.av.paintByOverlay;
+    return false;
 }
 
 bool MainWindow::baseIsVector(DocTab* t, int page) const {
@@ -2770,7 +5405,7 @@ static QImage renderAnnotRegion(FPDF_PAGE priv, int n, int pageIndex, double sca
             if (QRect(ax, ay, aw, ah).intersected(regionPx).isEmpty()) continue;  // ngoai vung nhin
             patch = QImage(aw + 2 * margin, ah + 2 * margin, QImage::Format_ARGB32);
             if (patch.isNull()) { abort = true; break; }
-            patch.fill(Qt::white);   // PDFium se ve de len nen trang + chu thich
+            patch.fill(Qt::white);   // PDFium se ve de len nen trang + chu thich — bb-ok: nen giay trang cua trang PDF
             FPDF_BITMAP bmp = FPDFBitmap_CreateEx(patch.width(), patch.height(), FPDFBitmap_BGRA,
                                                   patch.bits(), patch.bytesPerLine());
             if (!bmp) continue;
@@ -2791,7 +5426,7 @@ static QImage renderAnnotRegion(FPDF_PAGE priv, int n, int pageIndex, double sca
                 if (tx < 0 || tx >= out.width()) continue;
                 const QRgb p = rs[x];
                 if (qRed(p) >= 250 && qGreen(p) >= 250 && qBlue(p) >= 250) continue;
-                dr[tx] = qRgba(qRed(p), qGreen(p), qBlue(p), 255);
+                dr[tx] = qRgba(qRed(p), qGreen(p), qBlue(p), 255);  // bb-ok: pixel du lieu
                 ++inkPx;
             }
         }
@@ -3013,18 +5648,11 @@ void MainWindow::setTabVectorLayer(DocTab* t, std::shared_ptr<VectorLayer> layer
     // trang thai. Thieu no la nguon goc cua 3 loi ngay 2026-08-19.
     if (baseIsVector(t, pg) && pg == t->currentPage) {
         finishPageDisplay(t, pg);
-        // R3: lop vector da san sang => ve luon thumbnail cua trang nay bang GPU thay vi
-        // de PDFium duyet lai 2,54 trieu path (do 2026-08-19: 5.355 ms/thumbnail).
-        // 🔴 LƯỢT 36 (mục 2): renderVectorThumbnail chay tren UI (do r36: 339–457 ms/lan,
-        // 20 lap buoc N = dong than freeze 777 ms). .torcache_da co anh ⇒ worker phat tu
-        // dia, UI khong can ve nua — SKIP.
+        // 1028 (6.3): renderVectorThumbnail chay tren luong giao dien luon >= 214 ms tren T4 (44 lan do tren Windows #2: 214–729 ms,
+        // bat ke so net: PHANNGAM p1 15 nghin net = 390 ms) ⇒ moi lan la mot [stall]. Thumbnail trang hien lay tu worker
+        // (PDFium, luong nen; trang nang dung anh trang chinh da ve — bestCachedForPage), UI khong ve nua.
         if (t->view && t->thumbPool && t == currentTab()) {
-            if (t->thumbPool->hasCachedThumb(pg))
-                qDebug().noquote() << "[thumb] SKIP GPU thumbnail — .torcache da co page=" << pg;
-            else {
-                const QImage vt = t->view->renderVectorThumbnail(ThumbnailRenderPool::kThumbScale);
-                if (!vt.isNull()) t->thumbPool->insertThumbnail(pg, vt);
-            }
+            qDebug().noquote() << "[thumb] SKIP GPU thumbnail — worker lo (khong ve tren UI) page=" << pg;
         } else if (t != currentTab()) {
             qDebug().noquote() << "[thumb] SKIP GPU thumbnail — tab KHONG hien hanh page=" << pg;
         }
@@ -3033,6 +5661,22 @@ void MainWindow::setTabVectorLayer(DocTab* t, std::shared_ptr<VectorLayer> layer
 
 // Cac viec phai lam KHI TRANG DA HIEN RA, bat ke no hien bang raster hay bang lop
 // vector. Duong raster goi tu handler pageReady; duong vector goi tu setTabVectorLayer.
+// U2 (Sol vong 2): continuousPageReady chi bao anh da ve xong o nen; QOpenGLWidget con 100-350 ms moi
+// swap khung co anh => tat thanh ngay luc do de lai trang trang khong chi bao. Doi swap co anh, tran 800 ms.
+void MainWindow::stopOpenBusyAfterPaint(int idx) {
+    if (!m_openBusy || !m_openBusy->isVisible()) return;   // thanh da tat: trang lang gieng ve xong khong can gi
+    auto* glw = m_continuousView ? qobject_cast<QOpenGLWidget*>(m_continuousView->viewport()) : nullptr;
+    if (!glw) { setOpenBusy(false); return; }
+    auto done = std::make_shared<bool>(false);
+    auto conn = std::make_shared<QMetaObject::Connection>();
+    auto finish = [this, done, conn] { if (*done) return; *done = true; QObject::disconnect(*conn); setOpenBusy(false); };
+    *conn = connect(glw, &QOpenGLWidget::frameSwapped, this, [this, idx, finish] {
+        if (m_continuousView && m_continuousView->hasPageImage(idx)) finish();
+    });
+    glw->update();
+    QTimer::singleShot(800, this, finish);
+}
+
 void MainWindow::finishPageDisplay(DocTab* t, int idx) {
     if (!t || !m_openDocs.contains(t) || !t->doc || !t->doc->isOpen()) return;
     if (idx != t->currentPage) return;
@@ -3042,8 +5686,9 @@ void MainWindow::finishPageDisplay(DocTab* t, int idx) {
     refreshAnnotVisuals(t, t->currentPage);
     if (!t->searchResults.isEmpty())
         applySearchHighlights(t->searchResults, t->searchCurrentIdx);
-    statusBar()->showMessage(
-        QString("Page %1 / %2").arg(idx + 1).arg(t->doc->pageCount()), 5000);
+    // Vong 42: Page n / N la o permanent (updateStatusPaper) — bo showMessage thoang 5 s
+    updateStatusPaper();
+    if (t == currentTab()) setOpenBusy(false);
     emit pageDisplayed(idx);
 }
 
@@ -3247,9 +5892,10 @@ qDebug().noquote() << "[overlay] page=" << page << "overlayCapable=" << overlayC
 // O day chi tron delta do vao nen — KHONG lay s_pdfiumMutex, KHONG xep hang.
 // Phat lai delta theo thu tu la idempotent (thay/xoa theo uid) → ap 2 lan vo hai.
 bool MainWindow::mergeAnnotVisuals(DocTab* t, int page, QList<AnnotVisual>* out) {
-    if (!t || !t->annotMgr || !t->visualsCache.contains(page)) return false;
+    if (!t || !t->annotMgr) return false;
     const QList<VisualDelta> deltas = t->annotMgr->visualDeltas(page);
     if (deltas.isEmpty()) return false;
+    const bool complete = t->visualsCache.contains(page) && t->visualsRev.contains(page);
     QList<AnnotVisual> list = t->visualsCache.value(page);
     for (const VisualDelta& d : deltas) {
         int i = -1;
@@ -3260,11 +5906,11 @@ bool MainWindow::mergeAnnotVisuals(DocTab* t, int page, QList<AnnotVisual>* out)
         else list.append(d.av);
     }
     t->visualsCache.insert(page, list);
-    t->visualsRev[page] = t->annotMgr->pageRevision(page);
+    if (complete) t->visualsRev[page] = t->annotMgr->pageRevision(page);
     // co veHet/overlayCapable tinh lai TREN DANH SACH (dung dinh nghia cu o 2189/2308);
     // capable chi duoc ha xuong, khong bao gio nang len khi chua nap lai ca trang —
     // false la duong AN TOAN (cua bu ve lo), khong lam mat chu thich.
-    bool veHet = true;
+    bool veHet = complete;
     for (const AnnotVisual& av : list) if (!av.paintByOverlay) { veHet = false; break; }
     const bool capable = t->overlayCapablePage.value(page, false) && veHet;
     t->overlayVeHetPage[page] = veHet;
@@ -3286,9 +5932,15 @@ void MainWindow::refreshAnnotVisuals(DocTab* t, int page) {
     // 🔴 LÁT C 0902: co delta + co nen → tron, ap ngay, KHONG nap lai ca trang.
     QList<AnnotVisual> merged;
     if (mergeAnnotVisuals(t, page, &merged)) {
-        applyAnnotVisuals(t, page, merged, t->overlayCapablePage.value(page, false),
-                          t->visualsHasForeign.value(page, false));
-        return;
+        if (t->visualsRev.contains(page)) {
+            applyAnnotVisuals(t, page, merged, t->overlayCapablePage.value(page, false),
+                              t->visualsHasForeign.value(page, false));
+            return;
+        }
+        // Draw accepted edits now; only a full scan may certify the page cache as complete.
+        if (t->view && t->currentPage == page) t->view->setAnnotVisuals(merged);
+        if (m_fastMode && m_continuousView && t == currentTab())
+            m_continuousView->setAnnotVisualsForPage(page, merged);
     }
     const quint32 rev = t->annotMgr->pageRevision(page);
     if (t->visualsCache.contains(page) && t->visualsRev.value(page, 0xFFFFFFFFu) == rev) {
@@ -3346,9 +5998,11 @@ void MainWindow::refreshAnnotVisuals(DocTab* t, int page) {
                            << "— trang quai vat, de flip xong moi quet";
         QTimer::singleShot(2000, this, [this, t, s = t->serial, page] {
             if (!tabAlive(t, s)) return;
-            t->visualsHeavyDue.remove(page);
+            // Keep the elapsed-delay marker, or this retry schedules another delay forever.
             if (t == currentTab() && t->currentPage == page)
                 refreshAnnotVisuals(t, page);
+            else
+                t->visualsHeavyDue.remove(page);
         });
         return;
     }
@@ -3546,21 +6200,43 @@ void MainWindow::pushUndo(DocTab* t, const MarkupUndoEntry& e) {
     updateUndoActions();
 }
 
-void MainWindow::doUndo() {
+// TR-AA1: hoàn tác MỘT mục (tách từ doUndo cũ) — doUndo mới bọc lại để hỗ trợ
+// TurnBoundary (một lượt của Bon Agent = MỘT nhóm undo).
+bool MainWindow::undoOneEntry() {
     auto* t = currentTab();
-    qDebug().noquote() << "[undo] doUndo goi: hasTab=" << (t != nullptr)
-                       << "undoStack=" << (t ? t->undoStack.size() : -1)
+    qDebug().noquote() << "[undo] undoOneEntry goi: undoStack=" << (t ? t->undoStack.size() : -1)
                        << "redoStack=" << (t ? t->redoStack.size() : -1);
-    if (!t) { qDebug().noquote() << "[undo] doUndo BO QUA: khong co tab"; return; }
-    if (!t->annotMgr) { qDebug().noquote() << "[undo] doUndo BO QUA: annotMgr null"; return; }
-    if (t->undoStack.isEmpty()) { qDebug().noquote() << "[undo] doUndo BO QUA: undoStack rong"; return; }
+    if (!t) { qDebug().noquote() << "[undo] undoOneEntry BO QUA: khong co tab"; return false; }
+    // TR-TH1: a page-order transaction rewrites/reloads the whole document in
+    // the background; do not consume another undo entry while it is in flight.
+    if (t->pageReorderBusy) { qDebug().noquote() << "[undo] undoOneEntry BO QUA: reorder busy"; return false; }
+    if (!t->annotMgr) { qDebug().noquote() << "[undo] undoOneEntry BO QUA: annotMgr null"; return false; }
+    if (t->undoStack.isEmpty()) { qDebug().noquote() << "[undo] undoOneEntry BO QUA: undoStack rong"; return false; }
     MarkupUndoEntry e = t->undoStack.takeLast();
     qDebug().noquote() << "[undo] apply kind=" << static_cast<int>(e.kind)
                        << "page=" << e.page << "uid=" << e.uid;
     bool touchedPO = false;
     bool foreignMove = false;
+    bool asyncReorder = false;   // TR-TH1: stacks are owned by the completion callback
     bool opOk = true;   // 🔴 P0 (0921): chỉ đẩy sang redoStack khi thao tác THẬT SỰ xong
     switch (e.kind) {
+    // TR-TH1: undo a page drag by restoring the FULL stable order that was in
+    // effect BEFORE the drag. On failure the callback puts `e` back on the
+    // undo stack so Ctrl+Z can be retried (P0 rule: never redo an op that
+    // did not actually happen).
+    case MarkupUndoEntry::PageReorder: {
+        const quint64 s = t->serial;
+        const MarkupUndoEntry saved = e;
+        commitPageOrder(t, e.orderBefore, /*recordUndo=*/false,
+            [this, t, s, saved](bool ok) {
+                if (!tabAlive(t, s)) return;
+                if (ok) t->redoStack.append(saved);
+                else    t->undoStack.append(saved);
+                updateUndoActions();
+            });
+        asyncReorder = true;
+        break;
+    }
     case MarkupUndoEntry::AddShape: {
         int ai = t->annotMgr->findAnnotIndexByAnyUid(e.page, e.uid);
         if (ai >= 0) t->annotMgr->removeAnnot(e.page, ai);
@@ -3640,18 +6316,22 @@ void MainWindow::doUndo() {
         if (t->annotMgr->restoreAnnotFromBackup(e.page, e.trashIndex, e.trashPath)) {
             loadTabFile(t, t->pdfPath, true);
             touchedPO = true;
-            statusBar()->showMessage("Đã hoàn tác xoá chú thích (nguyên vẹn)", 4000);
+            showToast("Deletion undone — annotation restored", 4000);
         } else {
-            statusBar()->showMessage("Không hoàn tác được: " + t->annotMgr->lastError(), 5000);
+            showToast("Couldn't undo: " + t->annotMgr->userError(), 5000);
             opOk = false;   // 🔴 P0: thất bại thì giữ ở undoStack, không cho redo "xoá" bừa
         }
         break;
     }
     }
+    // TR-TH1: PageReorder finished asynchronously — the completion callback
+    // has (or will have) moved `e` between undoStack/redoStack. Do NOT run the
+    // generic markup refresh or the synchronous stack bookkeeping below.
+    if (asyncReorder) { updateUndoActions(); return true; }
     if (!opOk) {
         t->undoStack.append(e);
         updateUndoActions();
-        return;
+        return false;
     }
     t->redoStack.append(e);
     m_selPage = -1; m_selIdx = -1;
@@ -3665,23 +6345,113 @@ void MainWindow::doUndo() {
     if (e.kind == MarkupUndoEntry::ContentsEdit)
         refreshCommentsForPage(t, e.page);
     updateUndoActions();
+    return true;
+}
+
+// TR-AA1 — Ctrl+Z / nút ↶: nếu đỉnh stack là TurnBoundary (một lượt của Bon
+// Agent) thì gỡ TRỌN N thay đổi của lượt bằng ĐÚNG MỘT lần undo.
+void MainWindow::doUndo() {
+    auto* t = currentTab();
+    if (t && deferForMarkup(t, [this, t] { if (currentTab() == t) doUndo(); })) return;
+    qDebug().noquote() << "[undo] doUndo goi: hasTab=" << (t != nullptr)
+                       << "undoStack=" << (t ? t->undoStack.size() : -1)
+                       << "redoStack=" << (t ? t->redoStack.size() : -1);
+    if (!t || t->pageReorderBusy || !t->annotMgr) return;
+    int n = 1;
+    if (!t->undoStack.isEmpty()
+        && t->undoStack.last().kind == MarkupUndoEntry::TurnBoundary) {
+        n = qMax(1, t->undoStack.last().turnCount);
+        t->undoStack.removeLast();       // boundary không vào redo (lượt đã xong)
+        qDebug().noquote() << "[undo] TURN BOUNDARY — hoan tac tron luot N=" << n;
+    }
+    int undone = 0;
+    for (int i = 0; i < n; ++i) {
+        const int before = t->redoStack.size();
+        if (!undoOneEntry()) break;      // mục hỏng giữ nguyên để thử lại
+        if (t->redoStack.size() > before) ++undone;
+    }
+    if (undone > 1) {
+        MarkupUndoEntry boundary;
+        boundary.kind = MarkupUndoEntry::TurnBoundary;
+        boundary.page = -1;
+        boundary.turnCount = undone;
+        t->redoStack.append(boundary);
+        qDebug().noquote() << "[redo] push TURN BOUNDARY count=" << undone;
+    }
+    updateUndoActions();
+}
+
+// TR-AA1 — đẩy ranh giới MỘT LƯỢT ghi của Bon Agent (gọi ở turnFinished).
+void MainWindow::pushTurnBoundary(DocTab* t, int count) {
+    if (!t || count <= 0) return;
+    MarkupUndoEntry ue;
+    ue.kind = MarkupUndoEntry::TurnBoundary;
+    ue.page = -1;
+    ue.turnCount = count;
+    pushUndo(t, ue);
+    qDebug().noquote() << "[undo] pushTurnBoundary N=" << count;
 }
 
 void MainWindow::doRedo() {
     auto* t = currentTab();
+    if (t && deferForMarkup(t, [this, t] { if (currentTab() == t) doRedo(); })) return;
+    if (!t || t->pageReorderBusy || !t->annotMgr || t->redoStack.isEmpty()) return;
+    int count = 1;
+    const bool grouped = t->redoStack.last().kind == MarkupUndoEntry::TurnBoundary;
+    if (grouped) {
+        count = qMax(1, t->redoStack.takeLast().turnCount);
+        qDebug().noquote() << "[redo] TURN BOUNDARY — lam lai tron luot N=" << count;
+    }
+    int redone = 0;
+    for (int i = 0; i < count; ++i) {
+        if (!redoOneEntry()) break;
+        ++redone;
+    }
+    if (grouped && redone > 1) {
+        MarkupUndoEntry boundary;
+        boundary.kind = MarkupUndoEntry::TurnBoundary;
+        boundary.page = -1;
+        boundary.turnCount = redone;
+        t->undoStack.append(boundary);
+        qDebug().noquote() << "[undo] push TURN BOUNDARY after redo count=" << redone;
+    }
+    updateUndoActions();
+}
+
+bool MainWindow::redoOneEntry() {
+    auto* t = currentTab();
     qDebug().noquote() << "[redo] doRedo goi: hasTab=" << (t != nullptr)
                        << "undoStack=" << (t ? t->undoStack.size() : -1)
                        << "redoStack=" << (t ? t->redoStack.size() : -1);
-    if (!t) { qDebug().noquote() << "[redo] doRedo BO QUA: khong co tab"; return; }
-    if (!t->annotMgr) { qDebug().noquote() << "[redo] doRedo BO QUA: annotMgr null"; return; }
-    if (t->redoStack.isEmpty()) { qDebug().noquote() << "[redo] doRedo BO QUA: redoStack rong"; return; }
+    if (!t) { qDebug().noquote() << "[redo] doRedo BO QUA: khong co tab"; return false; }
+    // TR-TH1: see doUndo — one page-order transaction at a time.
+    if (t->pageReorderBusy) { qDebug().noquote() << "[redo] doRedo BO QUA: reorder busy"; return false; }
+    if (!t->annotMgr) { qDebug().noquote() << "[redo] doRedo BO QUA: annotMgr null"; return false; }
+    if (t->redoStack.isEmpty() || t->redoStack.last().kind == MarkupUndoEntry::TurnBoundary) {
+        qDebug().noquote() << "[redo] doRedo BO QUA: redoStack rong/ranh gioi"; return false;
+    }
     MarkupUndoEntry e = t->redoStack.takeLast();
     qDebug().noquote() << "[redo] apply kind=" << static_cast<int>(e.kind)
                        << "page=" << e.page << "uid=" << e.uid;
     bool touchedPO = false;
     bool foreignMove = false;
+    bool asyncReorder = false;   // TR-TH1: stacks are owned by the completion callback
     bool opOk = true;   // 🔴 P0 (0921): chỉ đẩy sang undoStack khi thao tác THẬT SỰ xong
     switch (e.kind) {
+    // TR-TH1: redo re-applies the order that was in effect AFTER the drag.
+    case MarkupUndoEntry::PageReorder: {
+        const quint64 s = t->serial;
+        const MarkupUndoEntry saved = e;
+        commitPageOrder(t, e.orderAfter, /*recordUndo=*/false,
+            [this, t, s, saved](bool ok) {
+                if (!tabAlive(t, s)) return;
+                if (ok) t->undoStack.append(saved);
+                else    t->redoStack.append(saved);
+                updateUndoActions();
+            });
+        asyncReorder = true;
+        break;
+    }
     case MarkupUndoEntry::DeleteShape: {
         int ai = t->annotMgr->findAnnotIndexByAnyUid(e.page, e.uid);
         if (ai >= 0) t->annotMgr->removeAnnot(e.page, ai);
@@ -3765,8 +6535,8 @@ void MainWindow::doRedo() {
         if (!t->annotMgr->removeAnnot(e.page, e.trashIndex)) { opOk = false; break; }
         if (!t->annotMgr->saveDocument()) {
             loadTabFile(t, t->pdfPath, true);   // nạp lại từ đĩa để bộ nhớ khớp tệp
-            statusBar()->showMessage("Không lưu được nên bỏ thao tác làm lại: "
-                                     + t->annotMgr->lastError(), 5000);
+            showToast("Couldn't save, so the redo was skipped: "
+                                     + t->annotMgr->userError(), 5000);
             opOk = false;
             break;
         }
@@ -3775,12 +6545,14 @@ void MainWindow::doRedo() {
         break;
     }
     }
+    // TR-TH1: PageReorder is asynchronous — see doUndo.
+    if (asyncReorder) { updateUndoActions(); return true; }
     if (!opOk) {
         // Thao tác chưa thành công: giữ nguyên mục để làm lại, TUYỆT ĐỐI không đẩy sang
         // undoStack (nếu đẩy, Ctrl+Z sẽ "hoàn tác" một việc chưa từng xảy ra ⇒ nhân bản).
         t->redoStack.append(e);
         updateUndoActions();
-        return;
+        return false;
     }
     t->undoStack.append(e);
     m_selPage = -1; m_selIdx = -1;
@@ -3794,6 +6566,7 @@ void MainWindow::doRedo() {
     if (e.kind == MarkupUndoEntry::ContentsEdit)
         refreshCommentsForPage(t, e.page);
     updateUndoActions();
+    return true;
 }
 
 void MainWindow::applyMarkupRefresh(DocTab* t, int page, bool touchedPageObjects) {
@@ -3832,7 +6605,7 @@ void MainWindow::applyMarkupRefresh(DocTab* t, int page, bool touchedPageObjects
 
 void MainWindow::updateUndoActions() {
     auto* t = currentTab();
-    if (m_undoAct) m_undoAct->setEnabled(t && !t->undoStack.isEmpty());
+    if (m_undoAct) m_undoAct->setEnabled(t && (!t->undoStack.isEmpty() || !t->markupCommits.isEmpty()));
     if (m_redoAct) m_redoAct->setEnabled(t && !t->redoStack.isEmpty());
     qDebug().noquote() << "[undo] actions undo=" << (m_undoAct ? m_undoAct->isEnabled() : false)
                        << "redo=" << (m_redoAct ? m_redoAct->isEnabled() : false)
@@ -3852,8 +6625,10 @@ void MainWindow::setMarkupSelectionViews(DocTab* t, int page, const QRectF& rect
     // méo) và backend guardWrite từ chối. Chặn ngay ở tầng hiển thị.
     const bool canResize = isOwn && (type == QLatin1String("Stamp")
                                   || type == QLatin1String("FreeText"));
+    m_selGroup.clear();
     if (t->view) {
         t->view->setSelectedAnnot(rectPdf);
+        t->view->setSelectedGroup({}, {});
         // Insert Image: Stamp cua TorReader co 4 tay nam goc de co gian.
         // 🔴 0903 owner chot: FreeText CUNG phai keo goc duoc — khung quyet dinh cho
         // xuong dong, co chu GIU NGUYEN (owner: "nam goc khung keo, text xuong dong theo").
@@ -3863,22 +6638,303 @@ void MainWindow::setMarkupSelectionViews(DocTab* t, int page, const QRectF& rect
         if (type == QLatin1String("FreeText") && isOwn) {
             t->view->setDragNote(rectPdf.normalized());
         } else {
-            t->view->setDragTarget(uid, QString(), 0.0f, QColor());
+            t->view->setDragTarget(uid, QString(), 0.0f, QColor());  // bb-ok: mau rong = khong co
         }
     }
     if (m_continuousView) {
         m_continuousView->setSelectedAnnot(page, rectPdf);
+        m_continuousView->setSelectedGroup({});
         m_continuousView->setSelectResizable(canResize);
         if (type == QLatin1String("FreeText") && isOwn)
             m_continuousView->setDragNote(rectPdf.normalized());
         else
-            m_continuousView->setDragTarget(uid, QString(), 0.0f, QColor());
+            m_continuousView->setDragTarget(uid, QString(), 0.0f, QColor());  // bb-ok: mau rong = khong co
     }
 }
 
 void MainWindow::clearMarkupSelectionViews(DocTab* t) {
+    m_selGroup.clear();
     if (t->view) t->view->clearSelectedAnnot();
     if (m_continuousView) m_continuousView->clearSelectedAnnot();
+}
+
+int MainWindow::currentViewRotation() const {
+    auto* t = const_cast<MainWindow*>(this)->currentTab();
+    return (t && t->doc) ? t->doc->viewRotation() : 0;
+}
+
+void MainWindow::rotateView(int deltaQuarter) {
+    if (!qEnvironmentVariableIsSet("TORREADER_ENABLE_ROTATE_VIEW")) return;   // owner 30/11: tinh nang xoay da bo khoi ban phat hanh
+    QElapsedTimer rotationTimer;
+    rotationTimer.start();
+    auto* t = currentTab();
+    if (!t || !t->doc || !t->doc->isOpen() || !t->annotMgr) return;
+    if (deferForMarkup(t, [this, t, deltaQuarter] { if (currentTab() == t) rotateView(deltaQuarter); })) return;
+    if (!m_rotationReady) {
+        if (m_rotationPreparing) return;
+        m_rotationPreparing = true;
+        // Let in-flight PDFium calls finish without blocking the event loop.
+        // The document remains alive throughout this preparation stage.
+        if (m_continuousView) m_continuousView->clearDocument();
+        t->renderer->cancelPending();
+        if (t->thumbPool) t->thumbPool->requestStop();
+        t->annotMgr->stopScan();
+        t->vecGen->fetch_add(1, std::memory_order_acq_rel);
+        trdoc::cancelAll(t->doc->raw());
+        if (t->fgnPending) t->fgnPending->cancel();
+        if (t->fgnLayer) t->fgnLayer->cancel();
+        if (t->heavyRegionCancel) t->heavyRegionCancel->storeRelease(1);
+        auto* ready = new QTimer(this);
+        ready->setInterval(10);
+        connect(ready, &QTimer::timeout, this, [this, t, serial = t->serial, deltaQuarter, ready,
+                                              cacheClosing = false]() mutable {
+            if (!tabAlive(t, serial)) {
+                ready->stop(); ready->deleteLater(); m_rotationPreparing = false; return;
+            }
+            if (t->thumbPool && !t->thumbPool->workersStopped()) return;
+            if (!t->renderer->waitIdle(0)) return;
+            for (const auto& work : t->bgWaits) if (!work.done()) return;
+            if (trdoc::inflight(t->doc->raw()) > 0) return;
+            if (!cacheClosing) {
+                // Closing cached PDFium text/page handles can take hundreds of
+                // milliseconds on CAD sheets. Drain them off the event thread,
+                // after all readers finish and before the document is reopened.
+                cacheClosing = true;
+                const auto doc = t->doc->raw();
+                auto cleanup = QtConcurrent::run([doc] {
+                    TimedPdfiumLock lock(__FILE__, __LINE__);
+                    PageCache::forgetDocument(doc);
+                });
+                t->addBgWait(cleanup);
+                return;
+            }
+            ready->stop(); ready->deleteLater();
+            m_rotationPreparing = false;
+            m_rotationReady = true;
+            if (currentTab() == t) rotateView(deltaQuarter);
+            else { t->annotMgr->resetScan(); loadTabFile(t, t->pdfPath, true); }
+            m_rotationReady = false;
+        });
+        ready->start();
+        return;
+    }
+    BusyCursor busy;   // dung lai ban sao xoay bang QPDF: vai tram ms - vai giay voi tep rat lon
+    QString snap;
+    if (t->dirty || !t->pagesNeedGenerate.isEmpty()) {
+        // Chinh sua chua luu van phai con sau khi dung lai ban xoay: ghi tai lieu DANG MO ra tep tam (khong dong vao tep that).
+        for (int pg : t->pagesNeedGenerate) t->annotMgr->generateContentForPage(pg);
+        t->pagesNeedGenerate.clear();
+        snap = QDir::tempPath() + QStringLiteral("/torreader_snap_%1.pdf").arg(QCoreApplication::applicationPid());
+        t->annotMgr->setDocument(t->doc->raw(), snap);
+        if (!t->annotMgr->saveDocument()) {
+            QFile::remove(snap);
+            t->annotMgr->setDocument(t->doc->raw(), t->pdfPath);
+            showToast("Couldn't rotate the view: " + t->annotMgr->userError(), 5000);
+            return;
+        }
+    }
+    const int before = t->doc->viewRotation();
+    const int target = (before + deltaQuarter) & 3;
+    m_selPage = -1; m_selIdx = -1; m_selGroup.clear();
+    clearMarkupSelectionViews(t);
+    t->doc->setViewRotation(target, snap);
+    const qint64 prepareMs = rotationTimer.elapsed();
+    if (m_continuousView) m_continuousView->clearDocument();   // khung trang doi chieu: bo anh/bo cuc cu (nhanh "cung tai lieu" se giu lai)
+    const bool previousSuppress = m_suppressFullThumbPrefetch;
+    m_suppressFullThumbPrefetch = true;
+    loadTabFile(t, t->pdfPath.isEmpty() ? t->doc->filePath() : t->pdfPath, true);
+    m_suppressFullThumbPrefetch = previousSuppress;
+    qDebug() << "[rotateview-timing] prepare=" << prepareMs
+             << "reload=" << rotationTimer.elapsed() - prepareMs;
+    if (!snap.isEmpty()) QFile::remove(snap);
+    if (t->view && t->doc->isOpen()) {   // khung trang Quality doi chieu (view giu kich thuoc/anh/tile cua huong cu)
+        t->view->setPendingPage(t->currentPage, t->doc->pageSize(t->currentPage));
+        t->view->invalidateTiles();
+        t->view->invalidateSharp();
+        t->view->centerPage();
+    }
+    if (t->doc->viewRotation() != target) { showToast("Couldn't rotate the view of this document", 4000); return; }
+    qDebug().noquote() << "[rotateview] goc" << target * 90 << "do (hien thi, khong ghi tep) dirty=" << t->dirty;
+    showToast(target == 0 ? QStringLiteral("View rotation reset  (file not changed)")
+                          : QStringLiteral("View rotated %1°  (file not changed)").arg(target * 90), 2500);
+}
+
+int MainWindow::indexOfUid(DocTab* t, int page, const QString& uid) {
+    bool ok = true;
+    const auto& list = annotsForPage(t, page, &ok);
+    if (!ok || uid.isEmpty()) return -1;
+    for (int i = 0; i < list.size(); ++i)
+        if (list[i].uid == uid) return i;
+    return -1;
+}
+
+// Select tool: bam xuong markup (tru Highlight — de van boi chon chu duoc tren chu da to) thi uu tien markup.
+bool MainWindow::markupHitAt(DocTab* t, int page, const QPointF& pt) {
+    if (!t || !t->annotMgr) return false;
+    bool ok = true;
+    const auto& list = annotsForPage(t, page, &ok);
+    if (!ok) return false;
+    for (int i = list.size() - 1; i >= 0; --i) {
+        if (list[i].type == QLatin1String("Widget") || list[i].type == QLatin1String("Highlight")) continue;
+        if (list[i].rect.normalized().adjusted(-3, -3, 3, 3).contains(pt)) return true;
+    }
+    return false;
+}
+
+// Chon (lai) nhom theo uid: dung khung moi tu danh sach hien tai; 1 cai => chon don nhu click.
+void MainWindow::applyGroupSelection(DocTab* t, int page, const QStringList& uids) {
+    bool ok = true;
+    const auto& list = annotsForPage(t, page, &ok);
+    if (!ok) {   // luong nen dang nap lai trang (sau di chuyen/doi mau): lam lai khi xong, neu khong khung tung markup o lai vi tri cu
+        qDebug().noquote() << "[marquee] chon lai nhom: trang dang nap nen, hen lai";
+        t->annotWaiters[page] = [this, t, page, uids] { if (t->currentPage == page) applyGroupSelection(t, page, uids); };
+        t->annotMgr->setUserBusy(true);
+        return;
+    }
+    QStringList keep; QList<QRectF> rects; QRectF u; int first = -1;
+    for (int i = 0; i < list.size(); ++i) {
+        if (list[i].uid.isEmpty() || !uids.contains(list[i].uid)) continue;
+        keep << list[i].uid; rects << list[i].rect.normalized();
+        u = u.isNull() ? rects.last() : u.united(rects.last());
+        if (first < 0) first = i;
+    }
+    qDebug().noquote() << "[marquee] chon nhom n=" << keep.size() << "union=" << u << "r0=" << (rects.isEmpty() ? QRectF() : rects.first());
+    if (keep.isEmpty()) { m_selPage = -1; m_selIdx = -1; clearMarkupSelectionViews(t); m_thumbPanel->selectCommentFor(-1, -1); return; }
+    m_selPage = page; m_selIdx = first;
+    if (keep.size() == 1) {
+        setMarkupSelectionViews(t, page, rects[0], keep[0], list[first].type, list[first].isOwn);
+    } else {
+        m_selGroup = keep;
+        if (t->view) {
+            t->view->setSelectedAnnot(u);
+            t->view->setSelectResizable(false);
+            t->view->setDragTarget(QString(), QString(), 0.0f, QColor());  // bb-ok: mau rong = khong co
+            t->view->setSelectedGroup(rects, keep);
+        }
+        if (m_continuousView) {
+            m_continuousView->setSelectedAnnot(page, u);
+            m_continuousView->setSelectResizable(false);
+            m_continuousView->setSelectedGroup(rects);
+        }
+    }
+    m_thumbPanel->selectCommentFor(page, first);
+}
+
+void MainWindow::onAnnotMarquee(DocTab* t, int page, const QRectF& rectDisp, int mods) {
+    if (!t || !t->annotMgr) return;
+    bool ok = true;
+    const auto& list = annotsForPage(t, page, &ok);
+    if (!ok) {   // luong nen dang nap trang: lam lai khi xong (nhu onAnnotPick)
+        t->annotWaiters[page] = [this, t, page, rectDisp, mods] { if (t->currentPage == page) onAnnotMarquee(t, page, rectDisp, mods); };
+        t->annotMgr->setUserBusy(true);
+        return;
+    }
+    QList<QRectF> rects; QList<bool> eligible;
+    for (const AnnotInfo& a : list) {
+        rects << a.rect;
+        // Chi markup CUA TA (co uid): chu thich ngoai, o chu ky/form khong vao nhom.
+        eligible << (a.isOwn && !a.uid.isEmpty() && a.type != QLatin1String("Widget"));
+    }
+    QStringList uids;
+    for (int i : Marquee::pick(rects, eligible, rectDisp, mods)) uids << list[i].uid;
+    if ((mods & Marquee::Add) && m_selPage == page) {
+        if (m_selGroup.isEmpty() && m_selIdx >= 0 && m_selIdx < list.size() && !list[m_selIdx].uid.isEmpty())
+            uids << list[m_selIdx].uid;
+        else
+            uids << m_selGroup;
+        uids.removeDuplicates();
+    }
+    qDebug().noquote() << "[marquee] page=" << page << "khung=" << rectDisp << "mods=" << mods << "chon=" << uids.size();
+    if (uids.isEmpty()) {
+        if (!(mods & Marquee::Add)) { m_selPage = -1; m_selIdx = -1; clearMarkupSelectionViews(t); m_thumbPanel->selectCommentFor(-1, -1); }
+        return;
+    }
+    applyGroupSelection(t, page, uids);
+}
+
+void MainWindow::moveSelectedGroup(DocTab* t, int page, double dx, double dy) {
+    const QStringList uids = m_selGroup;
+    m_inGroupOp = true;
+    for (const QString& uid : uids) {
+        const int idx = indexOfUid(t, page, uid);
+        if (idx < 0) continue;
+        m_selIdx = idx;
+        onAnnotMove(t, page, dx, dy);
+    }
+    m_inGroupOp = false;
+    applyGroupSelection(t, page, uids);
+}
+
+void MainWindow::deleteSelectedGroup() {
+    auto* t = currentTab();
+    if (!t || !groupActive()) return;
+    const int page = m_selPage;
+    const QStringList uids = m_selGroup;
+    for (const QString& uid : uids) {
+        const int idx = indexOfUid(t, page, uid);
+        if (idx >= 0) deleteSelectedAnnot(page, idx);   // moi cai mot muc Undo (Ctrl+Z tung cai)
+    }
+    m_selGroup.clear();
+    m_selPage = -1; m_selIdx = -1;
+    clearMarkupSelectionViews(t);
+    m_thumbPanel->selectCommentFor(-1, -1);
+}
+
+// Doi mau ca nhom. Loai khong co mau (anh Stamp...) hoac bi tu choi thi bo qua, khong bao loi.
+void MainWindow::recolorSelectedGroup(DocTab* t, int page) {
+    if (!t || !t->annotMgr || !groupActive()) return;
+    // TORREADER_RECOLOR_HEX: kiem thu tu dong bo qua hop mau (chi dung khi do).
+    const QColor c = qEnvironmentVariableIsSet("TORREADER_RECOLOR_HEX")
+        ? QColor(qEnvironmentVariable("TORREADER_RECOLOR_HEX"))
+        : QColorDialog::getColor(m_annotStyle.strokeColor, this, "Markup colour");
+    if (!c.isValid()) return;
+    const QStringList uids = m_selGroup;
+    int done = 0;
+    for (const QString& uid : uids) {
+        const int real = t->annotMgr->findAnnotIndexByUid(page, uid);
+        if (real < 0) continue;
+        QString type; QColor oc; float w = 1, fs = 11; bool hasFill = false; int fa = 255;
+        if (!t->annotMgr->getAnnotEditState(page, real, type, oc, w, fs, &hasFill, &fa)) continue;
+        MarkupUndoEntry ue; ue.kind = MarkupUndoEntry::RestyleAnnot; ue.page = page; ue.uid = uid;
+        ue.oldColor = oc; ue.newColor = c;
+        if (type == QLatin1String("FreeText")) {
+            if (!t->annotMgr->rebuildTextNote(page, real, c, fs)) continue;
+            ue.oldFontSize = fs; ue.newFontSize = fs; ue.isFreeText = true;
+        } else {
+            if (!t->annotMgr->setAnnotStyle(page, real, c, w, hasFill, fa)) continue;
+            ue.oldWidth = w; ue.newWidth = w; ue.oldFill = hasFill; ue.newFill = hasFill;
+            ue.oldFillAlpha = fa; ue.newFillAlpha = fa; ue.isFreeText = false;
+        }
+        pushUndo(t, ue);
+        ++done;
+    }
+    qDebug().noquote() << "[marquee] doi mau nhom" << done << "/" << uids.size();
+    if (!done) { showToast("None of the selected markups has a colour to change", 3000); return; }
+    t->dirty = true; updateTabDirty(t);
+    invalidateAnnotPage(t, page);
+    t->pagesNeedGenerate.insert(page);
+    refreshAnnotVisuals(t, page);
+    forceRasterPage(t, page);
+    if (canFastPath(t, page)) {
+        if (t->view) t->view->update();
+    } else if (baseIsVector(t, page)) {
+        if (t->renderer) t->renderer->invalidatePage(page);
+        if (t->view) t->view->update();
+    } else {
+        if (t->renderer) { t->renderer->invalidatePage(page); if (!m_fastMode) t->renderer->requestPage(page, t->zoom); }
+        if (t->view) { t->view->invalidateTiles(); t->view->invalidateSharp(); }
+    }
+    refreshCommentsForPage(t, page);
+    applyGroupSelection(t, page, uids);
+}
+
+void MainWindow::groupContextMenu(DocTab* t, int page, const QPoint& gpos) {
+    QMenu menu(this);
+    QAction* col = menu.addAction(QString("Change colour of %1 markups…").arg(m_selGroup.size()));
+    QAction* del = menu.addAction(QString("Delete %1 markups").arg(m_selGroup.size()));
+    QAction* chosen = menu.exec(gpos);
+    if (chosen == del) deleteSelectedGroup();
+    else if (chosen == col) recolorSelectedGroup(t, page);
 }
 
 void MainWindow::onAnnotPick(DocTab* t, int page, const QPointF& pt) {
@@ -3893,24 +6949,13 @@ void MainWindow::onAnnotPick(DocTab* t, int page, const QPointF& pt) {
     bool ok = true;
     const auto& list = annotsForPage(t, page, &ok);
 
-    // Nếu lock bận, retry tự động (không block UI)
+    // Khoa ban: luong nen dang nap trang (annotsForPage). Doi no xong roi chay lai; KHONG bo cuoc
+    // (truoc day 10 lan x 40 ms ~2 s roi bo => tren tep nhieu annot, bam net vua ve khong chon duoc).
     if (!ok) {
-        if (!t->pickRetryAttempt) t->pickRetryAttempt = 0;
-        t->pickRetryAttempt++;
-        if (t->pickRetryAttempt <= 10) {
-            qDebug().noquote() << "[pick] lock ban, retry sau 40ms (lan " << t->pickRetryAttempt << ")";
-            QTimer::singleShot(40 * t->pickRetryAttempt, this, [this, t, page, pt, s = t->serial]() {
-                if (tabAlive(t, s) && t->currentPage == page) {
-                    onAnnotPick(t, page, pt);
-                }
-            });
-            return;
-        } else {
-            t->pickRetryAttempt = 0;
-            qDebug().noquote() << "[pick] lock ban sau 10 lan, dung";
-            statusBar()->showMessage("Chú thích đang được cập nhật, thử bấm lại", 2000);
-            return;
-        }
+        qDebug().noquote() << "[pick] lock ban, doi luong nen nap xong trang" << page;
+        t->annotWaiters[page] = [this, t, page, pt] { if (t->currentPage == page) onAnnotPick(t, page, pt); };
+        t->annotMgr->setUserBusy(true);   // quet Comments nhuong khoa cho luong nen
+        return;
     }
     t->pickRetryAttempt = 0;   // reset khi ok=true
 
@@ -3941,27 +6986,14 @@ void MainWindow::onAnnotPick(DocTab* t, int page, const QPointF& pt) {
 void MainWindow::onAnnotContext(DocTab* t, int page, const QPointF& pt, const QPoint& gpos) {
     if (!t->annotMgr) return;
 
-    // 🔴 LƯỢT 40b: retry khi lock bận
     bool ok = true;
     const auto& list = annotsForPage(t, page, &ok);
 
     if (!ok) {
-        if (!t->ctxRetryAttempt) t->ctxRetryAttempt = 0;
-        t->ctxRetryAttempt++;
-        if (t->ctxRetryAttempt <= 10) {
-            qDebug().noquote() << "[pick] context: lock ban, retry sau 40ms (lan " << t->ctxRetryAttempt << ")";
-            QTimer::singleShot(40 * t->ctxRetryAttempt, this, [this, t, page, pt, gpos, s = t->serial]() {
-                if (tabAlive(t, s) && t->currentPage == page) {
-                    onAnnotContext(t, page, pt, gpos);
-                }
-            });
-            return;
-        } else {
-            t->ctxRetryAttempt = 0;
-            qDebug().noquote() << "[pick] context: lock ban sau 10 lan, dung";
-            statusBar()->showMessage("Chú thích đang được cập nhật, thử bấm lại", 2000);
-            return;
-        }
+        qDebug().noquote() << "[pick] context: lock ban, doi luong nen nap xong trang" << page;
+        t->annotWaiters[page] = [this, t, page, pt, gpos] { if (t->currentPage == page) onAnnotContext(t, page, pt, gpos); };
+        t->annotMgr->setUserBusy(true);
+        return;
     }
     t->ctxRetryAttempt = 0;   // reset khi ok=true
 
@@ -4005,6 +7037,14 @@ void MainWindow::onAnnotContext(DocTab* t, int page, const QPointF& pt, const QP
         ctxOwn  = list[idx].isOwn;
         ctxRect = list[idx].rect.normalized();
     }
+    if (groupActive() && m_selPage == page && !ctxUid.isEmpty() && m_selGroup.contains(ctxUid)) {
+        if (probeContinuousVisible()) {
+            showToast("Continuous mode is view-only — switch to Single page to edit markups", 2500);
+            return;
+        }
+        groupContextMenu(t, page, gpos);   // chuot phai len thanh vien nhom: thao tac ca nhom
+        return;
+    }
     m_selPage = page; m_selIdx = idx;
     setMarkupSelectionViews(t, page, ctxRect, ctxUid, ctxType, ctxOwn);
     m_thumbPanel->selectCommentFor(page, idx);
@@ -4012,8 +7052,8 @@ void MainWindow::onAnnotContext(DocTab* t, int page, const QPointF& pt, const QP
     // Continuous chi CHON (nhu tren), KHONG hien menu Edit/Properties/Delete.
     // Vung trong van la menu OCR nhu cu (nhanh idx<0 o tren, khong dung toi day).
     if (probeContinuousVisible()) {
-        statusBar()->showMessage(
-            "Chế độ Continuous chỉ xem — sang Single để sửa markup", 2500);
+        showToast(
+            "Continuous mode is view-only — switch to Single page to edit markups", 2500);
         return;
     }
     QMenu menu(this);
@@ -4027,9 +7067,12 @@ void MainWindow::onAnnotContext(DocTab* t, int page, const QPointF& pt, const QP
         menu.addSeparator();
     }
     const bool canEditText = (ctxType == QLatin1String("FreeText") || ctxType == QLatin1String("Note"));
-    QAction* editAct = canEditText ? menu.addAction("Edit text…") : nullptr;
-    QAction* propAct = menu.addAction("Properties…");
-    QAction* del     = menu.addAction("Delete");
+    for (const char* id : {"markup.edittext", "markup.properties", "markup.delete"}) {
+        auto* a = findChild<QAction*>(QStringLiteral("cmd.") + QString::fromLatin1(id));
+        if (!a || (qstrcmp(id, "markup.edittext") == 0 && !canEditText)) continue;
+        a->setEnabled(true);
+        menu.addAction(a);
+    }
     menu.addSeparator();
     // Chen 2 muc OCR vao menu chuot phai san co (SPEC_OCR_4 muc 2b)
     const bool canPage = pageNeedsOcr(t->doc->raw(), page);
@@ -4043,11 +7086,18 @@ void MainWindow::onAnnotContext(DocTab* t, int page, const QPointF& pt, const QP
         onOcrPageRequested(page);
     } else if (chosen == ocrAllAct) {
         onOcrAllRequested();
-    } else if (chosen == del) {
-        deleteSelectedAnnot(page, idx);
-    } else if (editAct && chosen == editAct) {
-        editSelectedAnnot(page, idx);
-    } else if (chosen == propAct) {
+    }
+}
+
+void MainWindow::showAnnotProperties(int page, int idx) {
+    auto* t = currentTab();
+    if (!t || !t->annotMgr || probeContinuousVisible()) return;
+    bool ok = false;
+    const auto& list = annotsForPage(t, page, &ok);
+    if (!ok || idx < 0 || idx >= list.size()) return;
+    const QString ctxUid = list[idx].uid;
+    const QString ctxType = list[idx].type;
+    {
         int realIdxProp = idx;
         if (!ctxUid.isEmpty()) {
             int rp = t->annotMgr->findAnnotIndexByUid(page, ctxUid);
@@ -4122,8 +7172,8 @@ void MainWindow::onAnnotContext(DocTab* t, int page, const QPointF& pt, const QP
                 clearMarkupSelectionViews(t);
                 refreshCommentsForPage(t, page);
             } else {
-                statusBar()->showMessage(
-                    "Chú thích này của phần mềm khác — đổi màu/cỡ chữ sẽ làm mất định dạng gốc nên đã bỏ qua", 5000);
+                showToast(
+                    "This annotation comes from other software — changing colour or font size would lose its formatting, so it was skipped", 5000);
             }
         } else {
             if (t->annotMgr->setAnnotStyle(page, realIdxProp, curColor,
@@ -4162,6 +7212,7 @@ void MainWindow::onAnnotContext(DocTab* t, int page, const QPointF& pt, const QP
 }
 
 void MainWindow::onAnnotMove(DocTab* t, int page, double dx, double dy) {
+    if (groupActive() && m_selPage == page && !m_inGroupOp) { moveSelectedGroup(t, page, dx, dy); return; }
     QElapsedTimer _totalT; _totalT.start();
     QElapsedTimer _stepT; _stepT.start();
     qDebug().noquote() << "[markup] move BAT DAU page=" << page
@@ -4237,7 +7288,7 @@ void MainWindow::onAnnotMove(DocTab* t, int page, double dx, double dy) {
     bool ok = t->annotMgr->moveAnnot(page, realMoveIdx, dxU, dyU);
     if (!ok) {
         qDebug().noquote() << "[markup] move THAT BAI (moveAnnot tra false)";
-        statusBar()->showMessage("Chú thích này của phần mềm khác — không di chuyển được mà không làm hỏng nó", 4000);
+        showToast("This annotation comes from other software — it can't be moved without damaging it", 4000);
         qDebug().noquote() << "[perf] MOVE handler total ms=" << _totalT.elapsed();
         return;                     // KHÔNG đẩy undo khi moveAnnot thất bại
     }
@@ -4260,7 +7311,7 @@ void MainWindow::onAnnotMove(DocTab* t, int page, double dx, double dy) {
     if (t->view) t->view->invalidateTileTextures();
     refreshAnnotVisuals(t, page);
     int newIdx = moveUid.isEmpty() ? -1 : t->annotMgr->findAnnotIndexByAnyUid(page, moveUid);
-    if (newIdx >= 0) {
+    if (newIdx >= 0 && !m_inGroupOp) {
         const auto& nl = annotsForPage(t, page);
         if (newIdx < nl.size())
             setMarkupSelectionViews(t, page, nl[newIdx].rect.normalized(),
@@ -4278,17 +7329,18 @@ void MainWindow::onAnnotMove(DocTab* t, int page, double dx, double dy) {
 void MainWindow::onInsertImage() {
     auto* t = currentTab();
     if (!t || !t->doc || !t->doc->isOpen() || !t->annotMgr || !t->annotLayer) {
-        statusBar()->showMessage("Hãy mở một PDF rồi mới chèn ảnh được", 4000);
+        showToast("Open a PDF first, then insert an image", 4000);
         return;
     }
-    if (!t->view) { statusBar()->showMessage("Không có vùng xem", 4000); return; }
+    if (!t->view) { showToast("There is no view to insert into", 4000); return; }
 
     const QString path = QFileDialog::getOpenFileName(
-        this, "Insert image into PDF", QString(), "Images (*.png *.jpg *.jpeg *.bmp)");
+        this, "Insert image into PDF", dialogStartDir(), "Images (*.png *.jpg *.jpeg *.bmp)");
+    rememberDialogDir(path);
     if (path.isEmpty()) return;
     QImage img(path);
-    if (img.isNull()) { statusBar()->showMessage("Không đọc được ảnh", 4000); return; }
-    if (img.width() < 4 || img.height() < 4) { statusBar()->showMessage("Ảnh quá nhỏ", 4000); return; }
+    if (img.isNull()) { showToast("Couldn't read that image", 4000); return; }
+    if (img.width() < 4 || img.height() < 4) { showToast("That image is too small", 4000); return; }
 
 // Vi tri giua vung dang xem cua trang hien tai (point hien thi, Y-down).
         const int page = t->currentPage;
@@ -4298,7 +7350,7 @@ void MainWindow::onInsertImage() {
         if (m_fastMode && m_continuousView) {
             int pg = -1;
             if (!m_continuousView->probeViewportCenter(&pg, &center)) {
-                statusBar()->showMessage("Không xác định được vị trí chèn", 4000);
+                showToast("Couldn't work out where to insert", 4000);
                 return;
             }
             pageSizePt = m_continuousView->pageSizePt(pg);
@@ -4315,12 +7367,12 @@ void MainWindow::onInsertImage() {
     double w = qMin(viewWpt * 0.5, pageSizePt.width() / 3.0);
     double h = w * double(img.height()) / double(qMax(1, img.width()));
     if (h > viewHpt * 0.5) { h = viewHpt * 0.5; w = h * double(img.width()) / double(qMax(1, img.height())); }
-    if (w <= 1.0 || h <= 1.0) { statusBar()->showMessage("Vùng xem quá nhỏ để chèn ảnh", 4000); return; }
+    if (w <= 1.0 || h <= 1.0) { showToast("The view is too small to insert an image", 4000); return; }
 
     QRectF rectDisp(center.x() - w / 2.0, center.y() - h / 2.0, w, h);
     const QString uid = t->annotLayer->insertStampImage(page, img, rectDisp);
     if (uid.isEmpty()) {
-        statusBar()->showMessage("Chèn ảnh thất bại: " + t->annotMgr->lastError(), 4000);
+        showToast("Couldn't insert the image: " + t->annotMgr->userError(), 4000);
         return;
     }
     qDebug().noquote() << "[imgstamp] inserted page=" << page << "uid=" << uid
@@ -4354,7 +7406,7 @@ void MainWindow::onInsertImage() {
             m_thumbPanel->selectCommentFor(page, newIdx);
         }
     }
-    statusBar()->showMessage("Chèn ảnh xong — kéo để di chuyển, kéo góc để co giãn (Shift: tự do)", 4000);
+    showToast("Image inserted — drag to move, drag a corner to resize (Shift: free)", 4000);
 }
 
 void MainWindow::onAnnotResize(DocTab* t, int page, QRectF newRectDisp) {
@@ -4374,7 +7426,7 @@ void MainWindow::onAnnotResize(DocTab* t, int page, QRectF newRectDisp) {
         if (r >= 0) realIdx = r;
     }
     if (!t->annotMgr->setAnnotRectDisplay(page, realIdx, newRectDisp)) {
-        statusBar()->showMessage("Co giãn thất bại", 4000);
+        showToast("Couldn't resize", 4000);
         qDebug().noquote() << "[imgstamp] resize THAT BAI page=" << page << "rect=" << newRectDisp;
         return;
     }
@@ -4441,7 +7493,7 @@ void MainWindow::deleteSelectedAnnot(int page, int index) {
         ue.noteIsPopup = (annotType == QLatin1String("Note"));
         if (!t->annotMgr->removeAnnot(page, realIdx)) return;
         if (!annotUid.isEmpty()) pushUndo(t, ue);
-        else statusBar()->showMessage("Đã xoá — thao tác này không hoàn tác được", 4000);
+        else showToast("Deleted — this can't be undone", 4000);
         buildVectorLayer(t, page, true);
         qDebug().noquote() << "[perf] note icon -> rebuild vector layer page=" << page;
     } else if (isOwn) {
@@ -4451,14 +7503,14 @@ void MainWindow::deleteSelectedAnnot(int page, int index) {
         const bool canUndoThis = ue.snap.valid && !ue.uid.isEmpty();
         if (!t->annotMgr->removeAnnot(page, realIdx)) return;
         if (canUndoThis) pushUndo(t, ue);
-        else statusBar()->showMessage("Đã xoá — thao tác này không hoàn tác được", 4000);
+        else showToast("Deleted — this can't be undone", 4000);
     } else {
         // 🔴 VIỆC 3-A3 (0921): annot NGOÀI — owner chốt "backup rồi xoá". Sao lưu NGUYÊN
         // VẸN xuống sidecar trước; Ctrl+Z sẽ trích đúng object đó dựng lại byte-bằng.
         // Không sao lưu được thì TỪ CHỐI xoá (không được xoá thứ không thể hoàn tác).
         const QString side = t->annotMgr->backupAnnotForDelete(page, realIdx);
         if (side.isEmpty()) {
-            statusBar()->showMessage("Không sao lưu được chú thích nên đã bỏ qua thao tác xoá", 5000);
+            showToast("Couldn't back up the annotation, so the deletion was skipped", 5000);
             return;
         }
         MarkupUndoEntry ue; ue.kind = MarkupUndoEntry::DeleteForeign;
@@ -4468,7 +7520,7 @@ void MainWindow::deleteSelectedAnnot(int page, int index) {
             return;
         }
         pushUndo(t, ue);
-        statusBar()->showMessage("Đã xoá chú thích của phần mềm khác — Ctrl+Z để hoàn tác", 4000);
+        showToast("Deleted an annotation from other software — Ctrl+Z to undo", 4000);
         // 🔴 LÁT C 0902: annot NGOAI khong co uid → khong co delta xoa → nen cu
         // trong cache la ma SOI. Huy nen ep nap lai ca trang cho duong nay (hiem).
         t->visualsCache.remove(page);
@@ -4523,11 +7575,11 @@ void MainWindow::editSelectedAnnot(int page, int index) {
         // 🔴 0927 LƯỢT 6: FreeText NGOÀI giờ SỬA ĐƯỢC (SPEC 0927 BƯỚC 2), nên
         // nhánh này gần như chỉ còn chạy cho chú thích KHÔNG phải FreeText
         // (Text/note popup) — in lý do THẬT từ guardWrite thay vì đoán.
-        const QString why = t->annotMgr->lastError();
-        statusBar()->showMessage(
+        const QString why = t->annotMgr->userError();
+        showToast(
             why.isEmpty()
-                ? QStringLiteral("Không sửa được chú thích này — đã bỏ qua")
-                : QStringLiteral("Không sửa được: %1").arg(why), 6000);
+                ? QStringLiteral("Couldn't edit this annotation — skipped")
+                : QStringLiteral("Couldn't edit: %1").arg(why), 6000);
         return;
     }
     {
@@ -4572,6 +7624,7 @@ void MainWindow::editSelectedAnnot(int page, int index) {
 bool MainWindow::probeSetDarkMode(bool dark) {
     if (!m_darkAct) return false;
     if (m_darkAct->isChecked() != dark) m_darkAct->trigger();
+    flushThemeSteps();   // probe can ket qua day du ngay khi tra ve
     // QAction::trigger() tren QAction co checked la toggle nen da doi; dam bao
     // trang thai cuoi dung (phong trong hoi trigger bi bo qua).
     if (m_darkAct->isChecked() != dark) {
@@ -4655,6 +7708,7 @@ QString MainWindow::probeEditAnnotViaGui(int page, int indexInList, const QStrin
 void MainWindow::onMergeFiles() {
     MergeDialog dlg(m_editor.get(), this);
     dlg.exec();
+    if (dlg.openRequested() && !dlg.mergedPath().isEmpty()) openFile(dlg.mergedPath());
 }
 
 void MainWindow::onSignPdf() {
@@ -4664,16 +7718,30 @@ void MainWindow::onSignPdf() {
         return;
     }
 
+    // Chu ky ky len TEP TREN DIA: chinh sua chua luu se khong nam trong tep da ky => luu truoc.
+    if (t->dirty) {
+        QMessageBox box(QMessageBox::Question, "Sign PDF",
+            "You have unsaved changes. The signature is applied to the saved file, so your changes "
+            "need to be saved first.", QMessageBox::NoButton, this);
+        QPushButton* saveBtn = box.addButton("Save and continue", QMessageBox::AcceptRole);
+        box.addButton("Cancel", QMessageBox::RejectRole);
+        box.exec();
+        if (box.clickedButton() != saveBtn) return;
+        onSaveFile();
+        t = currentTab();
+        if (!t || t->dirty || !t->doc->isOpen()) return;   // luu that bai / bi huy
+    }
+
     SignDialog dlg(this);
     if (dlg.exec() != QDialog::Accepted) return;
     SignParams sp = dlg.params();
 
     if (!dlg.visibleSignature()) { performSign(t, sp); return; }
 
-if (m_fastMode)
-         m_viewFastAct->setChecked(false);
+    // Chon vung chu ky chi lam duoc o che do Quality (PdfGpuView) => doi mode that su, khong chi bo tick nut.
+    if (m_fastMode) setViewMode(false);
 
-    statusBar()->showMessage("Drag a rectangle where the signature should appear…");
+    showToast("Drag a rectangle where the signature should appear…");
     QObject::disconnect(m_sigPickConn);
     m_sigPickConn = connect(t->view, &PdfGpuView::signatureRectPicked, this,
         [this, t, sp](int page, QRectF rectPt) {
@@ -4685,7 +7753,7 @@ if (m_fastMode)
             m_pendActive = true;
             if (m_finalizeSigAct) m_finalizeSigAct->setVisible(true);
             if (m_cancelSigAct)   m_cancelSigAct->setVisible(true);
-            statusBar()->showMessage("Move the signature to position, then click 'Finalize Signature'");
+            showToast("Move the signature to position, then click 'Finalize Signature'");
             refreshAnnotVisuals(t, page);
             t->pagesNeedGenerate.insert(page);
             forceRasterPage(t, page);
@@ -4696,25 +7764,42 @@ if (m_fastMode)
 }
 
 void MainWindow::performSign(DocTab* t, SignParams sp) {
-    QString outPath = QFileDialog::getSaveFileName(
+    const bool rc7Probe = qEnvironmentVariableIsSet("TORREADER_HEADLESS")
+        && qEnvironmentVariableIsSet("RC7_SIGN_OUTPUT");
+    QString outPath = rc7Probe ? qEnvironmentVariable("RC7_SIGN_OUTPUT") : QFileDialog::getSaveFileName(
         this, "Save Signed PDF As",
-        QFileInfo(t->doc->filePath()).completeBaseName() + "_signed.pdf",
+        (t->originalPath.isEmpty() ? QFileInfo(t->doc->filePath()).absolutePath()
+                                   : QFileInfo(t->originalPath).absolutePath())
+            + "/" + QFileInfo(t->originalPath.isEmpty() ? t->doc->filePath() : t->originalPath).completeBaseName()
+            + "_signed.pdf",
         "PDF Files (*.pdf)");
     if (outPath.isEmpty()) return;
     if (!outPath.endsWith(".pdf", Qt::CaseInsensitive)) outPath += ".pdf";
 
     QString srcPath = t->doc->filePath();
-
-    QApplication::setOverrideCursor(Qt::WaitCursor);
+    auto* progress = new QProgressDialog(QStringLiteral("Signing…"), QString(), 0, 0, this);
+    progress->setWindowTitle(QStringLiteral("Signing…"));
+    progress->setWindowModality(Qt::WindowModal);
+    progress->setCancelButton(nullptr);
+    progress->setMinimumDuration(0);
+    progress->show();
 
     auto* watcher = new QFutureWatcher<QPair<bool,QString>>(this);
     connect(watcher, &QFutureWatcher<QPair<bool,QString>>::finished, this,
-            [this, watcher, outPath]() {
-        QApplication::restoreOverrideCursor();
+            [this, watcher, outPath, progress, rc7Probe]() {
+        progress->close();
+        progress->deleteLater();
         auto result = watcher->result();
         bool ok = result.first;
         QString err = result.second;
         watcher->deleteLater();
+
+        if (rc7Probe) {
+            setProperty("rc7SignOk", ok);
+            setProperty("rc7SignError", err);
+            setProperty("rc7SignDone", true);
+            return;
+        }
 
         if (ok) {
             auto reply = QMessageBox::question(this, "Signing Successful",
@@ -4752,6 +7837,21 @@ void MainWindow::onFinalizeSignature() {
     if (t->renderer) { t->renderer->invalidatePage(t->currentPage); if (!m_fastMode) t->renderer->requestPage(t->currentPage, t->zoom); }
     if (t->view) t->view->invalidateTiles();
     performSign(t, sp);
+}
+
+bool MainWindow::probeRc7Finalize(const QString& certificate, const QString& password) {
+    auto* tab = currentTab();
+    if (!tab || !tab->doc || !tab->annotMgr || tab->doc->pageCount() <= 0) return false;
+    m_pendSp = SignParams();
+    m_pendSp.pfxPath = certificate;
+    m_pendSp.password = password;
+    m_pendSp.reason = QStringLiteral("RC7 signing acceptance");
+    m_pendPage = 0;
+    tab->annotMgr->createSignatureDraft(0, QRectF(30, 30, 180, 60), QStringLiteral("Signature"));
+    m_pendActive = true;
+    if (m_finalizeSigAct) { m_finalizeSigAct->setEnabled(true); m_finalizeSigAct->trigger(); }
+    else onFinalizeSignature();
+    return true;
 }
 
 void MainWindow::onCancelSignature() {
@@ -4896,12 +7996,38 @@ DocTab* MainWindow::currentTab() const {
     return nullptr;
 }
 
+// Vong 18 (Z4 nhan viec Z2, loi 1): bam the Tools khi tai lieu van mo — quay ve
+// tab tep gan nhat de currentTab() dung cho moi lenh phia sau (Organize/OCR/Sign/
+// Print/Extract... deu do currentTab() quyet). Tra nullptr neu khong co tep mo.
+DocTab* MainWindow::ensureFileTabActive() {
+    if (m_openDocs.isEmpty() || !m_docTabs) return nullptr;
+    if (fixedTabActive())
+        m_docTabs->setCurrentWidget(m_openDocs.last()->view);
+    return currentTab();
+}
+
 // LƯỢT 35 — man chao MOT NGUON DUY NHAT: tab "Welcome" la PdfView (widget thuong,
 // ve chu bang CPU). An ContinuousView khi khong con tai lieu nao (ve chu cua no len
 // viewport QOpenGLWidget bi vo sau khi GL resource cua cac tab bi huy). KHONG doi
 // m_fastMode — mo lai tai lieu thi setViewMode(true) tu khoi phuc layout.
+bool MainWindow::fixedTabActive() const {
+    // B1 (SPEC_DC): tab Home/Tools la tab CO DINH — khong phai tab tai lieu.
+    return m_docTabs && m_homePage && m_docTabs->currentWidget() == m_homePage;
+}
+
+// B1 (verifier vong 14): bam tab Home/Tools khi CO tai lieu thi trang co dinh phai
+// CHIEM TOAN BO vung doc (truoc day docTabs bi ep ve thanh tab nen noi dung TRANG)
+// va panel trai/phai GIU NGUYEN trang thai tai lieu (khong reset thanh man chao).
 void MainWindow::applyWelcomeVisibility() {
-    if (m_openDocs.isEmpty()) {
+    // 🔍 Z2-TAMTHOI (go truoc khi chot): do ai dang giu docTabs cao / ai dang ve.
+    qDebug().noquote() << "[z2dbg] applyWelcomeVisibility fixed=" << fixedTabActive()
+                       << "fast=" << m_fastMode << "docs=" << m_openDocs.size()
+                       << "tabH=" << m_docTabs->height() << "tabMax=" << m_docTabs->maximumHeight()
+                       << "cvVis=" << (m_continuousView ? m_continuousView->isVisible() : false)
+                       << "cvZoom=" << (m_continuousView ? m_continuousView->zoom() : -1.0);
+    QTimer::singleShot(120, this, [this] { forceViewRepaint(); });
+    const bool fixedActive = fixedTabActive();
+    if (m_openDocs.isEmpty() || fixedActive) {
         m_docTabs->setMinimumHeight(0);
         m_docTabs->setMaximumHeight(QWIDGETSIZE_MAX);   // bo setFixedHeight cua fast mode
         if (m_continuousView) m_continuousView->hide();
@@ -4909,13 +8035,86 @@ void MainWindow::applyWelcomeVisibility() {
         m_docTabs->setFixedHeight(m_docTabs->tabBar()->sizeHint().height());
         if (m_continuousView) m_continuousView->show();
     }
+    qDebug().noquote() << "[z2dbg] applyWelcomeVisibility XONG tabH=" << m_docTabs->height()
+                       << "cvVis=" << (m_continuousView ? m_continuousView->isVisible() : false);
 }
 
-PdfView* MainWindow::addWelcomeTab() {
-    auto* pv = new PdfView(m_docTabs);
-    pv->setDarkMode(m_darkMode);   // tab chao khong nam trong m_openDocs → tu dong bo theme
-    m_docTabs->addTab(pv, "Welcome");
-    return pv;
+// DB-01: man chao gon — chua co tai lieu thi an thanh tab, panel trai va thanh cong cu phai
+// (toan bo deu vo nghia khi chua co tep). Co tai lieu thi tra lai (panel trai theo ui/navPaneOpen).
+void MainWindow::updateWelcomeChrome() {
+    const bool empty = m_openDocs.isEmpty();
+    // B1 (SPEC_DC): hang tab Home | Tools | [tep] LUON hien — ngay khi khong co tep
+    // (nguoi quen Acrobat van phai thay/nhan tab Home, Tools).
+    if (m_docTabs && m_docTabs->tabBar()) m_docTabs->tabBar()->setVisible(true);
+    // B1 (DC): Home/Tools la trang toan khung — panel trai (Thumbnails) va dock Comments phai
+    // chi thuoc ve tab tep; ve tab tep thi tra lai dung trang thai (nut Comment van bat).
+    const bool fixedTab = fixedTabActive();
+    if (m_thumbPanel)
+        m_thumbPanel->setVisible(!empty && !fixedTab && QSettings().value(QStringLiteral("ui/navPaneOpen"), true).toBool());
+    if (m_commentsDock) {
+        if (fixedTab) {
+            if (m_commentsDock->isVisible()) { m_dockHeldByFixedTab = true; m_commentsDock->hide(); }
+        } else if (m_dockHeldByFixedTab) {
+            m_dockHeldByFixedTab = false;
+            setCommentsDockOpen(!empty && m_commentToggleAct && m_commentToggleAct->isChecked());
+        }
+    }
+    if (m_zoomCombo) {
+        const QString dash = QStringLiteral("\u2013");
+        QSignalBlocker zb(m_zoomCombo);
+        if (empty) m_zoomCombo->setCurrentText(dash);
+        else if (m_zoomCombo->currentText() == dash) m_zoomCombo->setCurrentText(QStringLiteral("100%"));
+    }
+    // Thanh cong cu chinh: chua co tai lieu thi chi giu nut dung duoc (Open, Merge, Translate, theme, About...).
+    // Nut can tai lieu + nhom trang/zoom/undo bi AN han (khong de nut mo bam duoc ma khong lam gi).
+    for (QToolBar* tb : findChildren<QToolBar*>()) {
+        if (tb->windowTitle() != QLatin1String("Actions")) continue;
+        QSet<QAction*> hideSet(m_needDocActs.begin(), m_needDocActs.end());
+        for (QAction* a : {m_prevPageAct, m_nextPageAct, m_undoAct, m_redoAct}) if (a) hideSet.insert(a);
+        QAction* pendingSep = nullptr;
+        bool prevVisibleItem = false;
+        for (QAction* a : tb->actions()) {
+            QWidget* w = tb->widgetForAction(a);
+            if (a->isSeparator()) {
+                a->setVisible(!empty);        // khi co tai lieu: tra lai het
+                if (empty) { a->setVisible(false); pendingSep = a; }
+                continue;
+            }
+            if (hideSet.contains(a) || (w && (w == m_pageEdit || w == m_pageTotalLbl)))
+                a->setVisible(!empty);
+            if (!empty) continue;
+            if (a->isVisible()) {
+                if (pendingSep && prevVisibleItem) pendingSep->setVisible(true);
+                pendingSep = nullptr;
+                prevVisibleItem = true;
+            }
+        }
+        if (empty && pendingSep) pendingSep->setVisible(false);
+    }
+}
+
+QWidget* MainWindow::addWelcomeTab() {
+    // B1 (SPEC_PDF_UI_ADOBE_BOSUNG_DC): hang tab dau = Home | Tools | [cac tab tep].
+    // "Home" giu NGUYEN man chao Welcome (recent + Open); "Tools" la trang the cong cu.
+    // Hai tab nay CO DINH: khong co nut dong, khong bi thieu khi dong het tep.
+    if (m_homePage) return m_homePage;
+    m_homePage = new WelcomePage(m_docTabs);
+    // Open/recent: QueuedConnection vi openFile() co the do hang voi tab Home.
+    connect(m_homePage, &WelcomePage::openRequested, this, &MainWindow::onOpenFile, Qt::QueuedConnection);
+    connect(m_homePage, &WelcomePage::openPathRequested, this,
+            [this](const QString& p) { openFile(p); }, Qt::QueuedConnection);
+    const int idx = m_docTabs->addTab(m_homePage, BrandTheme::icon(QStringLiteral("house")), QStringLiteral("Home"));
+    m_docTabs->tabBar()->setTabButton(idx, QTabBar::RightSide, nullptr);   // tab co dinh khong co nut dong
+    updateWelcomeChrome();
+    return m_homePage;
+}
+
+// B3 (my thuat vong 42): 15px cuoi viewport GL thuong o trang thai FBO cu sau khi
+// layout doi (status bar an, panel mo/dong) — ep ve lai toan bo khung xem.
+void MainWindow::forceViewRepaint() {
+    if (m_continuousView) { m_continuousView->viewport()->update(); m_continuousView->update(); }
+    for (auto* t : m_openDocs)
+        if (t->view) { t->view->update(); }
 }
 
 // Reload after in-place file modification (delete page, reorder, etc.)
@@ -4923,6 +8122,40 @@ PdfView* MainWindow::addWelcomeTab() {
 // Shared by edit (working copy) and Save/Save As (original). The thumbnail pool
 // keeps its OWN FPDF_LoadDocument handles that LOCK the file on Windows, so it is
 // closed before and reopened after — otherwise a later overwrite would fail.
+// Rotate View / nap lai tai lieu: shutdownTab() ngat 2 ket noi nay; loadTabFile phai noi lai neu khong Single view khong nhan trang nao nua.
+void MainWindow::connectTabScroll(DocTab* tab) {
+    tab->scrollConn = connect(
+        tab->view, &PdfGpuView::scrolledToPage,
+        this, [this, tab](int pageIdx) {
+            if (tab == currentTab()) onPageChanged(pageIdx);
+        });
+}
+
+void MainWindow::connectTabPageReady(DocTab* tab) {
+    tab->pageReadyConn = connect(
+        tab->renderer.get(), &PdfRenderer::pageReady,
+        this, [this, tab, s = tab->serial](int idx, QImage img) {
+            // 🔴 0928 LƯỢT 20: pageReadyConn đã disconnect trong shutdownTab NHƯNG
+            // event queued trước đó vẫn tới — lưới cuối trước khi dereference
+            // tab->currentPage / tab->view bên dưới.
+            if (!tabAlive(tab, s) || !tab->view) return;
+            if (img.isNull()) return;
+            if (idx != tab->currentPage) {
+                qDebug() << "[Main] pageReady stale: got" << idx << "but current=" << tab->currentPage;
+                return;
+            }
+            // 🔴 2026-08-31: anh trang DAY DU vua xong — dung luon lam thumbnail,
+            // khoi bat PDFium doc lai noi dung trang mot lan nua.
+            if (m_thumbPanel && tab == currentTab())
+                m_thumbPanel->acceptFromFullRender(idx, img);
+            qDebug() << "[Main] pageReady idx=" << idx
+                     << "imgSize=" << img.size()
+                     << "hasImage=" << tab->view->hasImage();
+            tab->view->setPage(idx, img, tab->doc->pageSize(idx));
+            finishPageDisplay(tab, idx);
+        });
+}
+
 void MainWindow::loadTabFile(DocTab* t, const QString& path, bool structureChanged) {
     // 0927 LƯỢT 8: đường "LƯU RỒI NẠP LẠI" dùng CHUNG `shutdownTab()` — trước đây nó
     // tự chế thứ tự riêng và SAI theo đúng kiểu đã gặp: `t->doc->close()` (PageCache
@@ -4931,6 +8164,7 @@ void MainWindow::loadTabFile(DocTab* t, const QString& path, bool structureChang
     // sống trên buffer đã unmap, và task render có thể đang giữ FPDF_PAGE của chúng.
     // Cũng thiếu luôn `closeHeavyPriv` + chờ quét annot.
     shutdownTab(t, "naiLai");
+    if (t->view && t->renderer) { connectTabScroll(t); connectTabPageReady(t); }
     t->annotMgr->resetScan();   // stopScan() là then chốt MỘT CHIỀU — phải mở lại cho tài liệu mới
     // Doc sap dong/mo lai: cache link theo trang cu phai xoa (SPEC_PDF_LINKS).
     PdfLinks::clearCache();
@@ -4938,6 +8172,17 @@ void MainWindow::loadTabFile(DocTab* t, const QString& path, bool structureChang
     t->renderer->setTileCache(nullptr);
 
     t->doc->open(path);
+    // TR-TH1: a reload of the SAME document (Ctrl+S, undo of a content edit,
+    // "reload from disk") must NOT re-base the stable page ids. Resetting to
+    // identity here made PageReorder undo entries meaningless: Ctrl+Z after a
+    // save computed an identity permutation and silently did nothing. Only a
+    // fresh/empty tab or a changed page count falls back to identity. After a
+    // real reorder commitPageOrder() sets the new stable order explicitly.
+    const int loadedPages = t->doc->pageCount();
+    if (!PageOrderUtil::isPermutation(t->pageOrder, loadedPages))
+        t->pageOrder = PageOrderUtil::identity(loadedPages);
+    // doc moi (con tro FPDF_DOCUMENT moi) => PageCache phai biet doc dang xem, neu khong renderer coi la tab nen va bo moi luot ve.
+    if (t == currentTab()) PageCache::setActiveDoc(t->doc->raw());
     t->annotCacheValid = false;
     t->annotPageCache.clear();
     t->overlayCapablePage.clear();
@@ -5006,13 +8251,6 @@ void MainWindow::loadTabFile(DocTab* t, const QString& path, bool structureChang
         t->thumbPool.reset(); // fallback: thumbnail panel uses PdfRenderer
     else {
         pauseThumbnails(t);
-        // Dung san TOAN BO thumbnail khi mo file (moc TOT owner xac nhan 31/08).
-        // An toan vi thumbnail bi chan o kThumbHandleQuota, va tab NEN bi tam dung (duoi).
-        if (t->thumbPool) {
-            const int n = t->doc->pageCount();
-            qDebug().noquote() << "[thumb] dung san TOAN BO" << n << "trang";
-            t->thumbPool->prefetchRange(0, n - 1);
-        }
     }
 
     // 🔴 2026-08-31: AP DUNG chinh che do dang chon khi mo tai lieu.
@@ -5087,6 +8325,7 @@ void MainWindow::loadTabFile(DocTab* t, const QString& path, bool structureChang
         // File vừa được mở lại (edit/save) trên cùng con trỏ doc → ép sidebar
         // dựng lại thumbnail + bookmark, nếu không panel giữ nội dung cũ.
         syncSidebarToTab(m_openDocs.indexOf(t), /*forceRebuild=*/structureChanged);
+        updatePageIndicator();
         if (m_thumbPanel && m_thumbPanel->isCommentsTabVisible())
             onCommentsRequested();
 if (m_fastMode && m_continuousView) {
@@ -5104,11 +8343,16 @@ void MainWindow::updateTabDirty(DocTab* t) {
     if (!t || !t->view) return;
     int idx = m_docTabs->indexOf(t->view);
     if (idx < 0) return;
-    QString name  = QFileInfo(t->originalPath).fileName();
+    QString name  = QFileInfo(t->originalPath).fileName().normalized(QString::NormalizationForm_C);
     QString label = (t->dirty ? "● " : "") + name;   // ● prefix when unsaved
+    // TR-AG1 #4: đang sửa trên BẢN SAO ⇒ dấu nhỏ "⧉" (spec §3).
+    if (t->isCopy) label += QString::fromUtf8(" \xE2\xA7\x89");
     m_docTabs->setTabText(idx, label);
+    m_docTabs->setTabToolTip(idx, t->isCopy
+        ? QStringLiteral("Editing a copy — the original file is untouched")
+        : t->originalPath);
     if (t == currentTab())
-        setWindowTitle("TorReader PDF — " + label);
+        setWindowTitle("TorReader PDF " TR_DISPLAY_VERSION " — " + label);
 }
 
 // Apply an edit result (`tmpPath`) as the tab's in-memory WORKING COPY.
@@ -5145,23 +8389,216 @@ void MainWindow::reloadTab(DocTab* t, const QString& filePath, const QString& tm
 
     t->dirty = true;
     updateTabDirty(t);
-    statusBar()->showMessage("Edited — press Ctrl+S to save (or Save As)", 4000);
+    showToast("Edited — press Ctrl+S to save (or Save As)", 4000);
+}
+
+// ── TR-TH1: ONE page drag-reorder transaction ────────────────────────────────
+//
+// `visualPerm` comes from PageThumbListWidget: visualPerm[j] = the CURRENT page
+// index that must become new page j. `t->pageOrder[j]` is the stable id (assigned
+// when the file was first opened) of the page currently at physical index j.
+// Every successful transaction reloads the working copy, so the physical order
+// of the loaded file is ALWAYS t->pageOrder. Undo/redo store full stable orders,
+// not deltas, so several consecutive drags can be unwound one by one.
+void MainWindow::onPagesReordered(QList<int> visualPerm) {
+    auto* t = currentTab();
+    if (!t || !t->doc || !t->doc->isOpen()) return;
+    const int n = t->doc->pageCount();
+    if (!PageOrderUtil::isPermutation(visualPerm, n)) {
+        // The "Contents" tree also emits ThumbnailPanel::pagesReordered, but its
+        // list is a partial list of heading pages. The old handler silently
+        // rejected it with a size check; keep exactly that behaviour.
+        qDebug().noquote() << "[TR-TH1] ignored non-permutation order size="
+                           << visualPerm.size() << "pages=" << n;
+        return;
+    }
+    if (PageOrderUtil::isIdentity(visualPerm, n)) return;   // dropped in place
+    if (t->pageOrder.size() != n) t->pageOrder = PageOrderUtil::identity(n);
+    const QList<int> target = PageOrderUtil::compose(t->pageOrder, visualPerm);
+    if (target.isEmpty()) return;
+    commitPageOrder(t, target, /*recordUndo=*/true);
+}
+
+bool MainWindow::commitPageOrder(DocTab* t, const QList<int>& targetStable,
+                                 bool recordUndo,
+                                 std::function<void(bool)> onFinished) {
+    const auto done = [&onFinished](bool ok) { if (onFinished) onFinished(ok); };
+    if (!t || !t->doc || !t->doc->isOpen()) { done(false); return false; }
+    if (deferForMarkup(t, [this, t, targetStable, recordUndo, onFinished] {
+        commitPageOrder(t, targetStable, recordUndo, onFinished);
+    })) return true;
+    const int n = t->doc->pageCount();
+    if (t->pageReorderBusy) {
+        qDebug().noquote() << "[TR-TH1] busy: ignored overlapping page-order transaction";
+        // Undo the widget's optimistic item move so view and document agree.
+        syncSidebarToTab(m_openDocs.indexOf(t), /*forceRebuild=*/true);
+        done(false);
+        return false;
+    }
+    if (t->pageOrder.size() != n) t->pageOrder = PageOrderUtil::identity(n);
+    const QList<int> beforeStable = t->pageOrder;
+    if (!PageOrderUtil::isPermutation(targetStable, n)
+        || !PageOrderUtil::isPermutation(beforeStable, n)) {
+        qWarning().noquote() << "[TR-TH1] invalid stable page order, aborted";
+        done(false);
+        return false;
+    }
+
+    // Permutation of CURRENT PHYSICAL page indices for FPDF_MovePages.
+    const QList<int> physical = PageOrderUtil::permutationToTarget(beforeStable, targetStable);
+    if (!PageOrderUtil::isPermutation(physical, n)) { done(false); return false; }
+    if (PageOrderUtil::isIdentity(physical, n)) {
+        qDebug().noquote() << "[TR-TH1] target equals current order, nothing to write";
+        done(true);
+        return true;
+    }
+
+    const QString seq   = QString::number(++m_reorderSeq);
+    const QString stamp = QString::number(QDateTime::currentMSecsSinceEpoch());
+    const QString base  = QFileInfo(t->doc->filePath()).baseName();
+    const QString tmp   = QDir::temp().filePath(base + "_trth1_" + stamp + "_" + seq + "_out.tortmp");
+    const QString flushTmp = QDir::temp().filePath(base + "_trth1_" + stamp + "_" + seq + "_in.tortmp");
+    QString input = t->doc->filePath();
+
+    // Keep unsaved IN-MEMORY annotation edits. FPDF_SaveAsCopy the LIVE document
+    // into a fresh temp file first (never truncate the mmap'ed working copy),
+    // then reorder that file. Same redirection saveCommit() already uses.
+    if (t->annotMgr && t->dirty) {
+        for (int pg : t->pagesNeedGenerate)
+            t->annotMgr->generateContentForPage(pg);
+        t->pagesNeedGenerate.clear();
+        t->annotMgr->setDocument(t->doc->raw(), flushTmp);
+        if (t->annotMgr->saveDocumentWrite() && QFileInfo(flushTmp).size() > 0) {
+            input = flushTmp;
+        } else {
+            qWarning().noquote() << "[TR-TH1] could not flush in-memory edits:"
+                                 << t->annotMgr->userError();
+            QFile::remove(flushTmp);
+        }
+        t->annotMgr->setDocument(t->doc->raw(), t->doc->filePath());
+    }
+
+    // Follow the SAME physical page (stable id) instead of the same row: the
+    // user must not be thrown onto an unrelated page after a drag.
+    const int oldCur   = t->currentPage;
+    const int stableId = (oldCur >= 0 && oldCur < n) ? beforeStable.at(oldCur) : -1;
+    int newCur = (stableId >= 0) ? targetStable.indexOf(stableId) : -1;
+    if (newCur < 0) newCur = qBound(0, oldCur, n - 1);
+
+    const quint64 serial = t->serial;
+    t->pageReorderBusy = true;
+    PdfEditor* editor = m_editor.get();
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    auto* watcher = new QFutureWatcher<bool>(this);
+    connect(watcher, &QFutureWatcher<bool>::finished, this,
+            [this, watcher, t, serial, tmp, input, flushTmp, targetStable,
+             beforeStable, newCur, recordUndo, onFinished]() {
+        watcher->deleteLater();
+        QApplication::restoreOverrideCursor();
+        const bool ok = watcher->result();
+        QFile::remove(flushTmp);
+
+        // `t` is a raw pointer — NEVER dereference it if the tab was closed
+        // while the background job ran (L20 tab-generation guard).
+        if (!tabAlive(t, serial)) {
+            QFile::remove(tmp);
+            if (onFinished) onFinished(false);
+            return;
+        }
+        t->pageReorderBusy = false;
+
+        if (!ok) {
+            QFile::remove(tmp);
+            syncSidebarToTab(m_openDocs.indexOf(t), /*forceRebuild=*/true);
+            QMessageBox::warning(this, "Reorder Error", m_editor->lastError());
+            if (onFinished) onFinished(false);
+            return;
+        }
+
+        // reloadTab() -> loadTabFile() reopens the working copy. Suppress the
+        // full-document 300-page thumbnail prefetch for THIS reload only;
+        // loadTabFile() still prefetches a small window around the current page.
+        struct ScopedSuppress {
+            bool* flag;
+            explicit ScopedSuppress(bool* f) : flag(f) { *flag = true; }
+            ~ScopedSuppress() { *flag = false; }
+        } suppress(&m_suppressFullThumbPrefetch);
+
+        t->currentPage = newCur;
+        if (t->renderer) t->renderer->setCurrentPage(newCur);
+        reloadTab(t, input, tmp);
+        t->pageOrder = targetStable;   // physical order of the newly loaded file
+
+        if (t->renderer) t->renderer->setCurrentPage(newCur);
+        if (m_thumbPanel) m_thumbPanel->setCurrentPage(newCur);
+        updatePageIndicator();
+        if (t->view) t->view->update();
+        if (recordUndo) {
+            MarkupUndoEntry ue;
+            ue.kind = MarkupUndoEntry::PageReorder;
+            ue.page = -1;
+            ue.orderBefore = beforeStable;
+            ue.orderAfter  = targetStable;
+            pushUndo(t, ue);
+        }
+        qDebug().noquote() << "[TR-TH1] committed pages=" << targetStable.size()
+                           << "current=" << newCur << "undo=" << int(recordUndo);
+        if (onFinished) onFinished(true);
+    });
+    watcher->setFuture(QtConcurrent::run([editor, input, physical, tmp]() -> bool {
+        return editor->reorderPages(input, physical, tmp);
+    }));
+    return true;
 }
 
 // ── Open file (async — loads PDF in background, UI stays responsive) ──────────
 
-void MainWindow::openFile(const QString& path) {
-    if (m_openDocs.isEmpty() && m_docTabs->count() == 1) {
-        QWidget* w = m_docTabs->widget(0);
-        m_docTabs->removeTab(0);
-        delete w;
-    }
+// 1.6 (C): thumbnail that (khong phai ban nhap) cua trang 0..2 => luu xuong bo dem anh tren dia (luong nen).
+// Chi khi: tab hien hanh, thumbnail thuoc DUNG tai lieu cua tab, khong co chinh sua chua luu, tep khong mat khau/ma hoa.
+void MainWindow::offerPreview(int page, const QImage& img) {
+    if (page < 0 || page >= PreviewCache::kMaxPages || img.isNull()) return;
+    DocTab* t = currentTab();
+    if (!t || !t->doc || !t->previewStore || t->dirty || !t->previewKey.valid()) return;
+    if (t->doc->viewRotation()) return;   // Rotate View: anh xem truoc luu theo tep goc, khong luu ban da xoay
+    if (!m_thumbPanel || m_thumbPanel->currentDocument() != t->doc.get()) return;
+    if (t->previewStored.contains(page)) return;
+    t->previewStored.insert(page);
+    const PreviewCache::Key key = t->previewKey;
+    (void)QtConcurrent::run([key, page, img] {
+        QElapsedTimer st; st.start();
+        const bool ok = PreviewCache::store(key, page, img);
+        qDebug().noquote() << "[preview] luu cache dia trang=" << page << "ok=" << ok << "ms=" << st.elapsed();
+    });
+}
 
-    QString name = QFileInfo(path).fileName();
+void MainWindow::openFile(const QString& path) {
+    if (path.endsWith(QLatin1String(".pdft"), Qt::CaseInsensitive)) {
+        auto* dialog = new CrossCheckDialog({}, this);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->show();
+        dialog->openProject(path);
+        return;
+    }
+    if (!g_privateBaseline) {   // lan mo dau: app con rong
+        g_privateBaseline = privateBytesNow();
+        int nt = 0; vmBreakdown(g_stacksBaseline, g_dllDataBaseline, nt);
+    }
+    WelcomePage::addRecent(path);
+    // B1 (SPEC_DC): tab Home/Tools co dinh — khong con xoa tab chao khi mo tep.
+
+    QString name = QFileInfo(path).fileName().normalized(QString::NormalizationForm_C);
 
     auto* tab     = new DocTab;
     tab->originalPath = path;   // real file on disk; edits keep it untouched until Save
-    tab->doc      = std::make_unique<PdfDocument>();
+    tab->pristinePath = path;   // TR-AG1 #4: gốc thật sự — đặt tên bản sao từ đây
+    // 1.6 (A): app khoi dong kem duong dan ⇒ tai lieu + trang 0 da duoc mo/nap tu truoc khi cua so dung (main.cpp).
+    // Nhan lai CHINH handle do (chi dong mot lan, boi DocTab nay) thay vi mo lan nua.
+    qDebug().noquote() << "[startup] openFile vao luc t_ms=" << EarlyOpen::sinceProcessStartMs();
+    setOpenBusy(true);   // Luna U1: bat ngay dau openFile (truoc khi dung tab/view ~100 ms tren Windows) de chi bao <=100 ms
+    EarlyOpen::Taken early;
+    if (m_nextOpenPassword.isEmpty()) EarlyOpen::start(path);
+    const bool laMoSom = m_nextOpenPassword.isEmpty() && EarlyOpen::take(path, early);
+    tab->doc      = laMoSom ? std::move(early.doc) : std::make_unique<PdfDocument>();
     // 🔴 0928 LƯỢT 22 (reviewer mục 4): KHÔNG parent = MainWindow. Ba object này
     // chết trong `delete t` ở closeJob — LUỒNG NỀN. Là con của MainWindow thì
     // ~QObject sẽ gỡ chúng khỏi danh sách children của MainWindow từ luồng nền,
@@ -5182,6 +8619,64 @@ void MainWindow::openFile(const QString& path) {
     tab->view->setDarkMode(m_darkMode);
     tab->view->setViewMode(PdfGpuView::ViewMode::Single);
     tab->view->beginLoading();
+    // 1.6 (C): anh xem truoc tu cache tren dia (khop duong dan chuan hoa + size + mtime) — hien ngay, truoc khi PDFium parse xong.
+    tab->previewKey = PreviewCache::keyFor(path);
+    {
+        QElapsedTimer pt; pt.start();
+        tab->previewImgs = PreviewCache::load(tab->previewKey);
+        if (!tab->previewImgs.isEmpty()) {
+            tab->previewSource = "disk";
+            for (auto it = tab->previewImgs.constBegin(); it != tab->previewImgs.constEnd(); ++it) tab->previewStored.insert(it.key());   // da co tren dia: khong ghi lai
+            tab->view->setLoadPreview(tab->previewImgs.contains(0) ? tab->previewImgs.value(0) : tab->previewImgs.constBegin().value());
+        }
+        qDebug().noquote() << "[preview] tim cache dia:" << (tab->previewImgs.isEmpty() ? "TRUOT" : "TRUNG")
+                           << "trang=" << tab->previewImgs.size() << "ms=" << pt.elapsed()
+                           << "dir=" << PreviewCache::dir();
+    }
+    // 1.6 (D): khong co anh cache dia ⇒ hoi thumbnail he thong, CHI neu he thong da co san (INCACHEONLY, tra ve ngay; luong nen).
+    if (tab->previewImgs.isEmpty()) {
+        QPointer<MainWindow> self(this);
+        const quint64 ser = tab->serial;
+        DocTab* tp = tab;
+        (void)QtConcurrent::run([self, tp, ser, path] {
+            QElapsedTimer st; st.start();
+            const QImage th = ShellThumb::cachedOnly(path, 400);
+            const qint64 ms = st.elapsed();
+            if (!self) return;
+            QMetaObject::invokeMethod(self.data(), [self, tp, ser, th, ms] {
+                if (!self || !self->tabAlive(tp, ser)) return;
+                qDebug().noquote() << "[preview] thumbnail he thong:" << (th.isNull() ? "KHONG CO TRONG CACHE" : "CO") << "ms=" << ms
+                                   << (qEnvironmentVariableIsEmpty("TORREADER_SHELLTHUMB_FAKE") ? "" : "(GIA LAP tu TORREADER_SHELLTHUMB_FAKE, khong phai shell that)");
+                if (th.isNull() || !tp->previewImgs.isEmpty() || !tp->view) return;   // da co anh cache dia hoac anh that: khong de len
+                tp->previewSource = "shell";
+                tp->previewImgs.insert(0, th);
+                tp->view->setLoadPreview(th);
+                // tai lieu da mo xong va Fast dang hien ⇒ day sang ContinuousView luon (neu chua co hinh that)
+                if (self->m_fastMode && self->m_continuousView && tp == self->currentTab() && tp->doc && tp->doc->isOpen())
+                    self->m_continuousView->setCachedPagePreview(0, th);
+            }, Qt::QueuedConnection);
+        });
+    }
+    // 1.6 (anh tam, may sach): khong co cache dia ⇒ doi anh tam tu EarlyPreview (ban trich vai luong dau cua trang 0, ~1 s),
+    // hien ngay khi co, truoc khi PDFium parse day du. Khong ghi cache dia (chi anh that moi duoc luu).
+    if (laMoSom && tab->previewImgs.isEmpty() && early.previewFuture.isValid()) {
+        auto* w = new QFutureWatcher<QImage>(this);
+        QPointer<MainWindow> self(this);
+        const quint64 ser = tab->serial;
+        DocTab* tp = tab;
+        connect(w, &QFutureWatcher<QImage>::finished, this, [self, tp, ser, w] {
+            const QImage im = w->result();
+            w->deleteLater();
+            if (!self || !self->tabAlive(tp, ser) || im.isNull() || !tp->previewImgs.isEmpty() || !tp->view) return;
+            qDebug().noquote() << "[preview] anh tam (ban trich) t_ms=" << EarlyOpen::sinceProcessStartMs() << im.width() << "x" << im.height();
+            tp->previewSource = "early";
+            tp->previewImgs.insert(0, im);
+            tp->view->setLoadPreview(im);
+            if (self->m_fastMode && self->m_continuousView && tp == self->currentTab() && tp->doc && tp->doc->isOpen())
+                self->m_continuousView->setCachedPagePreview(0, im);
+        });
+        w->setFuture(early.previewFuture);
+    }
     connect(tab->view, &PdfGpuView::textRegionSelected,
             this, &MainWindow::onTextRegionSelected);
     connect(tab->view, &PdfGpuView::textSelectionChanged,
@@ -5194,7 +8689,7 @@ void MainWindow::openFile(const QString& path) {
     tab->view->setLinksDocument(tab->doc.get());
     connect(tab->view, &PdfGpuView::linkHovered,
             this, [this](const QString& txt) {
-        statusBar()->showMessage(txt, 4000);
+        showToast(txt, 4000);
     });
     connect(tab->view, &PdfGpuView::linkActivated,
             this, [this, tab](int page, const PdfLink& link) {
@@ -5204,7 +8699,7 @@ void MainWindow::openFile(const QString& path) {
     m_openDocs.append(tab);
     m_docTabs->addTab(tab->view, name + "…");
     m_docTabs->setCurrentWidget(tab->view);
-    statusBar()->showMessage("Opening: " + name + "  (large files may take a moment…)");
+    showToast("Opening: " + name + "  (large files may take a moment…)");
     // 🔴 LƯỢT 33b (J): đánh dấu trang 0 của tab ĐANG MỞ là khẩn NGAY lúc này (trước
     // khi doc mở xong) để thumbnail/annot-visuals của tab nền VÀ của chính tab mới
     // NHƯỜNG s_pdfiumMutex cho lượt vẽ trang đầu — tránh 3 lượt FPDF_LoadPage trang
@@ -5219,11 +8714,7 @@ void MainWindow::openFile(const QString& path) {
     g_pdfiumUrgentDoc().store(0, std::memory_order_release);
 
     // ── Connect per-tab signals (before async load, safe — renderer not yet set) ──
-    tab->scrollConn = connect(
-        tab->view, &PdfGpuView::scrolledToPage,
-        this, [this, tab](int pageIdx) {
-            if (tab == currentTab()) onPageChanged(pageIdx);
-        });
+    connectTabScroll(tab);
 
     connect(tab->view, &PdfGpuView::zoomChanged, this, [this, tab](double z) {
         tab->zoom = z;
@@ -5327,14 +8818,23 @@ void MainWindow::openFile(const QString& path) {
     connect(tab->annotMgr.get(), &AnnotationManager::pageContentChanged, this,
             [this, tab, s = tab->serial](int page) {
         if (!tabAlive(tab, s)) return;
-        refreshAnnotVisuals(tab, page);
-        if (m_thumbPanel && m_thumbPanel->isCommentsTabVisible()) refreshCommentsForPage(tab, page);
+        // 1027 (6.3): lambda commit (shape/freehand do overlay ve) da quet visuals + dung lai Comments cho trang nay
+        // NGAY TRUOC do (skipRasterPage chua bi xoa vi lenh xoa xep SAU handler nay). Lam lai o day = setComments
+        // lan hai (88–158 ms Windows) => dung hinh ~235 ms moi lan ve markup.
+        const bool daLamTrongCommit = (tab->skipRasterPage == page);
+        if (!daLamTrongCommit) {
+            refreshAnnotVisuals(tab, page);
+            if (m_thumbPanel && m_thumbPanel->isCommentsTabVisible()) refreshCommentsForPage(tab, page);
+        }
+        // 1027 (4.5/4.6): markup do overlay ve ⇒ anh nen (da giau markup cua ta) khong doi ⇒ KHONG bo/ve lai.
+        // Neu hoa ra overlay khong ve duoc, nhanh SLOW trong lambda commit tu bo anh + dat ve lai.
+        const bool skipRaster = (tab->skipRasterPage == page);
         // 🔴🔴 2026-09-01 — GOC CUA "new Text phai nhay trang qua lai moi hien".
         // Text/Note KHONG do overlay ve, chung nam trong ANH do PDFium dung. Tao moi mot cai
         // ma khong ve lai anh trang thi khong co gi thay doi tren man hinh — phai doi mot su
         // kien khac (lat trang / doi che do) tinh co ep ve lai thi no moi hien.
         // ⇒ Sua markup xong: LUON bo anh cu va dat ve lai, ke ca khi nen dang la vector.
-        if (tab->renderer) {
+        if (tab->renderer && !skipRaster) {
             tab->renderer->markAnnotDirty(page);
             // 🔴 GO BO 2026-09-01: da thu goi reloadHandlePool() o day de ban sao co chu thich moi.
             // KEM ON DINH HON: nap lai se DONG cac ban sao ma cac luong ve DANG MUON ⇒ sap ngay
@@ -5354,21 +8854,12 @@ void MainWindow::openFile(const QString& path) {
                 if (m_fastMode) m_continuousView->datLaiLenhVeTrang(page);
             }
         }
-        if (baseIsVector(tab, page) && tab->vecLayers.contains(page) && tab->annotMgr && tab->doc) {
-            {
-                TimedPdfiumLock lk(__FILE__, __LINE__);
-                FPDF_PAGE pg = PageCache::acquire(tab->doc->raw(), page);
-                if (pg) {
-                    PageCache::PageBorrow _b(tab->doc->raw(), page);   // R1: cap doi acquire()
-                    tab->vecLayers.value(page)->rebuildNoteTiles(tab->doc->raw(), pg);
-                }
-            }
-            if (tab->view) tab->view->invalidateTileTextures();
-        }
+        if (baseIsVector(tab, page) && tab->vecLayers.contains(page) && tab->annotMgr && tab->doc)
+            rebuildNoteTilesNonBlocking(tab, tab->serial, page, 0);
         if (tab == currentTab() && tab->view) tab->view->update();
         // 🔴 CHE DO CONTINUOUS: annot NGOAI co overlayCapable=false, markup nam TRONG
         //    ANH RASTER => chi update() khong du, phai bo raster cu di roi ve lai.
-        if (m_fastMode && m_continuousView && tab == currentTab()) {
+        if (!skipRaster && m_fastMode && m_continuousView && tab == currentTab()) {
             if (baseIsVector(tab, page)) {
                 // 🔴 CUNG LOI voi nhanh cong cu Text (xem chu thich o ham tao Text): "chi update"
                 // ma khong dat lenh ve lai ⇒ man hinh con moi lop vector, khong co chu thich.
@@ -5392,99 +8883,12 @@ void MainWindow::openFile(const QString& path) {
 
     connect(tab->view, &PdfGpuView::shapeCommitRequested,
             this, [this, tab](int pageIdx, AnnotTool tool, QPointF start, QPointF end) {
-        if (!tab->annotLayer) return;
-        qDebug().noquote() << "[markup] signal=shapeCommitRequested page=" << pageIdx
-                 << "tool=" << static_cast<int>(tool)
-                 << "start=(" << start.x() << "," << start.y() << ")"
-                 << "end=(" << end.x() << "," << end.y() << ")";
-        AnnotStyle style = m_annotStyle;
-        QElapsedTimer _perfC;
-        _perfC.start();
-        tab->annotLayer->commitAnnotation(pageIdx, tool, style, start, end, {});
-        qDebug().noquote() << "[perf] markup commit ms=" << _perfC.elapsed();
-        {
-            MarkupUndoEntry ue; ue.kind = MarkupUndoEntry::AddShape; ue.page = pageIdx;
-            ue.uid = tab->annotLayer->lastCreatedUid();
-            ue.snap = tab->annotLayer->lastCreatedSnapshot();
-            if (!ue.uid.isEmpty() && ue.snap.valid) pushUndo(tab, ue);
-        }
-        invalidateAnnotPage(tab, pageIdx);
-        refreshAnnotVisuals(tab, pageIdx);
-        { static const bool dump = qEnvironmentVariableIsSet("TORREADER_DUMP");
-          if (dump) {
-              TimedPdfiumLock lock(__FILE__, __LINE__);
-              MarkupDebugWriter fw;
-              fw.base.version = 1;
-              fw.base.WriteBlock = MarkupDebugWriter::writeBlock;
-              fw.file.setFileName(QCoreApplication::applicationDirPath() + "/markup_debug.pdf");
-              bool openOk = fw.file.open(QIODevice::WriteOnly);
-              bool saveOk = openOk && FPDF_SaveAsCopy(tab->doc->raw(), &fw.base, FPDF_NO_INCREMENTAL);
-              if (fw.file.isOpen()) fw.file.close();
-              FPDF_PAGE fpage = FPDF_LoadPage(tab->doc->raw(), pageIdx);
-              int annotCount = fpage ? FPDFPage_GetAnnotCount(fpage) : -1;
-              if (fpage) FPDF_ClosePage(fpage);
-              qDebug().noquote() << "[dump] saved markup_debug.pdf ok=" << (saveOk ? "true" : "false") << "annots=" << annotCount;
-          } }
-        tab->dirty = true;
-        updateTabDirty(tab);
-        tab->pagesNeedGenerate.insert(pageIdx);
-        QElapsedTimer _perfR; _perfR.start();
-        if (canFastPath(tab, pageIdx)) {
-            if (tab->view) tab->view->update();
-            qDebug().noquote() << "[perf] markup FAST path page=" << pageIdx << "ms=" << _perfR.elapsed();
-        } else {
-            // Trang nay markup khong overlay duoc => phai ve bang raster. Neu dang lay lop
-            // vector lam nen thi go no ra, neu khong raster bi chan (`drop reason=vectorReady`)
-            // va markup se vo hinh (loi nguoi dung bao 2026-08-19: Cloud ve duoc khong hien).
-            forceRasterPage(tab, pageIdx);
-            if (tab->view) tab->view->addPendingMarkup(tool, style, start, end);
-            qDebug().noquote() << "[perf] markup SLOW path (overlay incapable) page=" << pageIdx;
-            if (tab->renderer) {
-                if (tab->view) tab->view->invalidateTiles();
-                if (tab->view) tab->view->invalidateSharp();
-                tab->renderer->invalidatePage(pageIdx);
-                if (!m_fastMode) tab->renderer->requestPage(pageIdx, tab->zoom);
-            }
-        }
-        refreshCommentsForPage(tab, pageIdx);
+        queueMarkup(tab, pageIdx, tool, start, end);
     });
 
     connect(tab->view, &PdfGpuView::freehandCommitRequested,
             this, [this, tab](int pageIdx, const QVector<QPointF>& pts) {
-        if (!tab->annotLayer) return;
-        qDebug().noquote() << "[markup] signal=freehandCommitRequested page=" << pageIdx
-                 << "pts=" << pts.size();
-        AnnotStyle style = m_annotStyle;
-        { QElapsedTimer _p; _p.start();
-          tab->annotLayer->commitAnnotation(pageIdx, AnnotTool::Freehand, style, {}, {}, pts);
-          qDebug().noquote() << "[perf] markup commit ms=" << _p.elapsed(); }
-        {
-            MarkupUndoEntry ue; ue.kind = MarkupUndoEntry::AddShape; ue.page = pageIdx;
-            ue.uid = tab->annotLayer->lastCreatedUid();
-            ue.snap = tab->annotLayer->lastCreatedSnapshot();
-            if (!ue.uid.isEmpty() && ue.snap.valid) pushUndo(tab, ue);
-        }
-        tab->dirty = true;
-        updateTabDirty(tab);
-        invalidateAnnotPage(tab, pageIdx);
-        tab->pagesNeedGenerate.insert(pageIdx);
-        refreshAnnotVisuals(tab, pageIdx);
-        QElapsedTimer _perfR2; _perfR2.start();
-        if (canFastPath(tab, pageIdx)) {
-            if (tab->view) tab->view->update();
-            qDebug().noquote() << "[perf] markup FAST path page=" << pageIdx << "ms=" << _perfR2.elapsed();
-        } else {
-            forceRasterPage(tab, pageIdx);
-            if (tab->view) tab->view->addPendingMarkup(AnnotTool::Freehand, style, QPointF(), QPointF(), pts);
-            qDebug().noquote() << "[perf] markup SLOW path (overlay incapable) page=" << pageIdx;
-            if (tab->renderer) {
-                if (tab->view) tab->view->invalidateTiles();
-                if (tab->view) tab->view->invalidateSharp();
-                tab->renderer->invalidatePage(pageIdx);
-                if (!m_fastMode) tab->renderer->requestPage(pageIdx, tab->zoom);
-            }
-        }
-        refreshCommentsForPage(tab, pageIdx);
+        queueMarkup(tab, pageIdx, AnnotTool::Freehand, {}, {}, pts);
     });
 
     connect(tab->view, &PdfGpuView::noteRequested,
@@ -5495,59 +8899,18 @@ void MainWindow::openFile(const QString& path) {
         // giu nguyen singleLine mac dinh (false) — chi them tham so theme
         NoteInputDialog dlg({}, this, /*singleLine=*/false, m_darkMode);
         if (dlg.exec() != QDialog::Accepted) return;
-        tab->annotMgr->createPopupNote(pageIndex, pdfPoint, dlg.text(), dlg.author());
-        {
-            MarkupUndoEntry ue; ue.kind = MarkupUndoEntry::AddNote; ue.page = pageIndex;
-            ue.uid = tab->annotMgr->lastCreatedUid();
-            ue.noteRect = QRectF(pdfPoint, QSizeF(1, 1));
-            ue.noteText = dlg.text();
-            ue.noteAuthor = dlg.author();
-            ue.noteColor = m_annotStyle.strokeColor;
-            ue.noteFontSize = m_annotStyle.fontSize;
-            ue.noteWithBackground = false;
-            ue.noteIsPopup = true;
-            if (!ue.uid.isEmpty()) pushUndo(tab, ue);
-        }
-        // 🔴🔴 GO BO 2026-09-01 — GOC CUA "Note lam mat PDF" (Text thi khong sao).
-        // Day la KHAC BIET DUY NHAT giua duong Note va duong Text: Note DUNG LAI LOP VECTOR.
-        // Trong luc dung lai, lop vector do dang; ma nen dang la vector ⇒ trang mat noi dung.
-        // Va viec dung lai nay khong con can thiet: trang co Note/Text/chu thich thi da bi chot
-        // an toan buoc ve nen RASTER (setVectorAnnotSafe), nen icon Note se do PDFium ve vao anh.
-        // ⇒ Bo di. Lop vector se tu dung lai binh thuong khi trang khong con vuong chu thich.
-        qDebug().noquote() << "[notetool] KHONG dung lai lop vector (tranh lam trang do dang) page="
-                           << pageIndex;
-        tab->dirty = true;
-        updateTabDirty(tab);
-        invalidateAnnotPage(tab, pageIndex);
-        tab->pagesNeedGenerate.insert(pageIndex);
-        refreshAnnotVisuals(tab, pageIndex);
-        // Note uses page objects — must re-render (slow path always)
-        // 🔴🔴 2026-09-01: CUNG LOI voi cong cu Text (owner: "Note cung bi tinh huong y chang").
-        // Nhanh nay BO anh trang roi CHI goi update() — khong dat lenh ve lai. Man hinh con lai
-        // moi lop vector, ma lop vector khong chua annotation ⇒ Note khong hien / trang mat net.
-        // ⇒ Lam y het nhanh raster ben duoi: bo cac lop dem cu VA dat lenh ve lai.
-        qDebug().noquote() << "[notetool] tao Note page=" << pageIndex
-                           << "zoom=" << tab->zoom
-                           << "nenLaVector=" << baseIsVector(tab, pageIndex)
-                           << "cheDoFast=" << m_fastMode;
-        if (baseIsVector(tab, pageIndex)) {
-            if (tab->renderer) {
-                if (tab->view) tab->view->invalidateTiles();
-                if (tab->view) tab->view->invalidateSharp();
-                tab->renderer->invalidatePage(pageIndex);
-                if (!m_fastMode) tab->renderer->requestPage(pageIndex, tab->zoom);
-            }
-            if (tab->view) tab->view->update();
-        } else {
-            qDebug().noquote() << "[markup] request re-render page=" << pageIndex << "zoom=" << tab->zoom;
-            if (tab->renderer) {
-                if (tab->view) tab->view->invalidateTiles();
-                if (tab->view) tab->view->invalidateSharp();
-                tab->renderer->invalidatePage(pageIndex);
-                if (!m_fastMode) tab->renderer->requestPage(pageIndex, tab->zoom);
-            }
-        }
-        refreshCommentsForPage(tab, pageIndex);
+        MarkupUndoEntry ue; ue.kind = MarkupUndoEntry::AddNote; ue.page = pageIndex;
+        ue.noteRect = QRectF(pdfPoint, QSizeF(1, 1));
+        ue.noteText = dlg.text();
+        ue.noteAuthor = dlg.author();
+        ue.noteColor = m_annotStyle.strokeColor;
+        ue.noteFontSize = m_annotStyle.fontSize;
+        ue.noteWithBackground = false;
+        ue.noteIsPopup = true;
+        const QString text = dlg.text(), author = dlg.author();
+        queueNoteMarkup(tab, pageIndex, [tab, pageIndex, pdfPoint, text, author] {
+            return tab->annotMgr->tryCreatePopupNote(pageIndex, pdfPoint, text, author);
+        }, ue, false);
     });
 
     connect(tab->view, &PdfGpuView::textBoxRequested, this,
@@ -5562,69 +8925,36 @@ void MainWindow::openFile(const QString& path) {
         qWarning() << "[textdlg] truoc exec, visible=" << dlg.isVisible();
         if (dlg.exec() != QDialog::Accepted) return;
         qWarning() << "[textdlg] exec Accepted, text=" << dlg.text();
-        QString txt = dlg.text();
+        const QString txt = dlg.text(), author = dlg.author();
         // 🔴 FT-SIZE 0902: KHONG ghep o co dinh (w=length*5.5, h=18) nua — do chinh
         // la nguyen nhan chu 24pt bi cat cuth trong o 18pt. Giu nguyen o user keo
         // (lam chieu toi thieu); createInlineNote tu nong theo advance/chieu cao THAT.
-        tab->annotMgr->createInlineNote(page, rectPdf, txt, dlg.author(), false, m_annotStyle.strokeColor, m_annotStyle.fontSize);
-        {
-            MarkupUndoEntry ue; ue.kind = MarkupUndoEntry::AddNote; ue.page = page;
-            ue.uid = tab->annotMgr->lastCreatedUid();
-            ue.noteRect = rectPdf;   // o keo ban dau; createInlineNote tu nong vua chu khi redo
-            ue.noteText = txt;
-            ue.noteAuthor = dlg.author();
-            ue.noteColor = m_annotStyle.strokeColor;
-            ue.noteFontSize = m_annotStyle.fontSize;
-            ue.noteWithBackground = false;
-            ue.noteIsPopup = false;
-            if (!ue.uid.isEmpty()) pushUndo(tab, ue);
-        }
-        tab->dirty = true;
-        updateTabDirty(tab);
-        // 🔴 LOG-ONLY 2026-09-01: duong CONG CU TEXT tren thanh — duong that su cua owner.
-        // Bai do goi thang createInlineNote nen KHONG di qua day; moi lan owner bao loi ma toi
-        // do lai thay tot deu vi ly do nay. Ghi day du de mot luot bam cua owner la du dinh benh.
-        qDebug().noquote() << "[textool] tao Text page=" << page
-                           << "zoom=" << tab->zoom
-                           << "nenLaVector=" << baseIsVector(tab, page)
-                           << "cheDoFast=" << m_fastMode
-                           << "veChuThichVaoAnh=" << (tab->renderer ? tab->renderer->pageAnnotRenderOf(page) : -1)
-                           << "giauMarkupCuaTa=" << (tab->renderer ? tab->renderer->pageAnnotOverlayOf(page) : -1);
-        invalidateAnnotPage(tab, page);
-        tab->pagesNeedGenerate.insert(page);
-        refreshAnnotVisuals(tab, page);
-        // FreeText uses page objects — must re-render (slow path always)
-        if (baseIsVector(tab, page)) {
-            // 🔴🔴 GOC CUA "new Text o Single la mat trang" — tim ra 2026-09-01.
-            // Nhanh nay BO anh trang (invalidatePage) roi CHI goi update() — KHONG dat lenh
-            // render moi. Nen sau do man hinh chi con LOP VECTOR, ma lop vector khong chua
-            // annotation va co the dang dung do ⇒ "chi con vai net".
-            // Zoom hoac doi che do lam ep ve lai nen noi dung tro ve — dung nhu owner mo ta,
-            // va chinh owner chan doan ra: "no tra Vector chu khong phai raster, nhung khong du".
-            // ⇒ Lam y het nhanh raster ben duoi: bo cac lop dem cu VA dat lenh ve lai.
-            if (tab->renderer) {
-                if (tab->view) tab->view->invalidateTiles();
-                if (tab->view) tab->view->invalidateSharp();
-                tab->renderer->invalidatePage(page);
-                if (!m_fastMode) tab->renderer->requestPage(page, tab->zoom);
-            }
-            if (tab->view) tab->view->update();
-        } else {
-            qDebug().noquote() << "[markup] request re-render page=" << page << "zoom=" << tab->zoom;
-            if (tab->renderer) {
-                if (tab->view) tab->view->invalidateTiles();
-                if (tab->view) tab->view->invalidateSharp();
-                tab->renderer->invalidatePage(page);
-                if (!m_fastMode) tab->renderer->requestPage(page, tab->zoom);
-            }
-        }
-        refreshCommentsForPage(tab, page);
+        MarkupUndoEntry ue; ue.kind = MarkupUndoEntry::AddNote; ue.page = page;
+        ue.noteRect = rectPdf;   // o keo ban dau; createInlineNote tu nong vua chu khi redo
+        ue.noteText = txt;
+        ue.noteAuthor = author;
+        ue.noteColor = m_annotStyle.strokeColor;
+        ue.noteFontSize = m_annotStyle.fontSize;
+        ue.noteWithBackground = false;
+        ue.noteIsPopup = false;
+        const QColor textColor = m_annotStyle.strokeColor;
+        const float fontSize = m_annotStyle.fontSize;
+        queueNoteMarkup(tab, page, [tab, page, rectPdf, txt, author, textColor, fontSize] {
+            return tab->annotMgr->tryCreateInlineNote(page, rectPdf, txt, author,
+                                                       false, textColor, fontSize);
+        }, ue, true);
     });
 
     connect(tab->view, &PdfGpuView::annotationPickRequested, this,
             [this, tab](int page, QPointF pt) {
         onAnnotPick(tab, page, pt);
     });
+
+    connect(tab->view, &PdfGpuView::annotationMarqueeRequested, this,
+            [this, tab](int page, QRectF r, int mods) {
+        onAnnotMarquee(tab, page, r, mods);
+    });
+    tab->view->setMarkupHitTester([this, tab](int page, const QPointF& pt) { return markupHitAt(tab, page, pt); });
 
     connect(tab->view, &PdfGpuView::annotationContextRequested, this,
             [this, tab](int page, QPointF pt, QPoint gpos) {
@@ -5653,22 +8983,87 @@ void MainWindow::openFile(const QString& path) {
 
         if (!watcher->result()) {
             // Failed — remove tab
+            setOpenBusy(false);
             disconnect(tab->scrollConn);
             stopThumbPool(tab);       // no-op hom nay (pool chua tao) — giu bat-bien moi duong don tab
+            const bool needPw = tab->doc && tab->doc->needsPassword();
+            if (!needPw) WelcomePage::removeRecent(path);   // tep hong: bo khoi "Recent"
             m_docTabs->removeTab(m_docTabs->indexOf(tab->view));
             m_openDocs.removeAt(tabIdx);
             delete tab->view;
             delete tab;
-            statusBar()->showMessage("Failed to open: " + name, 4000);
             if (m_openDocs.isEmpty()) {
-                addWelcomeTab();
+                if (m_homePage) { m_docTabs->setCurrentWidget(m_homePage); updateWelcomeChrome(); }
+                else addWelcomeTab();
                 applyWelcomeVisibility();
             }
+            // Nguoi dung phai THAY ly do (truoc day chi 1 dong trang thai bi thanh "Open a PDF" de mat).
+            QTimer::singleShot(0, this, [this, path, name, needPw, tried = m_lastTriedPassword]() {
+                m_lastTriedPassword.clear();
+                if (needPw) {
+                    bool ok = false;
+                    const QString msg = tried.isEmpty()
+                        ? QStringLiteral("\"%1\" is password-protected.\nEnter the password to open it:").arg(name)
+                        : QStringLiteral("That password is not correct.\nEnter the password for \"%1\":").arg(name);
+                    QDialog dlg(this);
+                    dlg.setWindowTitle(QStringLiteral("Password required"));
+                    auto* vl = new QVBoxLayout(&dlg);
+                    vl->setContentsMargins(24, 20, 24, 20);
+                    vl->setSpacing(12);
+                    auto* lbl = new QLabel(msg, &dlg);
+                    lbl->setWordWrap(true);
+                    auto* edit = new QLineEdit(&dlg);
+                    edit->setEchoMode(QLineEdit::Password);
+                    edit->setMinimumHeight(32);
+                    auto* bb = new QDialogButtonBox(&dlg);
+                    auto* bOpen = bb->addButton(QStringLiteral("Open"), QDialogButtonBox::AcceptRole);
+                    bb->addButton(QStringLiteral("Cancel"), QDialogButtonBox::RejectRole);
+                    bOpen->setDefault(true);
+                    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+                    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+                    vl->addWidget(lbl);
+                    vl->addWidget(edit);
+                    vl->addWidget(bb);
+                    dlg.setMinimumWidth(440);
+                    edit->setFocus();
+                    ok = (dlg.exec() == QDialog::Accepted);
+                    const QString pw = edit->text();
+                    if (ok && !pw.isEmpty()) {
+                        m_nextOpenPassword = pw;
+                        m_lastTriedPassword = pw;
+                        openFile(path);
+                    } else {
+                        showToast("Not opened: " + name + " needs a password", 6000);
+                    }
+                    return;
+                }
+                QMessageBox::warning(this, QStringLiteral("Can't open file"),
+                    QStringLiteral("\"%1\" could not be opened.\n\nThe file may be damaged, incomplete, or not a PDF. "
+                                   "If it came from e-mail or a download, try getting it again.").arg(name));
+                showToast("Failed to open: " + name, 6000);
+            });
             return;
         }
 
         // Success — finish setup on main thread
+        // 1.6 (C): chi luu anh xem truoc khi tep KHONG mat khau / ma hoa.
+        tab->previewStore = tab->doc->password() == nullptr && FPDF_GetSecurityHandlerRevision(tab->doc->raw()) < 0;
+        // Anh cache lech ti le so voi trang 0 that (hiem: khoa khop ma noi dung la) ⇒ bo, dung ve de len sai ti le.
+        if (!tab->previewImgs.isEmpty() && tab->doc->pageCount() > 0) {
+            const QSizeF ps = tab->doc->pageSize(0);
+            const QImage& i0 = tab->previewImgs.contains(0) ? tab->previewImgs[0] : tab->previewImgs.constBegin().value();
+            const int pg0 = tab->previewImgs.contains(0) ? 0 : tab->previewImgs.constBegin().key();
+            const QSizeF pg = tab->doc->pageSize(pg0);
+            if (pg.width() > 0 && pg.height() > 0 && i0.height() > 0
+                && qAbs((double(i0.width()) / i0.height()) / (pg.width() / pg.height()) - 1.0) > 0.08) {
+                qDebug().noquote() << "[preview] bo anh: lech ti le so voi trang that nguon=" << tab->previewSource;
+                tab->previewImgs.clear();
+                if (tab->view) tab->view->setLoadPreview(QImage());
+            }
+            Q_UNUSED(ps);
+        }
         tab->renderer->setDocument(tab->doc.get());
+        if (tab == currentTab()) updatePageIndicator();
         tab->annotMgr->setDocument(tab->doc->raw(), path);
         if (tab == currentTab()) PageCache::setActiveDoc(tab->doc->raw());
         tab->annotLayer = std::make_unique<AnnotationLayer>(nullptr);  // L22: không parent — chết ở closeJob nền
@@ -5727,8 +9122,6 @@ void MainWindow::openFile(const QString& path) {
                     // Day la LAN THU HAI trong ngay toi dat ban va nham vao loadTabFile.
                     // An toan: thumbnail bi chan o kThumbHandleQuota (4/12) va trang duoc dong
                     // dung sau khi va ro ri, nen dung san toan bo khong lam phinh RAM nua.
-                    const int nPg = tab->doc->pageCount();
-                    qDebug().noquote() << "[thumb] dung san TOAN BO" << nPg << "trang (duong openFile)";
                     // 🔴 LƯỢT 33b (J): đánh dấu trang 0 của tab vừa mở là URGENT TRƯỚC
                     // khi hàng đợi thumbnail bốc trang — nếu không, thumbnail MEP/trang
                     // quái vật giữ s_pdfiumMutex ~1,65 s/trang (đo r31b) và chặn chính
@@ -5744,7 +9137,6 @@ void MainWindow::openFile(const QString& path) {
                         g_pdfiumUrgentDoc().store(
                             tab->doc ? (uintptr_t)tab->doc->raw() : 0, std::memory_order_release);
                     }
-                    tab->thumbPool->prefetchRange(0, nPg - 1);
                 }
                 if (tab == currentTab()) {
                     m_thumbPanel->setDocument(tab->doc.get(), tab->renderer.get(),
@@ -5821,6 +9213,15 @@ void MainWindow::openFile(const QString& path) {
             // `delete t` ở closeJob nền.
             if (!tabAlive(tab, s) || !tab->view) return;
             if (img.isNull()) return;
+            // 1027 (muc 1.6): Continuous khong co showPartial — ban ve do dang cua trang nang di vao
+            // ContinuousView de thay "Loading..." bang anh mo (m_fastMode = view Continuous dang hien).
+            if (m_fastMode && m_continuousView && tab == currentTab()) {
+                m_continuousView->setPagePartialPreview(idx, img);
+                // thumbnail NHAP cho den khi anh that ve (trang nang: 10–30 s); chi khi trang van con "Loading..."
+                if (m_thumbPanel && tab->renderer && tab->renderer->pageObjectCount(idx) >= 500000 && !m_continuousView->hasPageImage(idx))
+                    m_thumbPanel->acceptPartialPreview(idx, img);
+                return;
+            }
             if (idx != tab->currentPage) return;
             QElapsedTimer _t; _t.start();
             tab->view->showPartial(idx, sc, img);
@@ -5838,6 +9239,7 @@ void MainWindow::openFile(const QString& path) {
             // dereference tab, mà tab chết ở closeJob nền.
             if (!tabAlive(tab, s)) return;
             if (img.isNull()) return;
+            if (tab == currentTab()) stopOpenBusyAfterPaint(idx);   // Luna U1/U2: tat sau khi khung co anh da swap (che do Continuous)
             if (m_thumbPanel && tab == currentTab())
                 m_thumbPanel->acceptFromFullRender(idx, img);
             // LỖI 2 0902 — duong quay lai cho DEFER vi khoa pdfium ban.
@@ -5857,32 +9259,12 @@ void MainWindow::openFile(const QString& path) {
             }
         });
 
-        tab->pageReadyConn = connect(
-            tab->renderer.get(), &PdfRenderer::pageReady,
-            this, [this, tab, s = tab->serial](int idx, QImage img) {
-                // 🔴 0928 LƯỢT 20: pageReadyConn đã disconnect trong shutdownTab NHƯNG
-                // event queued trước đó vẫn tới — lưới cuối trước khi dereference
-                // tab->currentPage / tab->view bên dưới.
-                if (!tabAlive(tab, s) || !tab->view) return;
-                if (img.isNull()) return;
-                if (idx != tab->currentPage) {
-                    qDebug() << "[Main] pageReady stale: got" << idx << "but current=" << tab->currentPage;
-                    return;
-                }
-                // 🔴 2026-08-31: anh trang DAY DU vua xong — dung luon lam thumbnail,
-                // khoi bat PDFium doc lai noi dung trang mot lan nua.
-                if (m_thumbPanel && tab == currentTab())
-                    m_thumbPanel->acceptFromFullRender(idx, img);
-                qDebug() << "[Main] pageReady idx=" << idx
-                         << "imgSize=" << img.size()
-                         << "hasImage=" << tab->view->hasImage();
-                tab->view->setPage(idx, img, tab->doc->pageSize(idx));
-                finishPageDisplay(tab, idx);
-            });
+        connectTabPageReady(tab);
 
+        name = name.normalized(QString::NormalizationForm_C);
         m_docTabs->setTabText(m_docTabs->indexOf(tab->view), name);
-        setWindowTitle("TorReader PDF — " + name);
-        statusBar()->showMessage(
+        setWindowTitle("TorReader PDF " TR_DISPLAY_VERSION " — " + name);
+        showToast(
             QString("Opened: %1  (%2 pages)").arg(name).arg(tab->doc->pageCount()), 5000);
 
         // Auto-fit first page to viewport so large architectural sheets (A0/A1)
@@ -5895,8 +9277,10 @@ void MainWindow::openFile(const QString& path) {
                 double fitZoom = qMin(vw / sz.width(), vh / sz.height());
                 tab->zoom = qBound(0.05, fitZoom, 4.0);
                 tab->view->setZoom(tab->zoom);
-                if (m_zoomEdit)
-                    m_zoomEdit->setText(QString::number(qRound(tab->zoom * 100)) + "%");
+                if (m_zoomCombo) {
+                    QSignalBlocker zb(m_zoomCombo);
+                    m_zoomCombo->setCurrentText(QString::number(qRound(tab->zoom * 100)) + "%");
+                }
             }
             tab->view->setPendingPage(0, sz);
             tab->view->setPageBoxOrigin(tab->doc->pageBoxOriginCached(0));
@@ -5934,19 +9318,39 @@ if (m_fastMode && m_continuousView) {
                 // DUNG offset da luu cua tab (tab moi mo: 0 = trang 0) — nhu duong
                 // onTabChanged 33b — khong dung scrollToPage(currentPage) (no keo DINH
                 // trang TAM len dau, lech vi tri).
+                const bool hadSavedPos = tab->contPosSaved && tab->contScrollY > 0;   // DB-01: restoreScrollY co the bat contPosSaved dong bo
                 m_continuousView->restoreScrollY(tab->contPosSaved ? tab->contScrollY : 0);
+                // 1.6 (C/D): anh xem truoc (cache dia / thumbnail he thong) cho toi khi anh that ve xong
+                for (auto it = tab->previewImgs.constBegin(); it != tab->previewImgs.constEnd(); ++it)
+                    m_continuousView->setCachedPagePreview(it.key(), it.value());
+                if (!tab->previewImgs.isEmpty())
+                    qDebug().noquote() << "[preview] dua cho ContinuousView trang=" << tab->previewImgs.size() << "nguon=" << tab->previewSource;
+                // DB-01: zoom mo dau tinh theo khung xem don (view an, kich thuoc chua dung) nen
+                // trang bi cat o mep duoi. Khi ContinuousView da hien, fit lai theo viewport that:
+                // chua le 24px ngang, 20px tren/duoi — chi khi nguoi dung chua doi zoom.
+                if (!hadSavedPos) {
+                    const double zAtOpen = tab->zoom;
+                    const quint64 ser = tab->serial;
+                    QTimer::singleShot(60, this, [this, zAtOpen, ser] { tryInitialFit(ser, zAtOpen, 0); });
+                }
             }
         }
     });
 
     // 🔴 0928 LƯỢT 21: LƯU future vào tab — đóng tab khi open() còn chạy thì
     // closeJob nền phải waitForFinished trước `delete t` (dump 32832).
-    tab->openFuture = QtConcurrent::run([docPtr, path]() -> bool {
+    const QString openPw = m_nextOpenPassword;
+    m_nextOpenPassword.clear();
+    if (laMoSom) {
+        tab->openFuture = early.openFuture;   // 1.6 (A): open() da chay tu luc khoi dong
+        qDebug().noquote() << "[early] openFile dung doc mo som (handle chuyen cho DocTab)";
+    } else
+    tab->openFuture = QtConcurrent::run([docPtr, path, openPw]() -> bool {
         // 🔴 LƯỢT 33b (J): mở tài liệu mới = KHẨN — đặt bộ đếm urgent để việc nền
         // (thumbnail tier>0, OCR probe) thấy pdfiumUrgentPending()>0 và NHƯỜNG khoá
         // ngay, doc mới + trang đầu không phải xếp sau hàng đợi nền.
         UrgentPdfiumScope _urgentOpen(true);
-        return docPtr->open(path);
+        return docPtr->open(path, openPw);
     });
     watcher->setFuture(tab->openFuture);
 }
@@ -6030,8 +9434,10 @@ int MainWindow::probeCurrentPage() const {
 // dung QTabWidget::setCurrentIndex de currentChanged -> onTabChanged (setActiveDoc
 // + setDocument cho ContinuousView) giong nguoi dung bam tab that su.
 void MainWindow::probeActivateTab(int idx) {
-    if (!m_docTabs || idx < 0 || idx >= m_docTabs->count()) return;
-    m_docTabs->setCurrentIndex(idx);
+    // idx = thu tu tab TAI LIEU: Home/Tools la tab co dinh o dau, cac probe cu danh so tu tai lieu dau tien.
+    const int real = probeDocTabIndex(idx);
+    if (!m_docTabs || real < 0) return;
+    m_docTabs->setCurrentIndex(real);
     QCoreApplication::processEvents();
 }
 
@@ -6118,7 +9524,7 @@ void MainWindow::probeFlipBench(int p1, int p2, int loops) {
         return;
     }
     QTextStream out(stdout);
-    out << "[pageflip] file=" << QFileInfo(tab->doc->filePath()).fileName()
+    out << "[pageflip] file=" << QFileInfo(tab->doc->filePath()).fileName().normalized(QString::NormalizationForm_C)
         << " pages=" << total << " p1=" << (p1 + 1) << " p2=" << (p2 + 1)
         << " loops=" << loops << "\n";
     out.flush();
@@ -6398,7 +9804,7 @@ int MainWindow::probeFrames(const QString& outDir, int intervalMs) {
 // Probe (--searchnav-test): tim kiem THAT qua TextSearch roi "bam" ket qua thu
 // resultIdx1Based qua DUNG tin hieu searchResultSelected — cung duong di nguoi
 // dung bam trong SearchPanel. Muon so lieu thuc thi chay khong can cua so.
-void MainWindow::probeSearchNav(bool continuous, double zoomPercent,
+bool MainWindow::probeSearchNav(bool continuous, double zoomPercent,
                                  const QString& query, int resultIdx1Based, int waitMs) {
      if (m_viewFastAct && m_viewFastAct->isChecked() != continuous) {
          m_viewFastAct->setChecked(continuous);
@@ -6421,9 +9827,9 @@ void MainWindow::probeSearchNav(bool continuous, double zoomPercent,
     }
     disconnect(searchDone);
     auto* st = currentTab();
-    if (!st || st->searchResults.isEmpty()) {
+    if (!done || !st || st->searchResults.isEmpty()) {
         qInfo().noquote() << "[searchnav] NO_RESULTS query=" << query;
-        return;
+        return false;
     }
     const int idx = qBound(0, resultIdx1Based - 1, st->searchResults.size() - 1);
     const SearchResult& r = st->searchResults[idx];
@@ -6431,6 +9837,7 @@ void MainWindow::probeSearchNav(bool continuous, double zoomPercent,
     QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
     QThread::msleep(50);
     QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    return true;
 }
 
 // Probe (--searchstate-test, SPEC_SEARCH_STATE_R3): nghiem thu 3 loi trang thai.
@@ -6547,9 +9954,9 @@ void MainWindow::captureUiSnapshot() {
     QString err;
     if (probeSnapshot(png, txt, &err))
         // Owner can copy duong dan nay -> hien du 8 giay.
-        statusBar()->showMessage(QDir::toNativeSeparators(png), 8000);
+        showToast(QDir::toNativeSeparators(png), 8000);
     else
-        statusBar()->showMessage("Snapshot failed: " + err, 8000);
+        showToast("Snapshot failed: " + err, 8000);
 }
 
 // ── Search highlight helpers (shared by FindBar + SearchPanel) ─────────────────
@@ -6565,9 +9972,11 @@ qDebug().noquote() << "[find] applySearchHighlights mode="
         QHash<int, QList<QRectF>> byPage;
         for (int i = 0; i < results.size(); ++i)
             byPage[results[i].pageIndex].append(results[i].rects);
-        int curPage = -1, pageLocalIdx = -1;
+        int curPage = -1, pageLocalIdx = 0;
         if (currentIdx >= 0 && currentIdx < results.size()) {
             curPage = results[currentIdx].pageIndex;
+            // Vong 16 (Z4): truoc day khoi tao -1 roi moi tang → LECH 1 — match DAU
+            // tien cua moi trang bi pageLocalIdx=-1 ⇒ khong bao gio to cam o Continuous.
             for (int i = 0; i < currentIdx; ++i)
                 if (results[i].pageIndex == curPage) ++pageLocalIdx;
         }
@@ -6610,6 +10019,7 @@ void MainWindow::clearAllSearchHighlights() {
 // ── Tab switching / closing ───────────────────────────────────────────────────
 
 void MainWindow::onTabChanged(int) {
+    updateWelcomeChrome();
     hideNotePopup();
     m_selPage = -1;
     m_selIdx = -1;
@@ -6620,6 +10030,19 @@ void MainWindow::onTabChanged(int) {
     if (m_findBar) m_findBar->reset();
     clearAllSearchHighlights();
     auto* t = currentTab();
+    // RAM (UX_THAT M10, +21..27%): tab nen giu anh raster/tile cua no mai. Roi tab > 20 s ma khong quay lai
+    // thi tra cache anh cua no (dung lai thi dung hinh lai tu .torcache). Chi cache, khong dung toi du lieu/annot.
+    // r5: 20 s -> 3 s. M10 r5: moc co dinh 703 -> dinh 1079 MB; moi lan vao tab nang tab truoc con giu cache them 20 s (+167 MB/lan).
+    if (m_lastActiveTab && m_lastActiveTab != t && m_openDocs.contains(m_lastActiveTab)) {
+        DocTab* prev = m_lastActiveTab; const quint64 ser = prev->serial;
+        QTimer::singleShot(1500, this, [this, prev, ser] {   // r8: 3 s -> 1,5 s (M10: mau 2,5 s sau Ctrl+Tab thay tab cu con nong => dinh 1015 MB)
+            if (m_openDocs.contains(prev) && prev->serial == ser && prev != currentTab() && prev->renderer) {
+                prev->renderer->trimImageCaches();
+                prev->renderer->trimIdlePool();   // r7: ledger M10 = 6 doc pool ranh ~239 MB
+            }
+        });
+    }
+    m_lastActiveTab = t;
     // LÁT A 09/02: ContinuousView dung chung moi tab → repoint kho visuals VE TAB HIEN
     // HANH moi lan doi/dong tab, ke ca khi KHONG o fastMode (nhan tro, khong render).
     // Ngo le: dong tab hien hanh luc dang Single ⇒ con tro cu tro vao DocTab sap delete.
@@ -6654,24 +10077,36 @@ void MainWindow::onTabChanged(int) {
             onCommentsRequested();
         {
             QString nm = QFileInfo(t->originalPath.isEmpty()
-                                   ? t->doc->filePath() : t->originalPath).fileName();
-            setWindowTitle("TorReader PDF — " + QString(t->dirty ? "● " : "") + nm);
+                                   ? t->doc->filePath() : t->originalPath).fileName()
+                                  .normalized(QString::NormalizationForm_C);
+            setWindowTitle("TorReader PDF " TR_DISPLAY_VERSION " — " + QString(t->dirty ? "● " : "") + nm);
         }
-        statusBar()->showMessage(
-            QString("Page %1 / %2").arg(t->currentPage + 1).arg(t->doc->pageCount()), 2000);
-        if (m_zoomEdit)
-            m_zoomEdit->setText(QString::number(qRound(t->zoom * 100)) + "%");
+        updateStatusPaper();
+        if (m_zoomCombo) {
+            QSignalBlocker zb(m_zoomCombo);
+            m_zoomCombo->setCurrentText(QString::number(qRound(t->zoom * 100)) + "%");
+        }
+        updatePageIndicator();
         // Moi tab co view rieng → dong bo nut Select theo tool cua tab hien tai.
         if (m_selectTextAct && t->view)
             m_selectTextAct->setChecked(t->view->tool() == PdfGpuView::ViewTool::SelectText);
         // Dong bo tool xuong ContinuousView (view dung chung) theo tool cua tab.
         if (m_continuousView && t->view)
             m_continuousView->setTool(t->view->tool());
+        if (t->view) syncCommentBar(static_cast<int>(t->view->tool()));
         // ── Vector overlay: show existing layer for this tab's current page ──
         // LÁT B 09/02: kho chung khoa theo trang -> lay dung trang hien hanh, khong con
         // chot "layer->pageIndex()==currentPage" (mau hien cua ki mot slot).
         setTabVectorLayer(t, t->vecLayers.value(t->currentPage), t->currentPage);
+        // GIAO-DIEN-ADOBE (R5, ton dong 20 vong): ve tab tep tu Home/Tools phai HIEN LAI
+        // ContinuousView (apply an no khi roi sang tab co dinh). Truoc day co nay bi tieu thu ngay
+        // trong lan bam Home/Tools (duoi cung ham) nen khi quay lai khong ai hien lai => nguoi dung
+        // thay PdfGpuView cua tab o zoom cu (nho, mo, label van 100%). Phai hien TRUOC setDocument.
+        const bool fromFixed = m_lastTabWasFixed;
+        if (m_lastTabWasFixed) { applyWelcomeVisibility(); m_lastTabWasFixed = false; }
         if (m_fastMode && m_continuousView && t->doc->isOpen()) {
+            // Ve tu Home/Tools: giu dung zoom dang xem, khong tu vua lai theo trang (vd 100% -> 47%).
+            if (fromFixed) t->autoFitZoom = -1.0;
             // GOC1: use user's zoom, not kFullRenderMaxPx
             qDebug() << "[perf] cont tabChanged fast mode zoom=" << t->zoom;
             // 🔴 LƯỢT 33b (L): setDocument LUON reset cuon ve dinh (value=0) va xoa anh
@@ -6679,9 +10114,12 @@ void MainWindow::onTabChanged(int) {
             // TRUOC setDocument (setDocument + hen gio pageChanged co the ghi de no),
             // setDocument (lay layout theo zoom cua tab), roi khoi phuc DUNG offset +
             // xin anh cac trang hien ngay.
+            // Vong 18 (Z4): DAO THU TU — setDocument truoc, setZoom(t->zoom) + khoi
+            // phuc cuon SAU (setDocument fast-path khoi phuc trang thai view cu ke ca
+            // zoom; setZoom chay truoc bi ghi de — xem YEU_CAU_Z2 muc loi 2).
             const int restoreY = t->contPosSaved ? t->contScrollY : 0;
-            m_continuousView->setZoom(t->zoom);
             m_continuousView->setDocument(t->doc.get(), t->renderer.get(), &t->visualsCache, &t->vecLayers);
+            m_continuousView->setZoom(t->zoom);
             m_continuousView->restoreScrollY(restoreY);
             if (t->annotMgr) refreshAnnotVisuals(t, t->currentPage);
         } else if (!m_fastMode && t->view && t->doc->isOpen()) {
@@ -6691,7 +10129,9 @@ void MainWindow::onTabChanged(int) {
             // va xin anh ngay neu chua co (khong de TRANG). KHONG di qua onPageChanged
             // (no dung trang = ghi decurrentPage/vecGen khong can thiet).
             const int want = qBound(0, t->currentPage, t->doc->pageCount() - 1);
-            if (t->view->currentPage() != want) {
+            // Background cancellation can leave this same page without a completed image.
+            if (t->view->currentPage() != want
+                || (!t->view->hasImage() && !baseIsVector(t, want))) {
                 // View giu nguyen zoom cua no (widget ton tai theo tab) — KHONG setZoom
                 // (no phat zoomChanged → onZoomChanged → requestPage khong can).
                 const QImage cached = t->renderer ? t->renderer->bestCachedForPage(want) : QImage();
@@ -6713,20 +10153,48 @@ void MainWindow::onTabChanged(int) {
             if (t->annotMgr) refreshAnnotVisuals(t, want);
         }
 } else {
-         syncSidebarToTab(-1);
-         setWindowTitle("TorReader PDF");
-         statusBar()->showMessage("TorReader PDF  ·  Open a PDF to get started");
-         // LƯỢT 35: Welcome tab dang hien hanh (khong co tai lieu nao) → an
-         // ContinuousView, hien man chao bang PdfView (widget thuong). Day la hook
-         // trung tam — moi duong dong het tab deu quy ve day qua currentChanged.
-         applyWelcomeVisibility();
-         if (m_fastMode && m_continuousView) {
-             m_continuousView->clearDocument();
-             m_continuousView->setVectorCacheKey(QString(), 0);
+         // B1 (verifier vong 14): current = Home/Tools.
+         //  - KHONG con tai lieu nao: man chao that — reset nhu cu.
+         //  - Con tai lieu (dang xem Home/Tools): GIU panel trai/phai + tieu de +
+         //    khong chip "Open a PDF" (tai lieu van mo, quay lai tab tep la xong).
+         if (m_openDocs.isEmpty()) {
+             syncSidebarToTab(-1);
+             setWindowTitle("TorReader PDF " TR_DISPLAY_VERSION);
+             showToast("Open a PDF to get started");
+             if (m_fastMode && m_continuousView) {
+                 m_continuousView->clearDocument();
+                 m_continuousView->setVectorCacheKey(QString(), 0);
+             }
          }
+         // LƯỢT 35: tab co dinh dang hien hanh → an ContinuousView, hien noi dung
+         // trang Home/Tools. Day la hook trung tam — moi duong dong het tab
+         // deu quy ve day qua currentChanged.
+         if (m_homePage && m_docTabs->currentWidget() == m_homePage) {
+             m_homePage->setFileOpen(!m_openDocs.isEmpty());   // vong 16: an thuoc ke khi co tep
+             m_homePage->rebuild();   // B1: nap lai danh sach Recent (mo tep moi se them vao)
+         }
+         // DB-GD v9: o Home/Tools khong co tai lieu hien hanh ⇒ nut trang/zoom/chon/tay/in... khong tac dung gi.
+         // Lam mo (disabled) + o zoom/so trang hien '–' thay vi de sang nhu bam duoc (quy tac 'khong nut gia').
+         // Quay lai tab tep: nhanh `if (t)` o tren goi updatePageIndicator() + dat lai zoom ⇒ bat lai.
+         updatePageIndicator();
+         if (m_zoomCombo) {
+             QSignalBlocker zb(m_zoomCombo);
+             m_zoomCombo->setCurrentText(QStringLiteral("\u2013"));
+         }
+         // Roi tab tep sang Home/Tools: luu vi tri cuon THAT (chi luu khi doi trang, nen cuon trong trang bi mat).
+         if (!m_lastTabWasFixed && m_fastMode && m_continuousView)
+             for (auto* d : m_openDocs)
+                 if (d->doc.get() == m_continuousView->document()) { d->contScrollY = m_continuousView->scrollY(); d->contPosSaved = true; }
+         m_lastTabWasFixed = true;   // vong 17: roi tab co dinh moi can khoi phuc chieu cao
+         applyWelcomeVisibility();
      }
-    syncThumbnailPoolsToActiveTab();
-    updateUndoActions();
+    // B1 (vong 16) — VONG 17 bisect (verifier vong 16 "mo tep nhay giua tai lieu"):
+    // tam TAT goi applyWelcomeVisibility moi chuyen tab. Thay bang: CHI goi khi
+    // VUA roi khoi tab co dinh (m_lastTabWasFixed) — muc dich goc chi la khoi phuc
+    // chieu cao docTabs, khong đụng lan mo tep/tab thuong.
+    if (t && m_lastTabWasFixed) { applyWelcomeVisibility(); m_lastTabWasFixed = false; }   // R5: chi tieu thu khi da ve tab tep
+     syncThumbnailPoolsToActiveTab();
+     updateUndoActions();
 }
 
 void MainWindow::onCommentsRequested() {
@@ -6874,12 +10342,14 @@ void MainWindow::onTabClose(int idx) {
         if (m_openDocs[i]->view != w) continue;
         DocTab* t = m_openDocs[i];
 
+        if (deferForMarkup(t, [this, t] { onTabClose(m_docTabs->indexOf(t->view)); })) return;
+
         // Warn about unsaved in-memory edits before discarding them.
         if (t->dirty) {
             m_docTabs->setCurrentIndex(idx);
             auto r = QMessageBox::question(this, "Unsaved Changes",
                 QString("Do you want to save changes to \"%1\"?")
-                    .arg(QFileInfo(t->originalPath).fileName()),
+                    .arg(QFileInfo(t->originalPath).fileName().normalized(QString::NormalizationForm_C)),
                 QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel,
                 QMessageBox::Yes);
             if (r == QMessageBox::Cancel) return;
@@ -6898,33 +10368,11 @@ void MainWindow::onTabClose(int idx) {
         // .torcache) roi nha shared_ptr; nho do ma moi nha het handle tren file.
         // 0927 M5: do tre — `poolMs` la phan stop() + wait() tren UI thread (thu do
         // worker co thoat nhanh giua lat render), `ms` la ca phan dung pool + xoa dem.
-        QElapsedTimer tcTimer;
-        tcTimer.start();
-        stopThumbPool(t);
-        const qint64 poolMs = tcTimer.elapsed();
-        // Close and remove tile cache file for this tab.
-        // 0927 M1/M2: qua REGISTRY — no dem so tab dung, chi xoa file khi tab CUOI
-        // cung roi (va no nha QLockFile + xoa .lock luon trong closeAndRemove).
-        if (t->tileCache) {
-            const auto rel = TileCacheRegistry::release(t->tileCache, "dongTab");
-            // 🔴 LƯỢT 31 (A2 — reviewer bắt): GIU file (mac dinh, dong tab) khong
-            // con bi ghi nham "XOA ok=0 ... khongCoTrongRegistry". `kept` phan biet
-            // "giu co chu dich" voi "xoa that bai".
-            if (rel.kept)
-                qDebug().noquote() << QString("[torcache] GIU ok=1 %1 ly do=dongTab (giu file)")
-                                          .arg(rel.path);
-            else if (rel.removed)
-                qDebug().noquote() << QString("[torcache] XOA ok=1 %1 ly do=dongTab loi=")
-                                         .arg(rel.path);
-            else
-                qDebug().noquote() << QString("[torcache] XOA ok=0 %1 ly do=dongTab loi=%2")
-                                         .arg(rel.path)
-                                         .arg(rel.stillUsed > 0
-                                              ? QStringLiteral("conTab=%1").arg(rel.stillUsed)
-                                              : (rel.error.isEmpty() ? QStringLiteral("khongCoTrongRegistry")
-                                                                    : rel.error));
-        }
-        qDebug().noquote() << QString("[torcache] dongTab ms=%1 poolMs=%2").arg(tcTimer.elapsed()).arg(poolMs);
+        // UX_THAT (dong tab, 8 lan 199-494 ms tren Windows #2): stop()+wait() worker thumbnail dang LoadPage
+        // (~300 ms, khong ngat duoc) chan UI. Nay UI chi XIN dung (khong chan); closeJob nen cho luong thoat
+        // roi finished-handler (UI) goi stopThumbPool (tuc thi) + nha dem dia nhu cu — cung thu tu, chi doi cho.
+        if (t->thumbPool) t->thumbPool->requestStop();
+
 
         // Working-copy temp to clean up after the tab is gone (if any).
         // 🔴 0928 LƯỢT 21: DỜI tính `filePath()` vào closeJob, SAU waitForFinished —
@@ -6955,7 +10403,8 @@ void MainWindow::onTabClose(int idx) {
         // (delete t → ~PdfRenderer::waitIdle + beginClose token).
         // LƯỢT 37 (mục C): waitBgOnUi=false ⇒ bgWaits KHÔNG chặn UI; closeJob dưới chờ
         // chúng ở nền trước khi shutdownHeavy/doc->close. UI chỉ còn cho-annot + cho-render.
-        shutdownTab(t, "dongTab", 300, /*pdfiumTailOnUi=*/false, /*waitBgOnUi=*/false);
+        // UX gate 28/10: dong tab 3FL treo UI 260-560 ms tren Windows (cho-render 81-235 ms) => tran 60 ms; phan con lai closeJob nen lo (xem tren).
+        shutdownTab(t, "dongTab", 20, /*pdfiumTailOnUi=*/false, /*waitBgOnUi=*/false);
 
         // 🔴 0928 LƯỢT 20 (dump TorReader_r8.exe.32120, PDB r8): shutdownTab mới ngắt
         // pageReadyConn/scrollConn. t->renderer/t->annotMgr/t->annotLayer/t->thumbPool
@@ -6989,7 +10438,8 @@ void MainWindow::onTabClose(int idx) {
                             static_cast<QObject*>(t->thumbPool ? t->thumbPool.get() : nullptr) }) {
             if (!o) continue;
             QObject::disconnect(o, nullptr, nullptr, nullptr);   // o là sender
-            QObject::disconnect(nullptr, nullptr, o, nullptr);   // o là receiver
+            // NGHIEM THU 1.1: dong "disconnect(nullptr, nullptr, o, nullptr)" truoc day KHONG lam gi (Qt cam
+            // sender = nullptr: chi in `[W] QObject::disconnect: Unexpected nullptr parameter` moi lan dong tab).
         }
         // 🔴 LƯỢT 22 (reviewer mục 5): ContinuousView/ThumbnailPanel còn GIỮ CON TRỎ
         // renderer/pool của tab đang đóng. ContinuousView chỉ được setDocument lại
@@ -7001,9 +10451,11 @@ void MainWindow::onTabClose(int idx) {
         delete t->view;
         t->view = nullptr;
         if (m_openDocs.isEmpty()) {
-            addWelcomeTab();
+            // B1: Home/Tools la tab co dinh — quay ve Home, khong them tab chao moi.
+            if (m_homePage) { m_docTabs->setCurrentWidget(m_homePage); updateWelcomeChrome(); }
+            else addWelcomeTab();
             m_thumbPanel->clearThumbnails();
-            setWindowTitle("TorReader PDF");
+            setWindowTitle("TorReader PDF " TR_DISPLAY_VERSION);
         }
         // 🔴🔴 0929 LƯỢT 33h (thay "delete t chạy nền" — chính là gốc crash r33g):
         // nền CHỈ làm phần nặng KHÔNG-QObject (shutdownHeavy + doc->close); `delete t`
@@ -7017,6 +10469,34 @@ void MainWindow::onTabClose(int idx) {
         // `this` làm context: lambda gắn vào `this` tự ngắt khi MainWindow chết,
         // closeJob (con của qApp) không đảm bảo điều đó.
         QObject::connect(closeJob, &QFutureWatcher<void>::finished, this, [this, t]{
+            // UX_THAT (dong tab): luong thumbnail da dung (closeJob da cho) ⇒ close() + nha dem dia tuc thi, dung thu tu cu.
+            QElapsedTimer tcTimer;
+            tcTimer.start();
+            stopThumbPool(t);
+            const qint64 poolMs = tcTimer.elapsed();
+            // Close and remove tile cache file for this tab.
+            // 0927 M1/M2: qua REGISTRY — no dem so tab dung, chi xoa file khi tab CUOI
+            // cung roi (va no nha QLockFile + xoa .lock luon trong closeAndRemove).
+            if (t->tileCache) {
+                const auto rel = TileCacheRegistry::release(t->tileCache, "dongTab");
+                // 🔴 LƯỢT 31 (A2 — reviewer bắt): GIU file (mac dinh, dong tab) khong
+                // con bi ghi nham "XOA ok=0 ... khongCoTrongRegistry". `kept` phan biet
+                // "giu co chu dich" voi "xoa that bai".
+                if (rel.kept)
+                    qDebug().noquote() << QString("[torcache] GIU ok=1 %1 ly do=dongTab (giu file)")
+                                              .arg(rel.path);
+                else if (rel.removed)
+                    qDebug().noquote() << QString("[torcache] XOA ok=1 %1 ly do=dongTab loi=")
+                                             .arg(rel.path);
+                else
+                    qDebug().noquote() << QString("[torcache] XOA ok=0 %1 ly do=dongTab loi=%2")
+                                             .arg(rel.path)
+                                             .arg(rel.stillUsed > 0
+                                                  ? QStringLiteral("conTab=%1").arg(rel.stillUsed)
+                                                  : (rel.error.isEmpty() ? QStringLiteral("khongCoTrongRegistry")
+                                                                        : rel.error));
+            }
+            qDebug().noquote() << QString("[torcache] dongTab ms=%1 poolMs=%2").arg(tcTimer.elapsed()).arg(poolMs);
             // 🔴🔴 0929 LƯỢT 33h (dump r33g): mọi QObject của DocTab (renderer/annotMgr/
             // annotLayer/thumbPool) có affinity LUỒNG UI ⇒ PHẢI chết TRÊN UI. Nền đã làm
             // xong phần nặng KHÔNG-QObject (shutdownHeavy + doc->close). removePostedEvents
@@ -7042,6 +10522,7 @@ void MainWindow::onTabClose(int idx) {
         closeJob->setFuture(QtConcurrent::run([t]() mutable {
              // 🔴 0928 LƯỢT 21 (dump 32832): open() còn chạy trên pool ⇒ CHỜ nó xong
              // HẲN mới đụng doc. waitForFinished ở ĐÂY (luồng nền), không phải UI.
+             if (t->thumbPool) t->thumbPool->waitStopped();   // UX_THAT: cho luong thumbnail thoat o NEN (truoc moi dong PDFium)
              if (t->openFuture.isValid()) t->openFuture.waitForFinished();
              // 🔴 LƯỢT 37 (mục C): bgWaits rời UI xuống ĐÂY — mọi QtConcurrent của tab
              // (annot/visual/region/fgn/translate) phải xong TRƯỚC shutdownHeavy (làm
@@ -7097,6 +10578,7 @@ void MainWindow::onPageChanged(int pageIndex) {
         int oldPage = t->currentPage;
         if (pageIndex == oldPage) return;
         t->currentPage = pageIndex;
+        updatePageIndicator();
         // 🔴 0928 LƯỢT 13: đổi trang ⇒ TĂNG THẾ HỆ. Mọi `VectorLayer::build` đang
         // chạy cho trang cũ thấy thế hệ lệch và bỏ ở rạch lát kế tiếp. Không có
         // dòng này, End+PgUp×111 xếp 26 build vector cho trang 349→324 (đã lướt
@@ -7154,7 +10636,8 @@ void MainWindow::onPageChanged(int pageIndex) {
                 qDebug() << "[perf] placeholder feed blank page=" << pageIndex;
             }
         }
-        t->renderer->cancelPending();
+        // ContinuousView cancels pages outside its viewport; keep its in-flight neighbor render.
+        if (!m_fastMode) t->renderer->cancelPending();
         const qint64 placeholderMs = QDateTime::currentMSecsSinceEpoch() - flipAtMs;
 
         // ── Hoan viec nang (refreshAnnotVisuals + ensureForeignAnnotLayer) qua
@@ -7240,8 +10723,9 @@ void MainWindow::onPageChanged(int pageIndex) {
             qDebug() << "[Main] settle FORCED after" << totalPending << "ms of continuous scrolling page=" << pageIndex;
             m_settleStartMs = 0;
             if (!m_fastMode) t->renderer->requestPage(pageIndex, t->zoom);
-            statusBar()->showMessage(
-                QString("Page %1 / %2 — Loading…").arg(pageIndex + 1).arg(t->doc->pageCount()));
+            if (!m_fastMode)
+                showToast(
+                    QString("Page %1 / %2 — Loading…").arg(pageIndex + 1).arg(t->doc->pageCount()));
         } else {
             qDebug() << "[Main] cache miss page=" << pageIndex << "— waiting 400ms settle (totalPending=" << totalPending << "ms)";
             m_settleTimer->start();
@@ -7250,11 +10734,24 @@ void MainWindow::onPageChanged(int pageIndex) {
     // Sync sidebar thumbnail immediately (same event-loop pass)
     m_thumbPanel->setCurrentPage(pageIndex);
 
-    if (m_fastMode && m_continuousView)
+    if (m_fastMode && m_continuousView) {
+        // DB-01: zoom con o che do "vua trang" do app chon (nguoi dung chua doi) -> sang trang khac kich
+        // thuoc (vd 3FL: trang bia Letter -> ban ve A1) thi vua lai theo trang dich, khong cat mep.
+        if (t->autoFitZoom > 0 && qAbs(t->zoom - t->autoFitZoom) < 1e-6 && m_continuousView->isVisible()) {
+            const auto psz = t->doc->pageSize(pageIndex);
+            QWidget* vp = m_continuousView->viewport();
+            if (!psz.isEmpty() && vp->height() >= 200) {
+                const double fit = qMin((vp->width() - 48.0) / psz.width(), (vp->height() - 44.0) / psz.height());
+                if (fit > 0.05 && qAbs(fit - t->zoom) > 0.004) {
+                    onZoomChanged(fit);
+                    t->autoFitZoom = t->zoom;
+                }
+            }
+        }
         m_continuousView->scrollToPage(pageIndex, "onPageChanged");
+    }
 
-    statusBar()->showMessage(
-        QString("Page %1 / %2").arg(pageIndex + 1).arg(total));
+    updateStatusPaper();   // vong 42: Page n / N o permanent
 
     m_warmTimer->setInterval(400);
     m_warmTimer->start();
@@ -7338,8 +10835,10 @@ if (m_fastMode && m_continuousView) {
 
     t->zoom = newZoom;
     t->view->setZoom(newZoom);
-    if (m_zoomEdit)
-        m_zoomEdit->setText(QString::number(qRound(newZoom * 100)) + "%");
+    if (m_zoomCombo) {
+        QSignalBlocker zb(m_zoomCombo);
+        m_zoomCombo->setCurrentText(QString::number(qRound(newZoom * 100)) + "%");
+    }
 
     t->view->centerOnPageRect(r);
     refreshAnnotVisuals(t, pageIndex);
@@ -7349,7 +10848,7 @@ if (m_fastMode && m_continuousView) {
     if (aType == QLatin1String("FreeText")) {
         t->view->setDragNote(r);
     } else {
-        t->view->setDragTarget(aUid, QString(), 0.0f, QColor());
+        t->view->setDragTarget(aUid, QString(), 0.0f, QColor());  // bb-ok: mau rong = khong co
     }
 
     qDebug().noquote() << QString("[comments] activated page=%1 idx=%2 zoom=%3→%4 rect=(%5,%6,%7,%8)")
@@ -7378,7 +10877,7 @@ void MainWindow::onLinkActivated(DocTab* t, int page, const PdfLink& link) {
         const QUrl url(link.uri);
         const QString scheme = url.scheme().toLower();
         if (scheme != "http" && scheme != "https" && scheme != "mailto") {
-            statusBar()->showMessage(
+            showToast(
                 QString("Link blocked: scheme \"%1\" not allowed").arg(scheme), 5000);
             return;
         }
@@ -7390,7 +10889,7 @@ void MainWindow::onLinkActivated(DocTab* t, int page, const PdfLink& link) {
         box.setDefaultButton(QMessageBox::Cancel);
         if (box.exec() == QMessageBox::Open) {
             QDesktopServices::openUrl(url);
-            statusBar()->showMessage("Opening: " + link.uri, 4000);
+            showToast("Opening: " + link.uri, 4000);
         }
         return;
     }
@@ -7432,7 +10931,7 @@ if (m_fastMode && m_continuousView) {
     }
 
     // PDFACTION_LAUNCH / REMOTEGOTO / UNSUPPORTED: khong ho tro.
-    statusBar()->showMessage("Link type not supported", 4000);
+    showToast("Link type not supported", 4000);
 }
 
 void MainWindow::onZoomChanged(double scale) {
@@ -7444,8 +10943,10 @@ void MainWindow::onZoomChanged(double scale) {
     } else {
         if (t->view) t->view->setZoom(t->zoom);
     }
-    if (m_zoomEdit)
-        m_zoomEdit->setText(QString::number(qRound(t->zoom * 100)) + "%");
+    if (m_zoomCombo) {
+        QSignalBlocker zb(m_zoomCombo);
+        m_zoomCombo->setCurrentText(QString::number(qRound(t->zoom * 100)) + "%");
+    }
     // Refresh annot visuals for current page (data unchanged but overlay re-scales)
     if (t->view && t->doc && t->doc->isOpen()) {
         refreshAnnotVisuals(t, t->currentPage);
@@ -7470,6 +10971,18 @@ void MainWindow::dropEvent(QDropEvent* e) {
 }
 
 void MainWindow::closeEvent(QCloseEvent* e) {
+    for (auto* t : m_openDocs) {
+        if (!t->markupCommits.isEmpty()) {
+            e->ignore();
+            deferForMarkup(t, [this] { close(); });
+            return;
+        }
+    }
+    // Cross-Check projects own edits outside DocTab. Ask their close guards
+    // before the application's fast-exit path can discard those edits.
+    for (auto* crossCheck : findChildren<CrossCheckDialog*>()) {
+        if (crossCheck->isVisible() && !crossCheck->close()) { e->ignore(); return; }
+    }
     int dirtyCount = 0;
     for (auto* t : m_openDocs) if (t->dirty) ++dirtyCount;
     if (dirtyCount > 0) {
@@ -7550,7 +11063,54 @@ int MainWindow::removeDraftsForExit() {
     return left;
 }
 
+// Spec DC-B3: thông báo thoáng — chip nhỏ góc dưới-trái khung trang, tự ẩn.
+// KHÔNG mở panel phải, KHÔNG co vùng đọc (status bar mặc định ẩn theo spec).
+void MainWindow::showToast(const QString& msg, int ms) {
+    if (m_toast) m_toast->showToast(msg, ms);
+}
+
+// Spec DC-B-Find: thanh tìm nổi TRÊN-PHẢI KHUNG TRANG (dưới hàng tab, không
+// đè tab Home/Tools). Gọi lại khi Ctrl+F và khi parent resize.
+void MainWindow::placeFindBar() {
+    if (!m_findBar) return;
+    auto* p = qobject_cast<QWidget*>(m_findBar->parent());
+    if (!p) return;
+    // Vong 16 (GOP_Y vong 15 muc 8): bar la widget noi — dat rong DU NOI DUNG
+    // (sizeHint) va gioi han trong be rong cot doc, het bi cut phai
+    // ("Match diac…" cụt, ✕ đè thanh cuộn) ở 1280/HC.
+    const int want = qMax(m_findBar->minimumWidth(), m_findBar->sizeHint().width());
+    const int w = qMin(want, p->width() - 12);
+    if (m_findBar->width() != w) m_findBar->resize(w, m_findBar->height());
+    const int tabH = m_docTabs->tabBar()->height();
+    const int bh   = m_findBar->height();
+    const int x    = qMax(0, p->width() - m_findBar->width() - 8);
+    // Vong 16 (Z4): khi hang Comment (hang 2) dang hien thi, thanh tim phai nam
+    // DUOI hang 2 — khong dua len che phu cong cu. (Fast: hang 2 la con rightCol;
+    // Quality: hang 2 overlay ben trong m_docTabs.)
+    int y = tabH + 6;
+    if (m_commentBar && m_commentBar->isVisible()
+        && (m_commentBar->parentWidget() == p || m_commentBar->parentWidget() == m_docTabs))
+        y += m_commentBar->height() + 4;
+    m_findBar->move(x, y);
+}
+
 bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
+    // DB-01: khung xem lien tuc doi kich thuoc (bo cuc on dinh xong, bat thanh Comment, doi cua so)
+    // -> can lai zoom "vua trang" neu do la zoom app tu chon.
+    if (watched == m_docTabs && m_commentBar && m_commentBar->parentWidget() == m_docTabs
+        && (event->type() == QEvent::Resize || event->type() == QEvent::LayoutRequest)) {
+        const int y = m_docTabs->tabBar()->geometry().bottom() + 1;
+        m_commentBar->setGeometry(0, y, m_docTabs->width(), m_commentBar->height());
+    }
+    if (watched == m_continuousView && event->type() == QEvent::Resize) {
+        if (!m_refitTimer) {
+            m_refitTimer = new QTimer(this);
+            m_refitTimer->setSingleShot(true);
+            m_refitTimer->setInterval(150);
+            connect(m_refitTimer, &QTimer::timeout, this, &MainWindow::refitAutoZoom);
+        }
+        m_refitTimer->start();
+    }
     // SU KIEN 0902 (thay polling 1s) — xem comment installEventFilter trong wiring tab:
     // UpdateRequest = Qt bao "view sap ve lai", den sau khi pan/zoom/resize da ap
     // dung, dung mot lan moi dam repaint. updateHeavyRegion tu gate (khong heavy /
@@ -7559,15 +11119,13 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
         auto* t = currentTab();
         if (t && watched == t->view) updateHeavyRegion(t);
     }
-    if (watched == m_findBar->parent() && event->type() == QEvent::Resize && m_findBar->isVisible()) {
-        auto* p = qobject_cast<QWidget*>(m_findBar->parent());
-        if (p) {
-            int bw = m_findBar->sizeHint().width();
-            const int tabH = m_docTabs->tabBar()->height();
-            const int bh   = m_findBar->sizeHint().height();
-            const int y    = qMax(0, (tabH - bh) / 2);
-            m_findBar->move(qMax(0, p->width() - bw - 8), y);
-        }
+    if (m_openBusy && watched == m_docTabs && event->type() == QEvent::Resize && m_openBusy->isVisible())
+        placeOpenBusy();
+    if (m_findBar && watched == m_findBar->parent() && event->type() == QEvent::Resize && m_findBar->isVisible()) {
+        placeFindBar();
+    }
+    if (m_toast && watched == m_toast->parentWidget() && event->type() == QEvent::Resize) {
+        m_toast->reposition();
     }
     return QMainWindow::eventFilter(watched, event);
 }
@@ -7575,6 +11133,122 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
 
 
 // ── Right-click context menu on thumbnail ────────────────────────────────────
+
+void MainWindow::pageInsertFromFile(int insertBefore) {
+    auto* t = currentTab();
+    if (!t || !t->doc || !t->doc->isOpen()) return;
+    if (deferForMarkup(t, [this, t, insertBefore] { if (currentTab() == t) pageInsertFromFile(insertBefore); })) return;
+    const int pageCount = t->doc->pageCount();
+    insertBefore = qBound(0, insertBefore, pageCount);
+
+    // Phan sau hop thoai: chay ca khi hop thoai o luong rieng (Windows) lan khi tra ve ngay.
+    auto proceed = [this, t, serial = t->serial, insertBefore](const QString& src) {
+        rememberDialogDir(src);
+        if (src.isEmpty() || !tabAlive(t, serial)) return;
+        QString path = t->doc->filePath();
+        QString tmp  = makeTmpPath(path);
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+        bool ok = m_editor->insertPdf(path, insertBefore, src, tmp);
+        QApplication::restoreOverrideCursor();
+        if (!ok) { QMessageBox::warning(this, "Insert Error", m_editor->lastError()); return; }
+        reloadTab(t, path, tmp);
+        showToast("Pages inserted", 3000);
+    };
+#ifdef Q_OS_WIN
+    // UX_THAT: QFileDialog native tao tren luong UI ton 220-350 ms (Pages > Insert Pages from File: stall 256 ms) => luong rieng nhu Open.
+    if (m_openDlgBusy) return;
+    m_openDlgBusy = true;
+    const QString start = dialogStartDir();
+    const quintptr owner = quintptr(winId());
+    QPointer<MainWindow> self(this);
+    QtConcurrent::run([self, start, owner, proceed] {
+        bool ok = false;
+        const QString path = winPickPdfOpen(owner, QStringLiteral("Insert Pages from PDF"), start, &ok);
+        QMetaObject::invokeMethod(qApp, [self, path, ok, proceed] {
+            if (!self) return;
+            self->m_openDlgBusy = false;
+            QString p = path;
+            if (!ok) p = QFileDialog::getOpenFileName(self, "Insert Pages from PDF", dialogStartDir(), "PDF Files (*.pdf)");
+            proceed(p);
+        }, Qt::QueuedConnection);
+    });
+#else
+    proceed(QFileDialog::getOpenFileName(this, "Insert Pages from PDF", dialogStartDir(), "PDF Files (*.pdf)"));
+#endif
+}
+
+void MainWindow::pageDeleteAt(int pageIndex) {
+    auto* t = currentTab();
+    if (t && deferForMarkup(t, [this, t, pageIndex] { if (currentTab() == t) pageDeleteAt(pageIndex); })) return;
+    if (!t || !t->doc || !t->doc->isOpen()) return;
+    const int pageCount = t->doc->pageCount();
+    if (pageCount <= 0) return;
+    pageIndex = qBound(0, pageIndex, pageCount - 1);
+
+    if (t->doc->pageCount() <= 1) {
+        QMessageBox::information(this, "Delete Page",
+            "Cannot delete the only page in a document.");
+        return;
+    }
+    auto reply = QMessageBox::question(this, "Delete Page",
+        QString("Permanently delete page %1 from\n\"%2\"?")
+            .arg(pageIndex+1)
+            .arg(QFileInfo(t->doc->filePath()).fileName().normalized(QString::NormalizationForm_C)),
+        QMessageBox::Yes | QMessageBox::Cancel);
+    if (reply != QMessageBox::Yes) return;
+
+    QString path = t->doc->filePath();
+    QString tmp  = makeTmpPath(path);
+    if (!m_editor->deletePages(path, {pageIndex}, tmp)) {
+        QMessageBox::warning(this, "Error", m_editor->lastError()); return;
+    }
+    if (t->currentPage >= t->doc->pageCount() - 1)
+        t->currentPage = qMax(0, t->currentPage - 1);
+        // 🔴🔴 2026-09-01: bao cho bo render biet trang HIEN TAI la trang nao.
+        // Thieu buoc nay thi m_currentPage mai la 0, va MOI anh chat luong day du cua
+        // trang khac 0 deu bi vut o cua cuoi voi "drop reason=notCurrent" — day la ly do
+        // "tao Text o trang 3 khong bao gio hien" (bat duoc trong log cua owner).
+        if (t->renderer) t->renderer->setCurrentPage(t->currentPage);
+    reloadTab(t, path, tmp);
+    showToast("Page deleted", 3000);
+}
+
+void MainWindow::pageExtractAt(int pageIndex) {
+    auto* t = currentTab();
+    if (!t || !t->doc || !t->doc->isOpen()) return;
+    const int pageCount = t->doc->pageCount();
+    if (pageCount <= 0) return;
+    pageIndex = qBound(0, pageIndex, pageCount - 1);
+
+    auto proceed = [this, t, serial = t->serial, pageIndex](const QString& out) {
+        rememberDialogDir(out);
+        if (out.isEmpty() || !tabAlive(t, serial)) return;
+        if (!m_editor->extractPages(t->doc->filePath(), pageIndex, pageIndex, out))
+            QMessageBox::warning(this, "Error", m_editor->lastError());
+        else openFile(out);
+    };
+#ifdef Q_OS_WIN
+    // UX_THAT: hop thoai Save native o luong rieng (xem onOpenFile / onSaveAsFile).
+    if (m_openDlgBusy) return;
+    m_openDlgBusy = true;
+    const QString init = dialogStartDir() + QStringLiteral("/Extracted page.pdf");
+    const quintptr owner = quintptr(winId());
+    QPointer<MainWindow> self(this);
+    QtConcurrent::run([self, init, owner, proceed] {
+        bool ok = false;
+        const QString p = winPickPdfSave(owner, QStringLiteral("Save Extracted Page"), init, &ok);
+        QMetaObject::invokeMethod(qApp, [self, p, ok, proceed] {
+            if (!self) return;
+            self->m_openDlgBusy = false;
+            QString out = p;
+            if (!ok) out = QFileDialog::getSaveFileName(self, "Save Extracted Page", dialogStartDir(), "PDF (*.pdf)");
+            proceed(out);
+        }, Qt::QueuedConnection);
+    });
+#else
+    proceed(QFileDialog::getSaveFileName(this, "Save Extracted Page", dialogStartDir(), "PDF (*.pdf)"));
+#endif
+}
 
 void MainWindow::showThumbnailContextMenu(int pageIndex, QPoint globalPos) {
     auto* t = currentTab();
@@ -7587,73 +11261,34 @@ void MainWindow::showThumbnailContextMenu(int pageIndex, QPoint globalPos) {
 
     // Insert pages from another PDF file (Adobe-style, no drag-drop)
     {
-        auto doInsert = [this, t](int insertBefore) {
-            QString src = QFileDialog::getOpenFileName(
-                this, "Insert Pages from PDF", {}, "PDF Files (*.pdf)");
-            if (src.isEmpty()) return;
-            QString path = t->doc->filePath();
-            QString tmp  = makeTmpPath(path);
-            QApplication::setOverrideCursor(Qt::WaitCursor);
-            bool ok = m_editor->insertPdf(path, insertBefore, src, tmp);
-            QApplication::restoreOverrideCursor();
-            if (!ok) { QMessageBox::warning(this, "Insert Error", m_editor->lastError()); return; }
-            reloadTab(t, path, tmp);
-            statusBar()->showMessage("Pages inserted", 3000);
-        };
         auto* insMenu = menu.addMenu("Insert Pages from File…");
-        insMenu->addAction("Before This Page", this, [doInsert, pageIndex]{ doInsert(pageIndex); });
-        insMenu->addAction("After This Page",  this, [doInsert, pageIndex]{ doInsert(pageIndex + 1); });
+        insMenu->addAction("Before This Page", this, [this, pageIndex]{ pageInsertFromFile(pageIndex); });
+        insMenu->addAction("After This Page",  this, [this, pageIndex]{ pageInsertFromFile(pageIndex + 1); });
     }
     menu.addSeparator();
 
     // Delete this page
-    menu.addAction("Delete Page…", this, [this, t, pageIndex]{
-        if (t->doc->pageCount() <= 1) {
-            QMessageBox::information(this, "Delete Page",
-                "Cannot delete the only page in a document.");
-            return;
-        }
-        auto reply = QMessageBox::question(this, "Delete Page",
-            QString("Permanently delete page %1 from\n\"%2\"?")
-                .arg(pageIndex+1)
-                .arg(QFileInfo(t->doc->filePath()).fileName()),
-            QMessageBox::Yes | QMessageBox::Cancel);
-        if (reply != QMessageBox::Yes) return;
-
-        QString path = t->doc->filePath();
-        QString tmp  = makeTmpPath(path);
-        if (!m_editor->deletePages(path, {pageIndex}, tmp)) {
-            QMessageBox::warning(this, "Error", m_editor->lastError()); return;
-        }
-        if (t->currentPage >= t->doc->pageCount() - 1)
-            t->currentPage = qMax(0, t->currentPage - 1);
-            // 🔴🔴 2026-09-01: bao cho bo render biet trang HIEN TAI la trang nao.
-            // Thieu buoc nay thi m_currentPage mai la 0, va MOI anh chat luong day du cua
-            // trang khac 0 deu bi vut o cua cuoi voi "drop reason=notCurrent" — day la ly do
-            // "tao Text o trang 3 khong bao gio hien" (bat duoc trong log cua owner).
-            if (t->renderer) t->renderer->setCurrentPage(t->currentPage);
-        reloadTab(t, path, tmp);
-        statusBar()->showMessage("Page deleted", 3000);
+    menu.addAction("Delete Page…", this, [this, pageIndex]{
+        pageDeleteAt(pageIndex);
     });
 
     menu.addSeparator();
 
     // Extract page
-    menu.addAction("Extract to New File…", this, [this, t, pageIndex]{
-        QString out = QFileDialog::getSaveFileName(this, "Save Extracted Page", {}, "PDF (*.pdf)");
-        if (out.isEmpty()) return;
-        if (!m_editor->extractPages(t->doc->filePath(), pageIndex, pageIndex, out))
-            QMessageBox::warning(this, "Error", m_editor->lastError());
-        else openFile(out);
+    menu.addAction("Extract to New File…", this, [this, pageIndex]{
+        pageExtractAt(pageIndex);
     });
 
-    // Send to another open tab
-    if (m_openDocs.size() > 1) {
+    // Send to another open tab — B6 (ZCODE2_VIEC 14:5x): muc LUON co trong menu ⋯
+    // (1 tep thi mo roi: dong huong dan, khong mat muc theo parity).
+    {
         auto* sendMenu = menu.addMenu("Send to Tab →");
+        bool any = false;
         for (int i = 0; i < m_openDocs.size(); ++i) {
             auto* other = m_openDocs[i];
             if (other == t) continue;
-            QString name = QFileInfo(other->doc->filePath()).fileName();
+            any = true;
+            QString name = QFileInfo(other->doc->filePath()).fileName().normalized(QString::NormalizationForm_C);
             connect(sendMenu->addAction(name), &QAction::triggered, this,
                     [this, t, other, pageIndex]{
                 QString path = other->doc->filePath();
@@ -7663,10 +11298,13 @@ void MainWindow::showThumbnailContextMenu(int pageIndex, QPoint globalPos) {
                     QMessageBox::warning(this, "Error", m_editor->lastError()); return;
                 }
                 reloadTab(other, path, tmp);
-                statusBar()->showMessage(
-                    "Page sent to " + QFileInfo(path).fileName(), 3000);
+                showToast(
+                    "Page sent to " + QFileInfo(path).fileName().normalized(QString::NormalizationForm_C), 3000);
             });
         }
+        if (!any)
+            sendMenu->addAction(QStringLiteral("(open another PDF first)"))
+                    ->setEnabled(false);
     }
 
     menu.exec(globalPos);
@@ -7677,9 +11315,16 @@ void MainWindow::onTextRegionSelected(int pageIdx, QRectF rectPts, QPoint global
     auto* t = currentTab();
     if (!t || !t->doc->isOpen()) return;
 
+    // ── TR-AG1 #3: công tắc "Chụp vùng thành dữ liệu" BẬT ⇒ menu chuột phải ──
+    // TẮT (mặc định) ⇒ đi tiếp đường cũ y nguyên: Ctrl+kéo là dịch luôn.
+    if (extfeat::captureEnabled() && !m_captureBypass) {
+        onCaptureRegionMenu(pageIdx, rectPts, globalPos);
+        return;
+    }
+
     // ── OCR 2a: trang khong co chu + chua OCR → OCR trang do truoc, roi ap lai vung chon ──
     if (pageNeedsOcr(t->doc->raw(), pageIdx) && OcrEngine::available(nullptr)) {
-        statusBar()->showMessage("Recognizing text…", 0);
+        showToast("Recognizing text…", 0);
         runOcr(t->doc->raw(), pageIdx, pageIdx, t, QStringLiteral("select"));
         // Sau khi OCR xong, ap lai vung chon (goi lai onTextRegionSelected).
         m_pendingSelPage = pageIdx;
@@ -7689,13 +11334,13 @@ void MainWindow::onTextRegionSelected(int pageIdx, QRectF rectPts, QPoint global
     }
 
     if (!GoogleAuth::checkAndRequest(this)) {
-        statusBar()->showMessage("Translation requires consent — select text again and click Enable.", 5000);
+        showToast("Translation requires consent — select text again and click Enable.", 5000);
         return;
     }
 
     FPDF_DOCUMENT rawDoc = t->doc->raw();
     m_lastTransPos = globalPos;
-    statusBar()->showMessage("Translating…", 3000);
+    showToast("Translating…", 3000);
 
     auto* watcher = new QFutureWatcher<QString>(this);
     connect(watcher, &QFutureWatcher<QString>::finished, this,
@@ -7705,7 +11350,7 @@ void MainWindow::onTextRegionSelected(int pageIdx, QRectF rectPts, QPoint global
         if (!text.isEmpty())
             m_translator->translate(text);
         else
-            statusBar()->showMessage(
+            showToast(
                 "No selectable text in this area. "
                 "Scanned pages may require OCR.", 4000);
     });
@@ -7750,6 +11395,786 @@ void MainWindow::onTextRegionSelected(int pageIdx, QRectF rectPts, QPoint global
     watcher->setFuture(fut);
     t->addBgWait(fut);   // L22: dịch vùng chọn — đóng tab phải chờ — L22b: có dọn
 }
+
+
+// ══════════════════════════════════════════════════════════════════════════════
+// TR-AG1 (SPEC_AGENTIC 2026-11-08) — 3 tính năng mở rộng, MẶC ĐỊNH TẮT
+//   Không bao giờ ghi đè bản gốc · Chụp vùng thành dữ liệu
+// ══════════════════════════════════════════════════════════════════════════════
+
+// ── #4: tên bản sao kế tiếp CHƯA TỒN TẠI cạnh tệp gốc ───────────────────────
+QString MainWindow::nextCopyPath(const QString& pristinePath) const {
+    QFileInfo fi(pristinePath);
+    const QString dir  = fi.absolutePath();
+    const QString base = fi.completeBaseName();
+    const QString suf  = fi.suffix().isEmpty() ? QStringLiteral("pdf") : fi.suffix();
+    for (int n = 1; n <= 999; ++n) {
+        const QString name = (n == 1)
+            ? QStringLiteral("%1 (TorReader).%2").arg(base, suf)
+            : QStringLiteral("%1 (TorReader %2).%3").arg(base).arg(n).arg(suf);
+        const QString p = QDir(dir).filePath(name);
+        if (!QFileInfo::exists(p)) return p;
+    }
+    return QString();
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// TR-AG3 (08/11/2026) — BỎ công tắc trong Settings, mỗi tính năng là MỘT NÚT
+//                        "xin đồng ý" y như nút Translate.
+//
+// Luật owner (SPEC_AGENTIC §0.1, đè cách làm của TR-AG1):
+//   • Không còn hộp Settings, không còn công tắc ẩn. Mỗi tính năng = 1 nút trên
+//     thanh công cụ, cạnh nút Translate.
+//   • Bấm LẦN ĐẦU ⇒ hộp xin đồng ý đúng khuôn GoogleAuth::requestConsent: QDialog
+//     rộng 440 px, ApplicationModal, Ok = "Enable …", Cancel = "Cancel". Bấm Enable
+//     mới ghi QSettings (INI cạnh file chạy — KHÔNG registry) rồi mở tính năng.
+//   • Bấm Cancel ⇒ KHÔNG ghi gì, KHÔNG mở cổng, KHÔNG đổi một pixel giao diện.
+//   • Chuột phải nút ⇒ "⚠ Reset … Consent" = tắt tính năng + quên đồng ý.
+//   • Đã đồng ý ⇒ bấm nút chỉ mở lại tính năng + hộp thông tin ngắn (đúng như
+//     nút Translate hiện hộp "Translation is enabled").
+// ══════════════════════════════════════════════════════════════════════════════
+
+const char* MainWindow::extKey(ExtFeature f) {
+    switch (f) {
+    case ExtProtectOriginal: return extfeat::kProtectOriginal;   // #4
+    case ExtCaptureRegion:   return extfeat::kCaptureRegion;     // #3
+    }
+    return extfeat::kProtectOriginal;
+}
+
+QString MainWindow::extButtonLabel(ExtFeature f) {
+    switch (f) {
+    case ExtProtectOriginal: return QStringLiteral("Protect Original");
+    case ExtCaptureRegion:   return QStringLiteral("Capture Data");
+    }
+    return QString();
+}
+
+bool MainWindow::extEnsureConsent(ExtFeature f) {
+    if (extfeat::flag(extKey(f))) return true;      // đã đồng ý từ lần trước
+
+    QString title, body, okText;
+    switch (f) {
+    case ExtProtectOriginal:
+        title  = QStringLiteral("Enable “Never overwrite the original” — TorReader PDF");
+        okText = QStringLiteral("Enable Protection");
+        body = QStringLiteral(
+            "<b>Ctrl+S will write a NEW file next to your original.</b><br><br>"
+            "By clicking <b>Enable</b>, you confirm:<br>"
+            "• The first save creates <i>“name (TorReader).pdf”</i>, the next one "
+            "<i>“name (TorReader 2).pdf”</i><br>"
+            "• Your original PDF is <b>never opened for writing</b> — it stays byte-for-byte identical<br>"
+            "• The tab shows a small <b>⧉</b> marker while you edit the copy<br><br>"
+            "Everything runs on <b>this computer</b>. No account, no upload.<br>"
+            "<i>To turn it off: right-click this button.</i>");
+        break;
+    case ExtCaptureRegion:
+        title  = QStringLiteral("Enable “Capture region as data” — TorReader PDF");
+        okText = QStringLiteral("Enable Capture");
+        body = QStringLiteral(
+            "<b>Hold Ctrl, drag over a region, then right-click.</b><br><br>"
+            "By clicking <b>Enable</b>, you get:<br>"
+            "• Copy as <b>Markdown</b><br>"
+            "• Copy as <b>table (TSV)</b> — paste straight into Excel<br>"
+            "• Save as <b>.xlsx</b> or <b>.csv</b><br><br>"
+            "Text is read from the PDF text layer on this machine; scanned pages use the "
+            "OCR engine that ships with the app. <b>No document or text is uploaded anywhere.</b><br>"
+            "<i>To turn it off: right-click this button.</i>");
+        break;
+    }
+
+    QDialog dlg(this);
+    dlg.setWindowTitle(title);
+    dlg.setFixedWidth(440);
+    dlg.setWindowModality(Qt::ApplicationModal);
+
+    auto* layout = new QVBoxLayout(&dlg);
+    layout->setSpacing(12);
+    layout->setContentsMargins(20, 20, 20, 20);
+
+    auto* label = new QLabel;
+    label->setText(body);
+    label->setWordWrap(true);
+    label->setTextFormat(Qt::RichText);
+    layout->addWidget(label);
+
+    auto* btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    btns->button(QDialogButtonBox::Ok)->setText(okText);
+    btns->button(QDialogButtonBox::Ok)->setMinimumWidth(180);
+    btns->button(QDialogButtonBox::Cancel)->setText("Cancel");
+    layout->addWidget(btns);
+    QObject::connect(btns, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    QObject::connect(btns, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+
+    dlg.raise();
+    dlg.activateWindow();
+    const bool accepted = (dlg.exec() == QDialog::Accepted);
+    qWarning().noquote() << "[ext] consent" << extButtonLabel(f)
+                         << (accepted ? "ACCEPTED" : "DECLINED");
+    if (!accepted) return false;                    // KHÔNG ghi gì
+    extfeat::setFlag(extKey(f), true);              // ghi INI (không registry)
+    return true;
+}
+
+void MainWindow::extResetConsent(ExtFeature f) {
+    extfeat::setFlag(extKey(f), false);
+    if (f >= 0 && f < 2 && m_extActs[f]) m_extActs[f]->setChecked(false);
+    QMessageBox::information(this, QStringLiteral("Consent reset"),
+        QStringLiteral("<b>%1 is off.</b><br><br>"
+                       "The consent has been forgotten — the next click asks again.<br>"
+                       "Nothing is written to the registry and no file is touched.")
+            .arg(extButtonLabel(f)));
+}
+
+void MainWindow::extInfo(ExtFeature f) {
+    switch (f) {
+    case ExtProtectOriginal:
+        QMessageBox::information(this, QStringLiteral("Never overwrite the original"),
+            QStringLiteral("<b>Protection is on.</b><br><br>"
+                           "Ctrl+S writes <i>“name (TorReader).pdf”</i> next to your file, "
+                           "then <i>“(TorReader 2)”</i>… The original is never opened for writing "
+                           "and the tab shows <b>⧉</b>.<br><br>"
+                           "<i>To turn it off: right-click the Protect Original button.</i>"));
+        break;
+    case ExtCaptureRegion:
+        QMessageBox::information(this, QStringLiteral("Capture region as data"),
+            QStringLiteral("<b>Capture is on.</b><br><br>"
+                           "Hold <b>Ctrl</b> and drag over a region, then <b>right-click</b>: "
+                           "Copy as Markdown, Copy as table (TSV), Save .xlsx, Save .csv.<br>"
+                           "Works in both Single and Continuous modes.<br><br>"
+                           "<i>To turn it off: right-click the Capture Data button.</i>"));
+        break;
+    }
+}
+
+// Một nút = một tính năng. Trạng thái "đang bật" hiện bằng nút đang nhấn (checked);
+// chưa đồng ý thì nút nằm phẳng như mọi nút khác ⇒ giao diện không lệch.
+QAction* MainWindow::makeExtButton(QToolBar* tb, ExtFeature f) {
+    const bool on = extfeat::flag(extKey(f));
+    QAction* act = new QAction(extButtonLabel(f), this);
+    act->setCheckable(true);
+    act->setChecked(on);
+    QString tip;
+    switch (f) {
+    case ExtProtectOriginal:
+        tip = QStringLiteral("Never overwrite the original: Ctrl+S saves a new copy "
+                             "“name (TorReader).pdf” next to your file\n"
+                             "Right-click to turn it off and reset consent");
+        break;
+    case ExtCaptureRegion:
+        tip = QStringLiteral("Capture a region as Markdown, table (TSV) or Excel (.xlsx/.csv): "
+                             "hold Ctrl, drag over the page, then right-click\n"
+                             "Right-click this button to turn it off and reset consent");
+        break;
+    }
+    act->setToolTip(tip);
+    act->setStatusTip(tip);
+    // Icon + id để BrandTheme gắn hình (thanh công cụ là ICON-ONLY, xem kMap).
+    const char* cmdId = (f == ExtProtectOriginal) ? "ext.protect" : "ext.capture";
+    TrCmd::bindAction(act, QString::fromLatin1(cmdId), QStringLiteral("toolbar"));
+    m_extActs[f] = act;
+
+    connect(act, &QAction::triggered, this, [this, f] {
+        if (!extEnsureConsent(f)) {
+            if (m_extActs[f]) m_extActs[f]->setChecked(extfeat::flag(extKey(f)));
+            showToast(QStringLiteral("Not enabled — nothing was changed."), 3000);
+            return;
+        }
+        if (m_extActs[f]) m_extActs[f]->setChecked(true);
+        extInfo(f);
+    });
+    tb->addAction(act);
+
+    if (auto* btn = qobject_cast<QToolButton*>(tb->widgetForAction(act))) {
+        btn->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(btn, &QToolButton::customContextMenuRequested, this,
+                [this, f, btn](const QPoint& pos) {
+            QMenu m(this);
+            m.addAction(QStringLiteral("\xE2\x9A\xA0 Reset %1 Consent").arg(extButtonLabel(f)),
+                        [this, f] { extResetConsent(f); });
+            m.exec(btn->mapToGlobal(pos));
+        });
+    }
+    return act;
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// TR-T1 — chạy một mục trong DANH MỤC TOOL (menu Tools + sidebar trái dùng chung)
+// ══════════════════════════════════════════════════════════════════════════════
+void MainWindow::runToolEntry(const QString& id) {
+    if (id == QLatin1String(trt3::op::VerifyOcr)) return;
+#if !defined(TORREADER_PRIVATE)
+    if (id == QLatin1String("conv.totable") || id == QLatin1String("ext.capture")
+        || id == QLatin1String(trt3::op::VerifyOcr)) return;
+#endif
+    const toolcat::Entry* e = toolcat::find(id);
+    const toolcat::Kind kind = e ? e->kind : toolcat::Kind::PdfTool;
+
+    // ── máy in ảo (mục 4 spec) ─────────────────────────────────────────────
+    if (kind == toolcat::Kind::Printer) {
+        if (vprint::isStoreBuild()) {
+            showToast(QStringLiteral("The Store build cannot install a printer."), 4000);
+            return;
+        }
+        if (id == QLatin1String("printer.dialog")) {
+            PrinterDialog dlg(this);
+            dlg.exec();
+            return;
+        }
+        if (id == QLatin1String("printer.spool")) {
+            QDir().mkpath(vprint::spoolDir());
+            QDesktopServices::openUrl(QUrl::fromLocalFile(vprint::spoolDir()));
+            return;
+        }
+        const bool installing = (id == QLatin1String("printer.install"));
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+        auto* w = new QFutureWatcher<QString>(this);
+        connect(w, &QFutureWatcher<QString>::finished, this, [this, w, installing] {
+            const QString err = w->result();
+            w->deleteLater();
+            QApplication::restoreOverrideCursor();
+            if (err.isEmpty())
+                showToast(installing
+                              ? QStringLiteral("“TorReader PDF” is ready — print to it from any app.")
+                              : QStringLiteral("“TorReader PDF” was removed."), 5000);
+            else
+                showToast((installing ? QStringLiteral("Install failed: ")
+                                      : QStringLiteral("Remove failed: ")) + err, 8000);
+        });
+        w->setFuture(QtConcurrent::run([installing] {
+            QString err;
+            const bool ok = installing ? vprint::install(&err) : vprint::uninstall(&err);
+            return ok ? QString() : err;
+        }));
+        return;
+    }
+
+    // ── Compare & Inspect (mục 1–3 nhóm Compare & Inspect) ─────────────────
+    if (kind == toolcat::Kind::Inspect) {
+        auto* t = currentTab();
+        const bool haveDoc = t && t->doc && t->doc->isOpen();
+        const QString cur = haveDoc
+                                ? (t->originalPath.isEmpty() ? t->doc->filePath() : t->originalPath)
+                                : QString();
+
+        if (id == QLatin1String("inspect.compare")) {
+            // So sánh được cả khi chưa mở tài liệu nào; nếu đang mở thì lấy làm bên A.
+            CompareDialog dlg(cur, this);
+            dlg.exec();
+            return;
+        }
+        if (id == QLatin1String("inspect.crosscheck")) {
+            QStringList paths;
+            for (auto* docTab : m_openDocs) {
+                const auto path = docTab->originalPath;
+                if (path.endsWith(QLatin1String(".pdf"), Qt::CaseInsensitive) && !paths.contains(path)) paths.append(path);
+            }
+            auto* dialog = new CrossCheckDialog(paths, this);
+            dialog->setAttribute(Qt::WA_DeleteOnClose);
+            dialog->show();
+            return;
+        }
+        if (id == QLatin1String("file.properties")) {
+            onFileProperties();
+            return;
+        }
+        if (id == QLatin1String("inspect.attach")) {
+            if (!haveDoc) {
+                showToast(QStringLiteral("Open a PDF first."), 3000);
+                return;
+            }
+            AttachDialog dlg(cur, this);
+            connect(&dlg, &AttachDialog::fileChanged, this, [this](const QString& p) {
+                showToast(QStringLiteral("Saved a new copy: %1").arg(QFileInfo(p).fileName().normalized(QString::NormalizationForm_C)), 5000);
+            });
+            dlg.exec();
+            return;
+        }
+        return;
+    }
+
+    // ── TR-T2: hộp thoại Convert / Redact / Forms / Edit metadata ───────────
+    if (kind == toolcat::Kind::Dialog) {
+        auto* tab = currentTab();
+        const bool have = tab && tab->doc && tab->doc->isOpen();
+        const QString cur = have ? (tab->originalPath.isEmpty() ? tab->doc->filePath()
+                                                                : tab->originalPath)
+                                 : QString();
+        const QString startDir = cur.isEmpty() ? QDir::homePath() : QFileInfo(cur).absolutePath();
+
+        if (id == QLatin1String("conv.images") || id == QLatin1String("conv.text")) {
+            ConvertToPdfDialog dlg(startDir, this);
+            dlg.exec();
+            return;
+        }
+        if (id == QLatin1String("meta.edit")) {
+            if (!have) { showToast(QStringLiteral("Open a PDF first."), 3000); return; }
+            MetaEditDialog dlg(cur, this);
+            dlg.exec();
+            return;
+        }
+        // các mục còn lại đều cần tài liệu đang mở
+        if (!have) {
+            showToast(QStringLiteral("Open a PDF first."), 3000);
+            return;
+        }
+        if (id == QLatin1String("conv.toimages") || id == QLatin1String("conv.totext") ||
+            id == QLatin1String("conv.tosvg") || id == QLatin1String("conv.totable")) {
+            ConvertFromPdfDialog dlg(cur, this);
+            dlg.exec();
+            return;
+        }
+        if (id == QLatin1String("redact.area")) {
+            RedactDialog dlg(cur, this);
+            dlg.exec();
+            return;
+        }
+        if (id == QLatin1String("form.fill")) {
+            FormDialog dlg(cur, this);
+            dlg.exec();
+            return;
+        }
+        return;
+    }
+
+    // ── TR-T3: Page Layout / Add to Pages / Optimize / Sign / OCR / Convert ─
+    if (kind == toolcat::Kind::T3) {
+        auto* tab = currentTab();
+        const bool have = tab && tab->doc && tab->doc->isOpen();
+        const QString cur = have ? (tab->originalPath.isEmpty() ? tab->doc->filePath()
+                                                                : tab->originalPath)
+                                 : QString();
+
+        // Ký số dùng lại đúng luồng đã có (chọn vùng ký, lưu, tự kiểm).
+        if (id == QLatin1String("sign.digital")) { onSignPdf(); return; }
+
+        if (id == QLatin1String(trt3::op::ValidateSign)) {
+            if (!have) { showToast(QStringLiteral("Open a PDF first."), 3000); return; }
+            ValidateSignDialog dlg(cur, this);
+            dlg.exec();
+            return;
+        }
+        if (id == QLatin1String(trt3::op::Bookmarks)) {
+            if (!have) { showToast(QStringLiteral("Open a PDF first."), 3000); return; }
+            BookmarksDialog dlg(cur, this);
+            connect(&dlg, &BookmarksDialog::fileChanged, this, [this](const QString& p) {
+                showToast(QStringLiteral("Saved %1").arg(QFileInfo(p).fileName().normalized(QString::NormalizationForm_C)), 5000);
+            });
+            if (dlg.exec() == QDialog::Accepted && !dlg.outputPath().isEmpty())
+                openFile(dlg.outputPath());
+            return;
+        }
+        if (!have) { showToast(QStringLiteral("Open a PDF first."), 3000); return; }
+
+        T3ToolDialog dlg(id, cur, this);
+        connect(&dlg, &T3ToolDialog::finished, this, [this](bool ok, const QString& out) {
+            if (ok && !out.isEmpty())
+                showToast(QStringLiteral("Saved %1").arg(QFileInfo(out).fileName().normalized(QString::NormalizationForm_C)), 4000);
+        });
+        const int rc = dlg.exec();
+        if (rc == QDialog::Accepted && dlg.openRequested() && !dlg.outputPath().isEmpty()) {
+            const QString out = dlg.outputPath();
+            if (out.endsWith(QLatin1String(".pdf"), Qt::CaseInsensitive)) {
+                openFile(out);
+            } else {
+                // CSV/JSON/PNG: mở thư mục chứa tệp thay vì mở như tài liệu.
+                QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(out).absolutePath()));
+            }
+        }
+        return;
+    }
+
+    // ── lệnh có sẵn của app ────────────────────────────────────────────────
+    if (kind == toolcat::Kind::Command) {
+        if (!m_openDocs.isEmpty()) ensureFileTabActive();
+        if (id == QLatin1String("page.insert")) {
+            auto* tab = currentTab();
+            if (!tab || !tab->doc || !tab->doc->isOpen()) { showToast(QStringLiteral("Open a PDF first."), 3000); return; }
+            QMenu menu;
+            menu.addAction(QStringLiteral("Before Current Page"), this, [this, tab] { pageInsertFromFile(tab->currentPage); });
+            menu.addAction(QStringLiteral("After Current Page"), this, [this, tab] { pageInsertFromFile(tab->currentPage + 1); });
+            menu.exec(QCursor::pos());
+            return;
+        }
+        if (id == QLatin1String("sign.finalize")) { onFinalizeSignature(); return; }
+        if (id == QLatin1String("sign.cancel")) { onCancelSignature(); return; }
+        if (id == QLatin1String("page.delete") || id == QLatin1String("page.extract") ||
+            id == QLatin1String("page.options")) {
+            auto* tab = currentTab();
+            if (!tab || !tab->doc || !tab->doc->isOpen()) { showToast(QStringLiteral("Open a PDF first."), 3000); return; }
+            if (id == QLatin1String("page.delete")) pageDeleteAt(tab->currentPage);
+            else if (id == QLatin1String("page.extract")) pageExtractAt(tab->currentPage);
+            else showThumbnailContextMenu(tab->currentPage, QCursor::pos());
+            return;
+        }
+        TrCmd::run(id);
+        return;
+    }
+
+    // ── tool PDF (qpdf + PDFium) ───────────────────────────────────────────
+    DocTab* t = currentTab();
+    if (!t || !t->doc || !t->doc->isOpen()) {
+        showToast(QStringLiteral("Open a PDF first."), 3000);
+        return;
+    }
+    const QString src = t->originalPath;
+    ToolRunDialog dlg(id, src, this);
+    connect(&dlg, &ToolRunDialog::finished, this, [this](bool ok, const QString& out) {
+        if (ok && !out.isEmpty())
+            showToast(QStringLiteral("Saved %1").arg(QFileInfo(out).fileName().normalized(QString::NormalizationForm_C)), 4000);
+    });
+    const int rc = dlg.exec();
+    if (rc == QDialog::Accepted && dlg.openRequested() && !dlg.outputPath().isEmpty())
+        openFile(dlg.outputPath());
+}
+
+// TR-T1 mục 4 — nghe thư mục spool của máy in ảo; có PDF mới thì mở lên.
+void MainWindow::initSpoolWatcher() {
+    if (vprint::isStoreBuild()) return;      // bản Store: không có máy in ⇒ không nghe
+    if (m_spoolWatcher) return;
+    m_spoolWatcher = new SpoolWatcher(this);
+    connect(m_spoolWatcher, &SpoolWatcher::pdfReady, this, [this](const QString& path) {
+        qInfo().noquote() << "[printer] open" << path;
+        openFile(path);
+        showToast(QStringLiteral("Printed → %1").arg(QFileInfo(path).fileName().normalized(QString::NormalizationForm_C)), 4000);
+    });
+    m_spoolWatcher->start();
+}
+
+// ── #3: menu chuột phải sau khi Ctrl+kéo chọn vùng ──────────────────────────
+void MainWindow::buildCaptureMenu(QMenu& menu, QAction** trAct, QAction** mdAct,
+                                 QAction** tsvAct, QAction** xlsxAct, QAction** csvAct) {
+    *trAct   = menu.addAction(QStringLiteral("Translate selection"));
+    menu.addSeparator();
+    *mdAct   = menu.addAction(QStringLiteral("Copy as Markdown"));
+    *tsvAct  = menu.addAction(QStringLiteral("Copy as table (TSV) — paste into Excel"));
+    menu.addSeparator();
+    *xlsxAct = menu.addAction(QStringLiteral("Save as .xlsx…"));
+    *csvAct  = menu.addAction(QStringLiteral("Save as .csv…"));
+    auto* pngAct = menu.addAction(QStringLiteral("Save as PNG…"));
+    pngAct->setObjectName(QStringLiteral("capturePng"));
+    menu.setObjectName(QStringLiteral("captureRegionMenu"));
+}
+
+QStringList MainWindow::probeCaptureMenuTexts() {
+    QMenu m(this);
+    QAction *a = nullptr, *b = nullptr, *c = nullptr, *d = nullptr, *e = nullptr;
+    buildCaptureMenu(m, &a, &b, &c, &d, &e);
+    QStringList out;
+    for (QAction* act : m.actions())
+        if (!act->isSeparator()) out << act->text();
+    return out;
+}
+
+void MainWindow::onCaptureRegionMenu(int pageIdx, const QRectF& rectPts, const QPoint& globalPos) {
+    auto* t = currentTab();
+    if (!t || !t->doc || !t->doc->isOpen()) return;
+
+    QMenu menu(this);
+    QAction *trAct = nullptr, *mdAct = nullptr, *tsvAct = nullptr, *xlsxAct = nullptr, *csvAct = nullptr;
+    buildCaptureMenu(menu, &trAct, &mdAct, &tsvAct, &xlsxAct, &csvAct);
+    QAction* chosen = menu.exec(globalPos);
+    if (!chosen) return;
+
+    if (chosen->objectName() == QLatin1String("capturePng")) {
+        const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("Save region as PNG"),
+            QStringLiteral("capture.png"), QStringLiteral("PNG image (*.png)"));
+        if (!path.isEmpty())
+            showToast(saveRegionImage(pageIdx, rectPts, path) ? QStringLiteral("Region saved as PNG")
+                                                            : QStringLiteral("Could not save PNG"), 5000);
+        return;
+    }
+
+    if (chosen == trAct) {                 // giữ nguyên hành vi cũ (dịch inline)
+        m_captureBypass = true;
+        onTextRegionSelected(pageIdx, rectPts, globalPos);
+        m_captureBypass = false;
+        return;
+    }
+
+    QFileInfo fi(t->originalPath);
+    const QString stem = (fi.completeBaseName().isEmpty() ? QStringLiteral("capture")
+                                                          : fi.completeBaseName())
+                       + QStringLiteral(" page %1").arg(pageIdx + 1);
+    const QString startDir = fi.absolutePath();
+
+    if (chosen == mdAct || chosen == tsvAct) {
+        const QString kind = (chosen == mdAct) ? QStringLiteral("md") : QStringLiteral("tsv");
+        const QString st = captureRegionData(pageIdx, rectPts, kind, QString());
+        showToast(st.isEmpty() ? QStringLiteral("Capture failed — no text in that region")
+                               : st + QStringLiteral(" — copied to clipboard"), 5000);
+        return;
+    }
+
+    const bool xlsx = (chosen == xlsxAct);
+    QString out = QFileDialog::getSaveFileName(this,
+        xlsx ? QStringLiteral("Save table as .xlsx") : QStringLiteral("Save table as .csv"),
+        QDir(startDir).filePath(stem + (xlsx ? QStringLiteral(".xlsx") : QStringLiteral(".csv"))),
+        xlsx ? QStringLiteral("Excel Workbook (*.xlsx)") : QStringLiteral("CSV (*.csv)"));
+    if (out.isEmpty()) return;
+    if (xlsx && !out.endsWith(QStringLiteral(".xlsx"), Qt::CaseInsensitive)) out += QStringLiteral(".xlsx");
+    if (!xlsx && !out.endsWith(QStringLiteral(".csv"), Qt::CaseInsensitive)) out += QStringLiteral(".csv");
+
+    const QString st = captureRegionData(pageIdx, rectPts,
+                                         xlsx ? QStringLiteral("xlsx") : QStringLiteral("csv"), out);
+    showToast(st.isEmpty() ? QStringLiteral("Capture failed — no text in that region") : st, 6000);
+}
+
+QString MainWindow::captureRegionData(int page, const QRectF& rectPts,
+                                      const QString& kind, const QString& outPath) {
+    auto* t = currentTab();
+    if (!t || !t->doc || !t->doc->isOpen()) return QString();
+
+#ifdef TORREADER_PRIVATE
+    const tablex::Result r = tablex::extractRegion(t->doc->raw(), page, rectPts, /*allowOcr=*/true);
+    if (!r.ok()) return QStringLiteral("Capture failed: %1").arg(r.error);
+#else
+    return QStringLiteral("Capture data is not included in this public build");
+#endif
+
+#ifdef TORREADER_PRIVATE
+    const QString summary = QStringLiteral("Captured %1 rows × %2 cols (%3, %4 rules)")
+                                .arg(r.grid.rows.size()).arg(r.grid.maxCols())
+                                .arg(r.source).arg(r.ruleCount);
+#endif
+
+    auto put = [&](const QString& text) -> bool {
+        if (outPath.isEmpty()) {
+            if (auto* cb = QGuiApplication::clipboard()) { cb->setText(text); return true; }
+            return false;
+        }
+        QSaveFile f(outPath);
+        if (!f.open(QIODevice::WriteOnly)) return false;
+        f.write(text.toUtf8());
+        return f.commit();
+    };
+
+#ifdef TORREADER_PRIVATE
+    if (kind == QLatin1String("md"))   return put(tablex::toMarkdown(r.grid)) ? summary : QString();
+    if (kind == QLatin1String("tsv"))  return put(tablex::toTsv(r.grid)) ? summary : QString();
+    if (kind == QLatin1String("csv"))  return put(tablex::toCsv(r.grid)) ? summary : QString();
+    if (kind == QLatin1String("xlsx")) {
+        QString err;
+        if (!tablex::writeXlsx(outPath, r.grid, &err))
+            return QStringLiteral("Capture failed: %1").arg(err);
+        return summary;
+    }
+#endif
+    return QString();
+}
+
+bool MainWindow::saveRegionImage(int page, const QRectF& rectPts, const QString& outPath) {
+    auto* t = currentTab();
+    if (!t || !t->doc || !t->doc->isOpen()) return false;
+    FPDF_DOCUMENT doc = t->doc->raw();
+
+    QImage full;
+    double pageW = 0, pageH = 0;
+    {
+        TimedPdfiumLock lock(__FILE__, __LINE__, page);
+        FPDF_PAGE pg = FPDF_LoadPage(doc, page);
+        if (!pg) return false;
+        pageW = FPDF_GetPageWidth(pg);
+        pageH = FPDF_GetPageHeight(pg);
+        const double scale = 2.0;
+        const int w = qMax(1, int(pageW * scale));
+        const int h = qMax(1, int(pageH * scale));
+        full = QImage(w, h, QImage::Format_RGB32);
+        full.fill(Qt::white);
+        FPDF_BITMAP bmp = FPDFBitmap_CreateEx(w, h, FPDFBitmap_BGRx, full.bits(), int(full.bytesPerLine()));
+        if (!bmp) { FPDF_ClosePage(pg); return false; }
+        FPDF_RenderPageBitmap(bmp, pg, 0, 0, w, h, 0, FPDF_ANNOT);
+        FPDFBitmap_Destroy(bmp);
+        FPDF_ClosePage(pg);
+    }
+    if (full.isNull()) return false;
+
+    // Bitmap render của PDFium có trục y HƯỚNG XUỐNG ⇒ mép trên ảnh = y LỚN NHẤT.
+    const double scale = double(full.width()) / (pageW > 0 ? pageW : 1.0);
+    const double yTop = qMax(rectPts.top(), rectPts.bottom());
+    const double yBot = qMin(rectPts.top(), rectPts.bottom());
+    QRect crop(qRound(qMin(rectPts.left(), rectPts.right()) * scale),
+               qRound((pageH - yTop) * scale),
+               qRound(rectPts.width() * scale),
+               qRound((yTop - yBot) * scale));
+    crop = crop.intersected(full.rect());
+    if (crop.width() < 2 || crop.height() < 2) return false;
+    QImage out = full.copy(crop);
+    {
+        QPainter p(&out);
+        p.setPen(QPen(QColor(220, 30, 30), 3));
+        p.drawRect(out.rect().adjusted(1, 1, -2, -2));
+    }
+    return out.save(outPath, "PNG");
+}
+
+QString MainWindow::probeCapture(int page, QRectF rectPts, const QString& outDir) {
+    auto* t = currentTab();
+    if (!t || !t->doc || !t->doc->isOpen()) return QStringLiteral("NO_TAB");
+    QDir().mkpath(outDir);
+    QFileInfo fi(t->originalPath);
+    const QString stem = fi.completeBaseName() + QStringLiteral("_p%1").arg(page + 1);
+    QStringList parts;
+    parts << QStringLiteral("png=%1").arg(
+        saveRegionImage(page, rectPts, QDir(outDir).filePath(stem + QStringLiteral("_region.png"))) ? 1 : 0);
+    for (const QString& kind : { QStringLiteral("md"), QStringLiteral("tsv"),
+                                 QStringLiteral("csv"), QStringLiteral("xlsx") }) {
+        const QString out = QDir(outDir).filePath(stem + QLatin1Char('.') + kind);
+        const QString st = captureRegionData(page, rectPts, kind, out);
+        parts << QStringLiteral("%1=%2").arg(kind, st.isEmpty() ? QStringLiteral("FAIL") : st);
+    }
+    return parts.join(QStringLiteral(" | "));
+}
+
+// Probe-only (#4): sửa 1 note rồi chạy ĐÚNG đường Ctrl+S `times` lần.
+QString MainWindow::probeProtectedSave(int times) {
+    auto* t = currentTab();
+    if (!t || !t->doc || !t->doc->isOpen()) return QStringLiteral("NO_TAB");
+    if (t->pristinePath.isEmpty()) t->pristinePath = t->originalPath;
+    QStringList parts;
+    for (int i = 0; i < times; ++i) {
+        probeCreateNote(t->currentPage, 40.0 + i * 20.0, 40.0 + i * 20.0);
+        t->dirty = true;
+        updateTabDirty(t);
+        onSaveFile();
+        // Đường lưu của 2.5.0 là nhiều nhịp (ghi tmp → vá /AP nền → thay tệp → mở lại).
+        // Người dùng thật bấm Ctrl+S lần hai SAU KHI lần một xong (cổng chặn phím
+        // trong lúc lưu). Probe phải chờ đúng như vậy, nếu không sẽ đo nhầm.
+        for (int k = 0; k < 400; ++k) {
+            QCoreApplication::processEvents();
+            QThread::msleep(20);
+            if (!t->dirty) break;
+        }
+        for (int k = 0; k < 10; ++k) { QCoreApplication::processEvents(); QThread::msleep(20); }
+        parts << QStringLiteral("save%1=%2").arg(i + 1).arg(t->originalPath);
+    }
+    parts << QStringLiteral("tab=%1").arg(t->originalPath)
+          << QStringLiteral("pristine=%1").arg(t->pristinePath)
+          << QStringLiteral("copy=%1").arg(t->isCopy ? 1 : 0)
+          << QStringLiteral("dirty=%1").arg(t->dirty ? 1 : 0);
+    return parts.join(QLatin1Char('|'));
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// TR-AG5 — probe đo ICON + nghiệm thu "AI thật gọi công cụ"
+// ══════════════════════════════════════════════════════════════════════════════
+QImage MainWindow::probeGrabToolBar() const {
+    for (QToolBar* tb : findChildren<QToolBar*>())
+        if (tb->isVisible() && tb->windowTitle() == QLatin1String("Actions"))
+            return tb->grab().toImage();
+    return QImage();
+}
+
+void MainWindow::probeSetThemeMode(int mode) {
+    const BrandTheme::Mode m = (mode == 1) ? BrandTheme::Mode::Dark
+                             : (mode == 2) ? BrandTheme::Mode::HighContrast
+                                           : BrandTheme::Mode::Light;
+    queueThemeSteps(m, false);      // persist=false ⇒ KHÔNG ghi QSettings
+    flushThemeSteps();
+}
+
+QString MainWindow::probeExtToolTips() {
+    QStringList out;
+    for (int i = 0; i < 2; ++i)
+        if (m_extActs[i]) out << QStringLiteral("%1=[%2]").arg(extButtonLabel(ExtFeature(i)),
+                                                              m_extActs[i]->toolTip().replace(QLatin1Char('\n'), QLatin1String(" | ")));
+    return out.join(QStringLiteral("  ;  "));
+}
+
+QString MainWindow::probeAnnotState() {
+    auto* t = currentTab();
+    if (!t || !t->doc || !t->doc->isOpen()) return QStringLiteral("NO_TAB");
+    const int page = t->currentPage;
+    QStringList out;
+    out << QStringLiteral("page=%1").arg(page + 1)
+        << QStringLiteral("count=%1").arg(t->annotMgr->annotCount(page))
+        << QStringLiteral("dirty=%1").arg(t->dirty ? 1 : 0);
+    QJsonArray annotations;
+    for (const AnnotInfo& info : t->annotMgr->loadPage(page))
+        annotations.append(QJsonObject{{"type", info.type}, {"text", info.text}, {"uid", info.uid}});
+    const QJsonObject r{{"page", page + 1}, {"annotations", annotations}};
+    out << QStringLiteral("json=%1").arg(QString::fromUtf8(
+        QJsonDocument(r).toJson(QJsonDocument::Compact)));
+    return out.join(QLatin1Char(' '));
+}
+
+QString MainWindow::probeUndoRedoCounts(int nUndo, int nRedo) {
+    auto* t = currentTab();
+    if (!t || !t->doc || !t->doc->isOpen()) return QStringLiteral("NO_TAB");
+    const int page = t->currentPage;
+    QStringList out;
+    out << QStringLiteral("before=%1").arg(t->annotMgr->annotCount(page));
+    const int nU = (nUndo < 0) ? qMin(10, t->annotMgr->annotCount(page)) : nUndo;
+    for (int i = 0; i < nU; ++i) {
+        doUndo();
+        for (int k = 0; k < 20; ++k) { QCoreApplication::processEvents(); QThread::msleep(20); }
+        out << QStringLiteral("undo%1=%2").arg(i + 1).arg(t->annotMgr->annotCount(page));
+    }
+    for (int i = 0; i < nRedo; ++i) {
+        doRedo();
+        for (int k = 0; k < 20; ++k) { QCoreApplication::processEvents(); QThread::msleep(20); }
+        out << QStringLiteral("redo%1=%2").arg(i + 1).arg(t->annotMgr->annotCount(page));
+    }
+    return out.join(QLatin1Char('|'));
+}
+
+// Vẽ trang bằng PDFium (cờ FPDF_ANNOT ⇒ ảnh có cả
+// highlight/note) — bằng chứng "app hiện đúng" không phụ thuộc GL.
+QString MainWindow::probeSavePagePng(int page1, const QString& pngPath) {
+    auto* tab = currentTab();
+    if (!tab || !tab->doc || page1 < 1 || page1 > tab->doc->pageCount()) return QStringLiteral("ERR");
+    TimedPdfiumLock lock(__FILE__, __LINE__, page1 - 1);
+    FPDF_PAGE page = FPDF_LoadPage(tab->doc->raw(), page1 - 1);
+    if (!page) return QStringLiteral("ERR");
+    const int width = qMax(1, qRound(FPDF_GetPageWidth(page) * 150.0 / 72));
+    const int height = qMax(1, qRound(FPDF_GetPageHeight(page) * 150.0 / 72));
+    QImage image(width, height, QImage::Format_RGB32);
+    image.fill(Qt::white);
+    FPDF_BITMAP bitmap = FPDFBitmap_CreateEx(width, height, FPDFBitmap_BGRx, image.bits(), int(image.bytesPerLine()));
+    if (bitmap) {
+        FPDF_RenderPageBitmap(bitmap, page, 0, 0, width, height, 0, FPDF_ANNOT);
+        FPDFBitmap_Destroy(bitmap);
+    }
+    FPDF_ClosePage(page);
+    if (!bitmap || !image.save(pngPath)) return QStringLiteral("NO_WRITE");
+    return QStringLiteral("ok bytes=%1").arg(QFileInfo(pngPath).size());
+}
+
+QString MainWindow::probeAddMarkup(int page, const QString& kind, const QRectF& rect, const QColor& color) {
+    auto* tab = currentTab();
+    if (!tab || !tab->doc || !tab->annotLayer || page < 0 || page >= tab->doc->pageCount()) return QStringLiteral("ERR");
+    static const QMap<QString, AnnotTool> tools{{"cloud", AnnotTool::Cloud}, {"arrow", AnnotTool::Arrow},
+        {"rectangle", AnnotTool::Rectangle}, {"ellipse", AnnotTool::Ellipse}, {"highlight", AnnotTool::Highlight}};
+    if (!tools.contains(kind) || !rect.isValid() || !color.isValid()) return QStringLiteral("ERR");
+    AnnotStyle style;
+    style.strokeColor = color;
+    const auto info = PdfLinks::pageInfo(tab->doc->raw(), page);
+    const QRectF display = pdfRectToDisp(rect, info.dispW, info.dispH, info.rot, info.boxX, info.boxY);
+    tab->annotLayer->commitAnnotation(page, tools.value(kind), style, display.topLeft(), display.bottomRight(), {});
+    return tab->annotLayer->lastCreatedUid().isEmpty() ? QStringLiteral("ERR") : QStringLiteral("ok");
+}
+
+void MainWindow::probeExtSetFlag(int which, bool on) {
+    if (which < 0 || which > 1) return;
+    extfeat::setFlag(extKey(ExtFeature(which)), on);
+    if (m_extActs[which]) m_extActs[which]->setChecked(on);
+}
+
+bool MainWindow::probeExtFlag(int which) {
+    if (which < 0 || which > 1) return false;
+    return extfeat::flag(extKey(ExtFeature(which)));
+}
+
+void MainWindow::probeExtTrigger(int which) {
+    if (which < 0 || which > 2 || !m_extActs[which]) return;
+    m_extActs[which]->trigger();      // ĐÚNG đường người dùng bấm (hộp đồng ý nằm trong đây)
+}
+
+void MainWindow::probeExtReset(int which) {
+    if (which < 0 || which > 1) return;
+    extResetConsent(ExtFeature(which));   // ĐÚNG đường chuột phải → Reset
+}
+
 
 // ── Chon chu theo chi so ky tu (SPEC_TEXTSEL_ADOBE) ──────────────────────────
 
@@ -7820,11 +12245,11 @@ void MainWindow::copyTextSelectionToClipboard() {
     const QString text = TextSelection::rangeText(
         t->doc->raw(), s.anchorPage, s.anchorChar, s.focusPage, s.focusChar);
     if (text.isEmpty()) {
-        statusBar()->showMessage("No selectable text in this area.", 4000);
+        showToast("No selectable text in this area.", 4000);
         return;
     }
     QGuiApplication::clipboard()->setText(text);
-    statusBar()->showMessage(QString("Copied %1 character(s)").arg(text.size()), 2500);
+    showToast(QString("Copied %1 character(s)").arg(text.size()), 2500);
 }
 
 // ── OCR qua thao tac chuot (SPEC_OCR_4) ───────────────────────────────────────
@@ -7934,13 +12359,13 @@ QString writeOcrTraceFile(const QString& pdfPath, int pageIndex,
 
 void MainWindow::showOcrTraceMessage(int pageIndex, int words) {
     if (words > 0) {
-        statusBar()->showMessage(QStringLiteral("Recognized %1 words on page %2 — log saved")
+        showToast(QStringLiteral("Recognized %1 words on page %2 — log saved")
                                      .arg(words).arg(pageIndex + 1), 5000);
     } else {
         // Im lang chinh la thu owner dang phan nan — luon chi ro noi de xem.
         const QString dir = QDir::toNativeSeparators(QDir::tempPath()
                                                      + QLatin1String("/torreader-ocr/"));
-        statusBar()->showMessage(QStringLiteral("No text recognized on page %1 — see %2")
+        showToast(QStringLiteral("No text recognized on page %1 — see %2")
                                      .arg(pageIndex + 1).arg(dir), 5000);
     }
 }
@@ -7956,7 +12381,7 @@ void MainWindow::runOcr(FPDF_DOCUMENT doc, int firstPage, int lastPage, DocTab* 
     if (!doc || !tab) return;
     QString whyNot;
     if (!OcrEngine::available(&whyNot)) {
-        statusBar()->showMessage("OCR unavailable: " + whyNot, 5000);
+        showToast("OCR unavailable: " + whyNot, 5000);
         return;
     }
     if (lastPage < firstPage) return;
@@ -7965,7 +12390,7 @@ void MainWindow::runOcr(FPDF_DOCUMENT doc, int firstPage, int lastPage, DocTab* 
 
     // Tranh chay chong: mot tab chi mot luot OCR (con trang dang chay thi bo qua).
     if (m_ocrWatcher && m_ocrWatcher->isRunning()) {
-        statusBar()->showMessage("Recognition already in progress…", 2500);
+        showToast("Recognition already in progress…", 2500);
         return;
     }
 
@@ -7974,7 +12399,7 @@ void MainWindow::runOcr(FPDF_DOCUMENT doc, int firstPage, int lastPage, DocTab* 
     for (int p = firstPage; p <= lastPage; ++p)
         if (pageNeedsOcr(doc, p)) pages.append(p);
     if (pages.isEmpty()) {
-        statusBar()->showMessage("This page already has recognized text.", 3000);
+        showToast("This page already has recognized text.", 3000);
         return;
     }
 
@@ -8040,7 +12465,7 @@ void MainWindow::runOcr(FPDF_DOCUMENT doc, int firstPage, int lastPage, DocTab* 
             && tab->view && tab->view->tool() == PdfGpuView::ViewTool::Pan) {
             pushToolToViews(PdfGpuView::ViewTool::SelectText, 10);
             if (m_selectTextAct) m_selectTextAct->setChecked(true);
-            statusBar()->showMessage(
+            showToast(
                 "Text is now selectable — drag to select, right-click to copy", 5000);
         }
         // Sau OCR: trang dang xem con can OCR thi nhac MOT DONG o thanh trang thai
@@ -8048,7 +12473,7 @@ void MainWindow::runOcr(FPDF_DOCUMENT doc, int firstPage, int lastPage, DocTab* 
         if (tab == currentTab())
             notifyOcrStatusForPage(tab->currentPage);
     });
-    statusBar()->showMessage(QString("Recognizing text… (%1 page%2)")
+    showToast(QString("Recognizing text… (%1 page%2)")
                                  .arg(pages.size()).arg(pages.size() == 1 ? QString() : "s"), 0);
     // 🔴 LƯỢT 22: token đăng ký LÚC SPAWN (UI thread) + RAII move — beginClose thấy
     // cả OCR còn xếp hàng. Thân task chỉ chạm `doc` + shared state, không đọc t->.
@@ -8179,7 +12604,7 @@ void MainWindow::applyOcrStatusNow() {
     const int st = OcrTextCache::hasTextStatus(
         reinterpret_cast<OcrTextCache::DocHandle>(doc), page);
     if (st == 0 && !OcrTextLayer::pageDone(doc, page))
-        statusBar()->showMessage("This page has no selectable text — see the OCR tab", 5000);
+        showToast("This page has no selectable text — see the OCR tab", 5000);
     if (m_thumbPanel && m_thumbPanel->ocrPanel())
         m_thumbPanel->ocrPanel()->refresh();
 }
@@ -8188,6 +12613,14 @@ void MainWindow::applyOcrStatusNow() {
 // bang so (SPEC_OCR_TAB phan 2.2 + muc NGHIEM THU 4). sidebarId: id nut cong cu
 // sidebar can bat (Pan=0, Select=10), -1 = khong dong bo sidebar.
 void MainWindow::pushToolToViews(PdfGpuView::ViewTool tool, int sidebarId) {
+    if (sidebarId >= 2 && sidebarId <= 9) {
+        if (auto* ct = currentTab()) {
+            if (ct->doc && ct->doc->isOpen()) {
+                PageCache::pin(ct->doc->raw(), ct->currentPage);
+                PageCache::prefetch(ct->doc->raw(), ct->currentPage);
+            }
+        }
+    }
     if (auto* t = currentTab()) {
         if (t->view) {
             t->view->setTool(tool);
@@ -8200,6 +12633,8 @@ void MainWindow::pushToolToViews(PdfGpuView::ViewTool tool, int sidebarId) {
     }
     if (sidebarId >= 0 && m_thumbPanel)
         m_thumbPanel->setActiveToolButton(sidebarId);
+    if (sidebarId >= 0)
+        syncCommentBar(sidebarId);
     // Log trang thai nut de nghiem thu bang so (SPEC_FIX_PICK_TOOL muc 3):
     // toolbarSelect = trang thai nut "Select" tren toolbar, pickBtn = nut
     // "Pick" (id 0) trong luoi Comments dang sang hay khong.
@@ -8234,7 +12669,7 @@ void MainWindow::maybeAskOcrForSearch(const QString& query, Qt::CaseSensitivity 
     m_ocrSearchPendingCs = cs;
     m_ocrSourceTag = QStringLiteral("search");
     FPDF_DOCUMENT raw = t->doc->raw();
-    statusBar()->showMessage(QString("Recognizing text… (%1 pages)").arg(pages), 0);
+    showToast(QString("Recognizing text… (%1 pages)").arg(pages), 0);
 
     auto* watcher = new QFutureWatcher<void>(this);
     m_ocrWatcher = watcher;
@@ -8324,13 +12759,41 @@ int MainWindow::probeAnnotCount() const {
     return all.size();
 }
 
+// TR-AI1 §"So sánh nền tảng" — cần tách MÂY (cloud) khỏi GHI CHÚ (note) để báo
+// cáo nói được "bao nhiêu mây khoanh", không chỉ "bao nhiêu chú thích".
+QString MainWindow::probeAnnotTypeCounts() const {
+    auto* t = currentTab();
+    if (!t || !t->annotMgr || !t->doc) return QString();
+    const QList<AnnotInfo> all = t->annotMgr->loadAll(t->doc->pageCount());
+    QMap<QString, int> byType;
+    for (const AnnotInfo& a : all) byType[a.type.isEmpty() ? QStringLiteral("?") : a.type] += 1;
+    QStringList parts;
+    for (auto it = byType.constBegin(); it != byType.constEnd(); ++it)
+        parts << QStringLiteral("%1=%2").arg(it.key()).arg(it.value());
+    return parts.join(QLatin1Char(' '));
+}
+
 int MainWindow::probeAnnotCountPerPage(int page) const {
     // LƯỢT 40b: đếm annotations trên một trang cụ thể
     auto* t = currentTab();
-    if (!t || !t->annotMgr) return -1;
-    bool ok = true;
-    const auto& list = const_cast<MainWindow*>(this)->annotsForPage(t, page, &ok);
-    return list.size();
+    if (!t || !t->doc || !t->doc->isOpen()) return -1;
+    auto cachedCount = [&] {
+        const bool current = t->annotMgr
+            && t->visualsRev.value(page) == t->annotMgr->pageRevision(page);
+        return t->visualsCache.contains(page) && (current || t->currentPage == page)
+            ? t->visualsCache.value(page).size() : -1;
+    };
+    if (t->currentPage == page) {
+        const int count = cachedCount();
+        if (count >= 0) return count;
+    }
+    TryPdfiumLock lock(__FILE__, __LINE__, page);
+    if (!lock.held()) return cachedCount();
+    const FPDF_DOCUMENT doc = t->doc->raw();
+    const FPDF_PAGE cachedPage = PageCache::tryAcquire(doc, page, true);
+    if (!cachedPage) return cachedCount();
+    PageCache::PageBorrow borrow(doc, page, cachedPage);
+    return FPDFPage_GetAnnotCount(cachedPage);
 }
 
 int MainWindow::probeVisualCount(int page) const {
