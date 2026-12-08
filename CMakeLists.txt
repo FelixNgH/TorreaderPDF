@@ -1216,7 +1216,7 @@ if(BUILD_TESTS)
             src/edit/page_ops.cpp
             src/edit/page_image_ops.cpp)
         target_include_directories(tr_edit_page PUBLIC src)
-        target_link_libraries(tr_edit_page PUBLIC tr_edit PRIVATE pdfium)
+        target_link_libraries(tr_edit_page PUBLIC tr_edit PRIVATE pdfium ${QPDF_TARGET})
 
         add_executable(TestEditPageL4 tests/edit/page_test_l4.cpp)
         target_include_directories(TestEditPageL4 PRIVATE src tests)
@@ -1228,16 +1228,29 @@ if(BUILD_TESTS)
         endif()
         foreach(case
             pageReorder
+            pageReorderNavigation
             pageDelete
             pageInsertBlank
+            pageInsertBlankValidation
             pageInsertFromFile
             pageMerge
+            pageImportLayers
+            pageExternalPermissions
+            pageEncryptionPreserved
             pageExternalSourceRetry
             pageSplit
+            pageSplitPermissions
             pageSplitValidation
+            pageSplitRangeValidation
             pageRotate
             imageAddAndReplace
+            imageSharedResource
+            imagePlacementValidation
+            imagePixelEditValidation
             imageRotateAndCrop
+            imageRotationValidation
+            imageRotationTurns
+            imageRotationClip
             imageCropTransparency
             e1OriginalImmutable
             e11RandomUndoRedo)
