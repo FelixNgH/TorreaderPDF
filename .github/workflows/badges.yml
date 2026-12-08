@@ -1,0 +1,37 @@
+name: badges
+# Draws the download and release badges itself every 6 hours (shields.io is too slow for GitHub's image proxy).
+on:
+  schedule: [{ cron: "17 */6 * * *" }]
+  release: { types: [published] }
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  draw:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Count downloads and draw badges
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -e
+          total=$(gh api "repos/$REPO/releases" --paginate --jq '[.[].assets[].download_count] | add // 0' | awk '{s+=$1} END {print s+0}')
+          tag=$(gh api "repos/$REPO/releases/latest" --jq .tag_name 2>/dev/null || echo none)
+          fmt() { awk -v n="$1" 'BEGIN{ if(n>=1000000) printf "%.1fM",n/1e6; else if(n>=1000) printf "%.1fk",n/1e3; else print n }' | sed 's/\.0\([kM]\)/\1/'; }
+          badge() { # $1 label  $2 value  $3 colour  $4 file
+            lw=$(( ${#1} * 7 + 10 )); vw=$(( ${#2} * 7 + 10 )); w=$(( lw + vw ))
+            cat > "$4" <<SVG
+          <svg xmlns="http://www.w3.org/2000/svg" width="$w" height="20" role="img" aria-label="$1: $2"><title>$1: $2</title><linearGradient id="s" x2="0" y2="100%"><stop offset="0" stop-color="#bbb" stop-opacity=".1"/><stop offset="1" stop-opacity=".1"/></linearGradient><clipPath id="r"><rect width="$w" height="20" rx="3" fill="#fff"/></clipPath><g clip-path="url(#r)"><rect width="$lw" height="20" fill="#555"/><rect x="$lw" width="$vw" height="20" fill="$3"/><rect width="$w" height="20" fill="url(#s)"/></g><g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="11"><text x="$(( lw / 2 ))" y="14">$1</text><text x="$(( lw + vw / 2 ))" y="14">$2</text></g></svg>
+          SVG
+            sed -i 's/^          //' "$4"
+          }
+          mkdir out
+          badge downloads "$(fmt "$total")" "#4c1" out/downloads.svg
+          badge release "$tag" "#007ec6" out/release.svg
+          cd out
+          git init -q -b badges
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add . && git commit -qm "badges: $total downloads, $tag"
+          git push -qf "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" badges
