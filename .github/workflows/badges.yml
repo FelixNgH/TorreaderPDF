@@ -16,7 +16,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -e
-          total=$(gh api "repos/$REPO/releases" --paginate --jq '[.[].assets[] | select(.name | test("sha256|SHA256SUMS|\.sig$|\.asc$|\.txt$"; "i") | not) | .download_count] | add // 0' | awk '{s+=$1} END {print s+0}')
+          total=$(gh api "repos/$REPO/releases" --paginate --jq '[.[].assets[] | select(.name | test("sha256|SHA256SUMS|[.]sig$|[.]asc$|[.]txt$"; "i") | not) | .download_count] | add // 0' | awk '{s+=$1} END {print s+0}')
           tag=$(gh api "repos/$REPO/releases/latest" --jq .tag_name 2>/dev/null || echo none)
           fmt() { awk -v n="$1" 'BEGIN{ if(n>=1000000) printf "%.1fM",n/1e6; else if(n>=1000) printf "%.1fk",n/1e3; else print n }' | sed 's/\.0\([kM]\)/\1/'; }
           badge() { # $1 label  $2 value  $3 colour  $4 file
