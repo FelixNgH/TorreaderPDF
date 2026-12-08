@@ -10,6 +10,8 @@
 #include "PageCache.h"
 #include "PdfPageRenderGuard.h"
 #include "PdfiumLock.h"
+#include "StartupTiming.h"
+#include "StartupDispatchAudit.h"
 #include "DocTaskGate.h"
 #include "Bisect.h"
 #include "../annotations/AnnotationManager.h"
@@ -36,6 +38,26 @@
 #endif
 
 extern QMutex s_pdfiumMutex;
+
+RenderPageContent::RenderPageContent(QByteArray pdf):m_pdf(std::move(pdf)) { PdfDocument::libAddRef(); }
+std::shared_ptr<RenderPageContent> RenderPageContent::create(QByteArray pdf) {
+    return {new RenderPageContent(std::move(pdf)),[](RenderPageContent* content){
+        // Last ownership can leave a UI cache while a different PDFium task is
+        // busy. Resource destruction must not wait for that mutex on the UI.
+        (void)QtConcurrent::run([content]{delete content;});
+    }};
+}
+RenderPageContent::~RenderPageContent() {
+    { QMutexLocker lock(&s_pdfiumMutex);
+      if(m_page)FPDF_ClosePage(m_page);
+      if(m_document){formEnvForgetDocument(m_document);FPDF_CloseDocument(m_document);} }
+    PdfDocument::libRelease();
+}
+FPDF_PAGE RenderPageContent::page() {
+    if(!m_document)m_document=FPDF_LoadMemDocument64(m_pdf.constData(),m_pdf.size(),nullptr);
+    if(m_document && !m_page)m_page=FPDF_LoadPage(m_document,0);
+    return m_page;
+}
 
 // 0927 LƯỢT 8: trần chờ pool render. Đủ cho task cắt ở slice kế tiếp (slice =
 // 50 ms, xem ProgressivePauseCtx::sliceMsFromEnv) + thời gian trả pool handle.
@@ -340,6 +362,7 @@ PageRenderTask::PageRenderTask(PdfRenderer* renderer, PdfDocument* pdfDoc, Rende
                                std::shared_ptr<QAtomicInt> genRef)
     : m_renderer(renderer), m_pdfDoc(pdfDoc), m_req(req)
     , m_genRef(std::move(genRef))
+    , m_content(renderer->pageContent(req.pageIndex))
     // 🔴 0928 LƯỢT 22: token ĐĂNG KÝ LÚC SPAWN (ctor chạy trên luồng gọi, trước
     // pool->start) — task xếp hàng trong pool cũng hiện trong sổ beginClose.
     , m_task(m_pdfDoc ? m_pdfDoc->raw() : nullptr, "PageRenderTask")
@@ -351,6 +374,9 @@ PageRenderTask::PageRenderTask(PdfRenderer* renderer, PdfDocument* pdfDoc, Rende
 
 
 void PageRenderTask::run() {
+    PdfPageRenderGuard pageGuard(m_content?static_cast<const void*>(m_content.get()):m_pdfDoc?static_cast<const void*>(m_pdfDoc->raw()):nullptr,
+        m_req.pageIndex,[this]{return !m_genRef || m_genRef->loadRelaxed()!=m_req.generation;});
+    if(!pageGuard.held){emit finished(m_req.pageIndex,QImage());return;}
     // 0928 LƯỢT 14: acquirePage() mượn FPDF_PAGE của doc CHÍNH qua PageCache.
     // waitIdle() có trần (3 s) nên quá trần thì doc vẫn bị đóng ⇒ token này giữ
     // doc sống tới khi task thật sự xong, kể cả lúc đó. LƯỢT 22: token dời vào
@@ -381,7 +407,7 @@ void PageRenderTask::run() {
             emit finished(m_req.pageIndex, QImage()); return;
         }
 
-        FPDF_PAGE page = m_renderer->acquirePage(m_req.pageIndex);
+        FPDF_PAGE page = m_content?m_content->page():m_renderer->acquirePage(m_req.pageIndex);
         if (!page) { emit finished(m_req.pageIndex, QImage()); return; }
 
         OwnAnnotHideGuard _ah(page, m_req.hideOwnAnnots, true);
@@ -426,7 +452,7 @@ void PageRenderTask::run() {
         // deo khoi nhac do doc vao FPDF_ClosePage/FPDF_CloseDocument.
         // UX35-vang 01/11: env DAI HAN tu formEnvFor — chi cap doi trang quanh lan FFLDraw.
         {
-            FPDF_DOCUMENT _fd = m_pdfDoc ? m_pdfDoc->raw() : nullptr;
+            FPDF_DOCUMENT _fd = m_content?m_content->document():m_pdfDoc ? m_pdfDoc->raw() : nullptr;
             FormEnv* _form = _fd ? formEnvFor(_fd) : nullptr;
             if (_form && _form->form) {
                 _form->pageBegin(page);
@@ -438,7 +464,7 @@ void PageRenderTask::run() {
         int objCount = FPDFPage_CountObjects(page);
         emit pageObjectCount(m_req.pageIndex, objCount);
         // R1: cap doi acquirePage() — tra borrow (still inside s_pdfiumMutex).
-        m_renderer->releasePage(m_req.pageIndex);
+        if(!m_content)m_renderer->releasePage(m_req.pageIndex);
     }
 
     if (m_genRef->loadRelaxed() != m_req.generation) {
@@ -477,6 +503,7 @@ ProgressiveRenderTask::ProgressiveRenderTask(PdfRenderer* renderer, PdfDocument*
                                              QObject* receiver, std::shared_ptr<QAtomicInt> genRef)
     : m_renderer(renderer), m_pdfDoc(pdfDoc), m_req(req)
     , m_genRef(std::move(genRef))
+    , m_content(renderer->pageContent(req.pageIndex))
     // 🔴 0928 LƯỢT 22: token lúc SPAWN (xem PageRenderTask).
     , m_task(m_pdfDoc ? m_pdfDoc->raw() : nullptr, "ProgressiveRenderTask")
 {
@@ -502,6 +529,7 @@ ProgressiveRenderTask::~ProgressiveRenderTask() {
 }
 
 void ProgressiveRenderTask::run() {
+    if (m_req.pageIndex == 0) trstartup::mark("page-zero-render-run");
     // 0928 LƯỢT 14: xem PageRenderTask::run() — cùng lý do, và task này còn giữ
     // FPDF_PAGE riêng (m_fpdfPage) suốt nhiều lát progressive. LƯỢT 22: m_task.
     if (!m_genRef || m_genRef->loadRelaxed() != m_req.generation) {
@@ -535,9 +563,11 @@ void ProgressiveRenderTask::run() {
     }
 
     // Full-page and region renders share one PDFium render context per cached page.
-    PdfPageRenderGuard pageGuard(m_pdfDoc ? static_cast<const void*>(m_pdfDoc->raw()) : nullptr,
+    if (m_req.pageIndex == 0) trstartup::mark("page-zero-render-guard-begin");
+    PdfPageRenderGuard pageGuard(m_content?static_cast<const void*>(m_content.get()):m_pdfDoc ? static_cast<const void*>(m_pdfDoc->raw()) : nullptr,
                                  m_req.pageIndex, [this] { return !m_genRef || m_genRef->loadRelaxed() != m_req.generation; });
     if (!pageGuard.held) { emit finished(m_req.pageIndex, QImage()); return; }
+    if (m_req.pageIndex == 0) trstartup::mark("page-zero-render-guard-acquired");
     qDebug() << "[perf] progressive start page=" << m_req.pageIndex
              << "scale=" << m_req.scaleFactor
              << "fullQuality=" << m_req.fullQuality
@@ -641,7 +671,7 @@ void ProgressiveRenderTask::run() {
             }
         }
     }
-    if (m_renderer->pageAnnotDirty(m_req.pageIndex)) {
+    if (m_content || m_renderer->pageAnnotDirty(m_req.pageIndex)) {
         m_poolHandle = nullptr;
     } else if (m_pdfDoc && PageCache::loadMs(m_pdfDoc->raw(), m_req.pageIndex) >= PageCache::kSlowLoadMs) {
         // 1027 (6.5/1.6): moi lenh PDFium deu giu khoa chung nen handle pool KHONG chay song song voi ai;
@@ -986,6 +1016,7 @@ void ProgressiveRenderTask::run() {
         qDebug() << "[perf] render done page=" << m_req.pageIndex
                  << "ms=" << renderTimer.elapsed()
                  << "thread=" << QThread::currentThreadId();
+        if (m_req.pageIndex == 0) trstartup::mark("page-zero-render-finished");
         emit finished(m_req.pageIndex, std::move(m_image));
         return;
     }
@@ -1018,7 +1049,7 @@ void ProgressiveRenderTask::run() {
             emit finished(m_req.pageIndex, QImage()); return;
         }
 
-        m_fpdfPage = m_renderer->acquirePage(m_req.pageIndex);
+        m_fpdfPage = m_content?m_content->page():m_renderer->acquirePage(m_req.pageIndex);
         if (!m_fpdfPage) { emit finished(m_req.pageIndex, QImage()); return; }
         annotGen0 = PageCache::annotGeneration(annotDoc, m_req.pageIndex);  // moc the he DUOI KHOA
 
@@ -1216,8 +1247,8 @@ void ProgressiveRenderTask::run() {
                                        "ProgressiveRenderTask::run[PageCache]");
             FPDF_RenderPage_Close(m_fpdfPage);
             if (m_renderStatus == FPDF_RENDER_DONE)
-                drawFormWidgets(m_pdfDoc ? m_pdfDoc->raw() : nullptr, m_fpdfPage, m_bmp,
-                                m_bmpW, m_bmpH, m_req.renderAnnotations, m_req.pageIndex);
+                drawFormWidgets(m_content?m_content->document():m_pdfDoc ? m_pdfDoc->raw() : nullptr, m_fpdfPage, m_bmp,
+                                m_bmpW, m_bmpH, m_req.renderAnnotations, m_content?0:m_req.pageIndex);
         }
         if (m_bmp) { FPDFBitmap_Destroy(m_bmp); m_bmp = nullptr; }
 
@@ -1230,7 +1261,7 @@ void ProgressiveRenderTask::run() {
         }
         // R1: cap doi acquirePage() — moi duong thoat sau acquire deu qua block nay
         // (ke ca genMismatchMid -> break). Tra borrow khi xong (con giu s_pdfiumMutex).
-        m_renderer->releasePage(m_req.pageIndex);
+        if(!m_content)m_renderer->releasePage(m_req.pageIndex);
     }
 
     cpuAcc.snap();
@@ -1265,6 +1296,7 @@ void ProgressiveRenderTask::run() {
     qDebug() << "[perf] render done page=" << m_req.pageIndex
              << "ms=" << renderTimer.elapsed()
              << "thread=" << QThread::currentThreadId();
+    if (m_req.pageIndex == 0) trstartup::mark("page-zero-render-finished");
     emit finished(m_req.pageIndex, std::move(m_image));
 }
 
@@ -1279,6 +1311,7 @@ RegionRenderTask::RegionRenderTask(PdfRenderer* renderer, PdfDocument* pdfDoc,
     : m_renderer(renderer), m_pdfDoc(pdfDoc)
     , m_pageIndex(pageIndex), m_scale(scale), m_regionPx(regionPx)
     , m_genRef(std::move(genRef))
+    , m_content(renderer->pageContent(pageIndex))
     , m_reqGen(m_genRef ? m_genRef->loadRelaxed() : 0)
     , m_renderAnnotations(renderAnnotations)
     , m_hideOwnAnnots(hideOwnAnnots)
@@ -1322,7 +1355,7 @@ void RegionRenderTask::run() {
     }
     if (m_genRef->loadRelaxed() != m_reqGen) { emit finished(m_pageIndex, m_scale, m_regionPx, QImage()); return; }
 
-    PdfPageRenderGuard _pageGuard(m_pdfDoc ? static_cast<const void*>(m_pdfDoc->raw()) : nullptr,
+    PdfPageRenderGuard _pageGuard(m_content?static_cast<const void*>(m_content.get()):m_pdfDoc ? static_cast<const void*>(m_pdfDoc->raw()) : nullptr,
                                   m_pageIndex, [this] { return !m_genRef || m_genRef->loadRelaxed() != m_reqGen; });
     if (!_pageGuard.held) { emit finished(m_pageIndex, m_scale, m_regionPx, QImage()); return; }
 
@@ -1350,7 +1383,7 @@ void RegionRenderTask::run() {
                 emit finished(m_pageIndex, m_scale, m_regionPx, QImage()); return;
             }
             QElapsedTimer lpT; lpT.start();
-            m_fpdfPage = m_renderer->acquirePage(m_pageIndex);
+            m_fpdfPage = m_content?m_content->page():m_renderer->acquirePage(m_pageIndex);
             const qint64 lpMs = lpT.elapsed();
             if (lpMs >= 300)
                 qDebug().noquote() << "[lat] LOADPAGE region page=" << m_pageIndex << "ms=" << lpMs;
@@ -1364,7 +1397,7 @@ void RegionRenderTask::run() {
             TimedMutexLocker lock(s_pdfiumMutex, "RegionRenderTask::Start");
             if (m_genRef->loadRelaxed() != m_reqGen) {
                 // Trả borrow trước khi bỏ lượt (R1: cấp đôi acquire/release).
-                m_renderer->releasePage(m_pageIndex);
+                if(!m_content)m_renderer->releasePage(m_pageIndex);
                 m_fpdfPage = nullptr;
                 emit finished(m_pageIndex, m_scale, m_regionPx, QImage()); return;
             }
@@ -1446,13 +1479,13 @@ void RegionRenderTask::run() {
                                            "RegionRenderTask::run[PageCache]");
                 FPDF_RenderPage_Close(m_fpdfPage);
                 if (m_renderStatus == FPDF_RENDER_DONE)
-                    drawFormWidgets(m_pdfDoc ? m_pdfDoc->raw() : nullptr, m_fpdfPage, m_bmp,
+                    drawFormWidgets(m_content?m_content->document():m_pdfDoc ? m_pdfDoc->raw() : nullptr, m_fpdfPage, m_bmp,
                                     fullWi, fullHi,
-                                    m_renderAnnotations, m_pageIndex, -m_regionPx.x(), -m_regionPx.y());
+                                    m_renderAnnotations, m_content?0:m_pageIndex, -m_regionPx.x(), -m_regionPx.y());
             }
             if (m_bmp) { FPDFBitmap_Destroy(m_bmp); m_bmp = nullptr; }
             // R1: cap doi acquirePage() — moi duong thoat sau acquire deu qua block nay.
-            m_renderer->releasePage(m_pageIndex);
+            if(!m_content)m_renderer->releasePage(m_pageIndex);
         }
 
         if (m_renderStatus == FPDF_RENDER_FAILED) {
@@ -1488,6 +1521,7 @@ TileBatchRenderTask::TileBatchRenderTask(PdfRenderer* renderer, PdfDocument* pdf
     , m_pageIndex(pageIndex), m_scale(scale)
     , m_tiles(std::move(tiles))
     , m_genRef(std::move(genRef))
+    , m_content(renderer->pageContent(pageIndex))
     , m_reqGen(m_genRef ? m_genRef->loadRelaxed() : 0)
     , m_renderAnnotations(renderAnnotations)
     , m_hideOwnAnnots(hideOwnAnnots)
@@ -1498,6 +1532,9 @@ TileBatchRenderTask::TileBatchRenderTask(PdfRenderer* renderer, PdfDocument* pdf
 }
 
 void TileBatchRenderTask::run() {
+    PdfPageRenderGuard pageGuard(m_content?static_cast<const void*>(m_content.get()):m_pdfDoc?static_cast<const void*>(m_pdfDoc->raw()):nullptr,
+        m_pageIndex,[this]{return !m_genRef || m_genRef->loadRelaxed()!=m_reqGen;});
+    if(!pageGuard.held){emit tileDone(m_pageIndex,m_scale,0,0,QImage());return;}
     if (!m_genRef || m_genRef->loadRelaxed() != m_reqGen) {
         emit tileDone(m_pageIndex, m_scale, 0, 0, QImage()); return;
     }
@@ -1511,7 +1548,7 @@ void TileBatchRenderTask::run() {
             emit tileDone(m_pageIndex, m_scale, 0, 0, QImage()); return;
         }
 
-        FPDF_PAGE page = m_renderer->acquirePage(m_pageIndex);
+        FPDF_PAGE page = m_content?m_content->page():m_renderer->acquirePage(m_pageIndex);
         if (!page) {
             emit tileDone(m_pageIndex, m_scale, 0, 0, QImage()); return;
         }
@@ -1533,7 +1570,7 @@ void TileBatchRenderTask::run() {
         // FormEnv (RAII, `ffi` o HAM) ⇒ còn sống tới hết handle + luôn OnBeforeClosePage.
         // UX35-vang 01/11: env DAI HAN tu formEnvFor — EXIT chi khi dong tai lieu;
         // chi cap doi OnAfterLoad/OnBeforeClose quanh vong ve tile.
-        FPDF_DOCUMENT _fd = m_pdfDoc ? m_pdfDoc->raw() : nullptr;
+        FPDF_DOCUMENT _fd = m_content?m_content->document():m_pdfDoc ? m_pdfDoc->raw() : nullptr;
         FormEnv* _form = _fd ? formEnvFor(_fd) : nullptr;
         if (_form) _form->pageBegin(page);
 
@@ -1541,7 +1578,7 @@ void TileBatchRenderTask::run() {
             if (m_genRef->loadRelaxed() != m_reqGen) {
                 if (_form) _form->pageEnd();
                 // R1: cap doi acquirePage() — huy giua chung van phai tra borrow.
-                m_renderer->releasePage(m_pageIndex);
+                if(!m_content)m_renderer->releasePage(m_pageIndex);
                 return;
             }
 
@@ -1572,7 +1609,7 @@ void TileBatchRenderTask::run() {
 
         if (_form) _form->pageEnd();
         // R1: cap doi acquirePage() — tra borrow khi ve xong toan bo tile.
-        m_renderer->releasePage(m_pageIndex);
+        if(!m_content)m_renderer->releasePage(m_pageIndex);
     }
 }
 
@@ -1687,11 +1724,13 @@ PdfRenderer::PdfRenderer(QObject* parent)
     // zoom gan ⇒ 3 luong render + vector + thumbnail xep day 4 nhan ⇒ paint cua UI bi doi 0,6-1,4 s
     // (treo, do bang SendMessageTimeout). Giao dien phai luon duoc chay truoc; render van dung het nhan
     // ranh khi UI nghi.
-    // DB-ZOOMNET2: do A/B tren T4 (db_150c192 x3) — Idle + 2 luong render la to hop duy nhat cho 0 treo UI.
+    // DB-ZOOMNET2: historic T4 A/B (db_150c192 x3) used Idle + 2 workers for UI headroom.
     if (cpus <= 4) m_mainPool.setMaxThreadCount(2);   // shortcut: nguong 4 nhan theo T4; may it nhan hon van 2, nhieu nhan giu cu
     QThreadPool::globalInstance()->setThreadPriority(QThread::IdlePriority);
     m_thumbPool.setThreadPriority(QThread::IdlePriority);
-    m_mainPool.setThreadPriority(QThread::IdlePriority);
+    // Raster admission at Idle can leave the first page ready but unscheduled
+    // for seconds. Low preserves GUI headroom and the existing worker limits.
+    m_mainPool.setThreadPriority(QThread::LowPriority);
     auto* idle = &m_pageCacheIdle;
     idle->setSingleShot(true);
     idle->setInterval(250);
@@ -1752,12 +1791,24 @@ PdfRenderer::~PdfRenderer() {
 void PdfRenderer::shutdownHeavy() {
     if (m_heavyShutdown) return;
     m_heavyShutdown = true;
+    m_closing.store(true, std::memory_order_release);
     cancelPending();                            // ①
-    waitIdle(kPoolWaitMs);                      // ②
+    if (!waitIdle(kPoolWaitMs)) {               // ②
+        // Final ownership teardown must join BEFORE closing borrowed documents
+        // or destroying renderer members. QThreadPool's member destructor would
+        // otherwise join only after those resources have already been freed.
+        // The close-tab path runs this on its background close job; waitIdle()
+        // itself retains its bounded UI contract.
+        PdfCloseTrace::note("WAIT-POOL-FINAL", QStringLiteral("join before renderer resources are released"));
+        m_mainPool.waitForDone();
+        m_thumbPool.waitForDone();
+        PdfCloseTrace::note("WAIT-POOL-FINAL-DONE", QStringLiteral("main+thumb workers finished"));
+    }
     closeHandlePool();                          // ③
     // Lưới an toàn: slot nào lúc `closeHandlePool` còn `inUse` thì handle được giữ ở
     // `m_orphanPoolDocs` (KHÔNG quăng bỏ như bản lượt 2 — bỏ rơi thì 12 doc sống mãi
-    // trên buffer đã unmap). Chỉ còn đường này nếu `waitIdle` hết giờ.
+    // trên buffer đã unmap). Các worker của renderer đã join ở trên; pool thumbnail
+    // bên ngoài cũng được closeJob dừng trước khi gọi shutdownHeavy().
     if (!m_orphanPoolDocs.isEmpty()) {
         BoundedPdfiumLock plock(__FILE__, __LINE__);
         while (!m_orphanPoolDocs.isEmpty()) {
@@ -1790,6 +1841,7 @@ void PdfRenderer::setDocument(PdfDocument* doc) {
     cancelPending();
     waitIdle(kPoolWaitMs);
     closeHandlePool();
+    if(m_doc!=doc){m_pageContents.clear();m_contentChangedPages.clear();m_contentRenderPages.clear();}
     m_doc = doc;
     {   // 1027: cong cho-khung-dau chi bat voi tai lieu lon
         qint64 bytes = 0;
@@ -2182,9 +2234,19 @@ static qint64 pendingCacheKey(int pageIndex, bool fullQuality) {
 
 void PdfRenderer::requestPage(int pageIndex, double scale) {
     if (!m_doc || !m_doc->isOpen()) return;
+    const auto content=pageContent(pageIndex);
 
     // These callers display pages; thumbnails use ThumbnailRenderPool, not display zoom.
     scale = qMax(scale, 0.3);
+    // Single and Continuous share the heavy-page resolution cap. A Single
+    // request must supply its current display scale instead of inheriting the
+    // zoom from the last time the hidden Continuous view was configured.
+    setContinuousDisplayScale(scale);
+    const auto pageSize = m_doc->pageSize(pageIndex);
+    const double requiredLong = fullQCapPx(pageIndex, qMax(pageSize.width(), pageSize.height()));
+    const auto sufficient = [requiredLong](const QImage& image) {
+        return !image.isNull() && qMax(image.width(), image.height()) >= requiredLong * 0.9;
+    };
     bool isThumb      = (scale <= 0.25);
     bool fullQuality  = !isThumb;
     const bool suppressFull = fullQuality && m_suppressedFullQuality.contains(pageIndex);
@@ -2192,6 +2254,8 @@ void PdfRenderer::requestPage(int pageIndex, double scale) {
     qint64 pendKey    = pendingCacheKey(pageIndex, fullQuality);
 
     // Only full-quality images go into m_cache
+    if (fullQuality && m_cache.contains(pageIndex) && !sufficient(m_cache[pageIndex]))
+        releasePageImage(pageIndex);
     if (fullQuality && m_cache.contains(pageIndex)) {
         qDebug() << "[perf] cache hit page=" << pageIndex << "thread=" << QThread::currentThreadId();
         emit pageReady(pageIndex, m_cache[pageIndex]);
@@ -2199,7 +2263,7 @@ void PdfRenderer::requestPage(int pageIndex, double scale) {
     }
 
     // Check persistent disk cache (only for full-quality)
-    if (fullQuality && m_tileCache && m_tileCache->isOpen() && !m_skipDiskRead) {
+    if (fullQuality && m_tileCache && m_tileCache->isOpen() && !m_skipDiskRead && !m_contentChangedPages.contains(pageIndex)) {
         if (m_tileCache->hasPage(pageIndex, CacheZoom::Full)) {
             // Giai ma PNG ~4000 px (200-450 ms) KHONG chay tren luong UI (UX_THAT r6: doi Fast<->Quality dung 257 ms).
             // Anh den qua pageReady khi giai ma xong; entry hong/null => ve lai nhu MISS (m_skipDiskRead).
@@ -2208,13 +2272,13 @@ void PdfRenderer::requestPage(int pageIndex, double scale) {
             auto tc = m_tileCache;
             PdfDocument* const docAtStart = m_doc;
             auto* w = new QFutureWatcher<QImage>(this);
-            connect(w, &QFutureWatcher<QImage>::finished, this, [this, w, tc, docAtStart, pageIndex, scale] {
+            connect(w, &QFutureWatcher<QImage>::finished, this, [this, w, tc, docAtStart, pageIndex, scale, sufficient] {
                 QImage cached = w->result();
                 w->deleteLater();
                 m_diskDecodePendingSingle.remove(pageIndex);
-                if (m_doc != docAtStart || m_tileCache != tc) return;   // tai lieu / kho cache da doi
-                if (m_cache.contains(pageIndex)) { emit pageReady(pageIndex, m_cache[pageIndex]); return; }
-                if (!cached.isNull()) {
+                if (m_doc != docAtStart || m_tileCache != tc || m_contentChangedPages.contains(pageIndex)) return;
+                if (m_cache.contains(pageIndex) && sufficient(m_cache[pageIndex])) { emit pageReady(pageIndex, m_cache[pageIndex]); return; }
+                if (sufficient(cached)) {
                     qDebug() << "[perf] cache hit page=" << pageIndex << "source=disk(async)";
                     cacheInsert(pageIndex, cached);
                     qDebug() << "[perf] cache add page=" << pageIndex
@@ -2278,7 +2342,8 @@ void PdfRenderer::requestPage(int pageIndex, double scale) {
         auto* ptask = new ProgressiveRenderTask(this, m_doc, req, this,
                                                  genRef);
         connect(ptask, &ProgressiveRenderTask::finished, this,
-                [this, pageIndex, fullQuality, gen](int idx, QImage img) {
+                [this, pageIndex, fullQuality, gen, content](int idx, QImage img) {
+            if(gen!=m_fullRenderGen->loadRelaxed() || pageContent(pageIndex)!=content)return;
             qint64 finishedKey = pendingCacheKey(idx, fullQuality);
             m_pendingRequests.remove(finishedKey);
             if (fullQuality) {
@@ -2302,7 +2367,7 @@ void PdfRenderer::requestPage(int pageIndex, double scale) {
                              << "pages(tab)=" << m_cache.size();
                 }
                 evictCache();
-                if (fullQuality && !m_closing.load() && m_tileCache && m_tileCache->isOpen() && !m_writingCache.contains(pageIndex)) {
+                if (fullQuality && !m_contentChangedPages.contains(pageIndex) && !m_closing.load() && m_tileCache && m_tileCache->isOpen() && !m_writingCache.contains(pageIndex)) {
                     m_writingCache.insert(pageIndex);
                     QImage cacheImg = img;
                     auto* watcher = new QFutureWatcher<void>(this);
@@ -2325,7 +2390,8 @@ void PdfRenderer::requestPage(int pageIndex, double scale) {
         connect(ptask, &ProgressiveRenderTask::pageObjectCount, this, &PdfRenderer::setPageObjectCount);
         connect(ptask, &ProgressiveRenderTask::pageObjectCount, this, &PdfRenderer::objectCountReady);
         connect(ptask, &ProgressiveRenderTask::pagePartial, this,
-                [this](int idx, double sc, QImage img) {
+                [this,genRef,gen,content](int idx, double sc, QImage img) {
+            if(genRef->loadRelaxed()!=gen || pageContent(idx)!=content)return;
             emit pagePartial(idx, sc, img);
         });
         if (isThumb)
@@ -2339,7 +2405,8 @@ void PdfRenderer::requestPage(int pageIndex, double scale) {
     // (lockhold 58,7s). Chuyển hẳn sang đường progressive — ProgressiveRenderTask nhả khoá
     // giữa các lát (sliceMs) và vẫn phát finished đầy đủ (không mất tín hiệu render xong).
     const bool heavyPage = isHeavyPage(pageIndex);
-    auto onFinished = [this, pageIndex, fullQuality, gen](int idx, QImage img) {
+    auto onFinished = [this, pageIndex, fullQuality, gen, genRef, content](int idx, QImage img) {
+        if(genRef->loadRelaxed()!=gen || pageContent(pageIndex)!=content)return;
         qint64 finishedKey = pendingCacheKey(idx, fullQuality);
         m_pendingRequests.remove(finishedKey);
         if (fullQuality) {
@@ -2364,7 +2431,7 @@ void PdfRenderer::requestPage(int pageIndex, double scale) {
             }
             evictCache();
 
-            if (fullQuality && !m_closing.load() && m_tileCache && m_tileCache->isOpen() && !m_writingCache.contains(pageIndex)) {
+            if (fullQuality && !m_contentChangedPages.contains(pageIndex) && !m_closing.load() && m_tileCache && m_tileCache->isOpen() && !m_writingCache.contains(pageIndex)) {
                 m_writingCache.insert(pageIndex);
                 QImage cacheImg = img;
                 auto* watcher = new QFutureWatcher<void>(this);
@@ -2393,7 +2460,8 @@ void PdfRenderer::requestPage(int pageIndex, double scale) {
         connect(ptask, &ProgressiveRenderTask::pageObjectCount, this, &PdfRenderer::setPageObjectCount);
         connect(ptask, &ProgressiveRenderTask::pageObjectCount, this, &PdfRenderer::objectCountReady);
         connect(ptask, &ProgressiveRenderTask::pagePartial, this,
-                [this](int idx, double sc, QImage img) {
+                [this,genRef,gen,content](int idx, double sc, QImage img) {
+            if(genRef->loadRelaxed()!=gen || pageContent(idx)!=content)return;
             emit pagePartial(idx, sc, img);
         });
         if (isThumb)
@@ -2485,7 +2553,7 @@ bool PdfRenderer::requestFromCacheOnly(int pageIndex, double scale) {
         emit pageReady(pageIndex, m_cache[pageIndex]);
         return true;
     }
-    if (m_tileCache && m_tileCache->isOpen() && m_tileCache->hasPage(pageIndex, CacheZoom::Full)) {
+    if (!m_skipDiskRead && !m_contentChangedPages.contains(pageIndex) && m_tileCache && m_tileCache->isOpen() && m_tileCache->hasPage(pageIndex, CacheZoom::Full)) {
         // UX32-01: giai ma PNG ~3-4 Kpx tren luong UI = 185-226 ms (Sol32: QMenu "Go to page"). Doc dia o luong nen,
         // tra "hit" ngay (khong dat settle timer); anh den qua pageReady. shortcut: anh den tre ~0,2 s sau placeholder.
         if (m_diskDecodePending.contains(pageIndex)) return true;
@@ -2497,7 +2565,7 @@ bool PdfRenderer::requestFromCacheOnly(int pageIndex, double scale) {
             QImage cached = w->result();
             w->deleteLater();
             m_diskDecodePending.remove(pageIndex);
-            if (m_doc != docAtStart || m_tileCache != tc || m_cache.contains(pageIndex)) return;
+            if (m_doc != docAtStart || m_tileCache != tc || m_cache.contains(pageIndex) || m_contentChangedPages.contains(pageIndex)) return;
             if (cached.isNull()) { requestPage(pageIndex, qMax(scale, 0.3)); return; }   // entry hong: ve lai (>0.25: khong phai thumbnail)
             qDebug() << "[perf] cache-only hit disk(async) page=" << pageIndex;
             cacheInsert(pageIndex, cached);
@@ -2536,7 +2604,7 @@ bool PdfRenderer::requestFromCacheOnlyForContinuous(int pageIndex, double scale)
 
     // Disk cache — also zoom-independent (all CacheZoom::Full entries
     // are at kFullRenderMaxPx resolution).
-    if (m_tileCache && m_tileCache->isOpen()
+    if (!m_skipDiskRead && !m_contentChangedPages.contains(pageIndex) && m_tileCache && m_tileCache->isOpen()
         && m_tileCache->hasPage(pageIndex, CacheZoom::Full))
     {
         // Giai ma PNG ~4000 px mat 200-450 ms: KHONG chay tren luong UI (UX_THAT M10 r4: 12 lan dung 420-460 ms moi lan
@@ -2557,7 +2625,7 @@ bool PdfRenderer::requestFromCacheOnlyForContinuous(int pageIndex, double scale)
             QImage cached = w->result();
             w->deleteLater();
             m_diskDecodePending.remove(pageIndex);
-            if (m_doc != docAtStart || m_tileCache != tc) return;   // tai lieu / kho cache da doi trong luc giai ma
+            if (m_doc != docAtStart || m_tileCache != tc || m_contentChangedPages.contains(pageIndex)) return;
             if (m_cache.contains(pageIndex)) return;                // trang da dung xong tu duong khac (da phat anh)
             const int cachedLong = cached.isNull() ? 0 : qMax(cached.width(), cached.height());
             if (cached.isNull() || cachedLong < acceptMin) {
@@ -2586,6 +2654,8 @@ bool PdfRenderer::requestFromCacheOnlyForContinuous(int pageIndex, double scale)
 
 void PdfRenderer::requestPageForContinuous(int pageIndex, double scale, int priority)
 {
+    const auto requestContext = trstartup::dispatch::capture(this, m_doc, nullptr, pageIndex, -1, nullptr);
+    trstartup::dispatch::Scope requestTiming("renderer-cont-request", requestContext);
     if (!m_doc || !m_doc->isOpen()) {
         qDebug() << "[perf] cont SKIP page=" << pageIndex << "reason=noDoc";
         return;
@@ -2664,9 +2734,24 @@ void PdfRenderer::requestPageForContinuous(int pageIndex, double scale, int prio
     bool renderAnnots = m_pageAnnotRender.value(pageIndex, true);
     bool hideOwn = renderAnnots && pageAnnotOverlayOf(pageIndex);
     RenderRequest req{pageIndex, renderedScale, renderAnnots, true, gen, hideOwn, m_continuousUseZoomScale};
+    const auto content=pageContent(pageIndex);
 
     auto* ptask = new ProgressiveRenderTask(this, m_doc, req, this,
                                              pageGen);
+    const auto callbackContext = trstartup::dispatch::capture(this, m_doc, ptask, pageIndex, gen, pageGen.get());
+    if (trstartup::enabled()) {
+        // Direct observation runs at signal emission, before the normal queued
+        // GUI callbacks. It touches only captured numeric identities, not `this`.
+        connect(ptask, &ProgressiveRenderTask::finished, this, [callbackContext](int, QImage) {
+            trstartup::dispatch::mark("renderer-cont-finished-signal", "signal", callbackContext);
+        }, Qt::DirectConnection);
+        connect(ptask, &ProgressiveRenderTask::pagePartial, this, [callbackContext](int, double, QImage) {
+            trstartup::dispatch::mark("renderer-cont-partial-signal", "signal", callbackContext);
+        }, Qt::DirectConnection);
+        connect(ptask, &QObject::destroyed, this, [callbackContext] {
+            trstartup::dispatch::mark("renderer-cont-destroyed-signal", "signal", callbackContext);
+        }, Qt::DirectConnection);
+    }
 
     // 🔴🔴 THIEU DAY 2026-09-01 — GOC CUA "Continuous khong hien comment cua phan mem khac".
     // MOI nhanh render khac (1234 · 1301 · 1318 · 1701 · 1722) deu noi `pageObjectCount`,
@@ -2681,7 +2766,13 @@ void PdfRenderer::requestPageForContinuous(int pageIndex, double scale, int prio
     // Release admission on destruction, including QRunnables deleted by clear()
     // before run(). Always queue this: clear() may delete a task on the GUI thread
     // while cancelPending() is still invalidating the old page generations.
-    connect(ptask, &QObject::destroyed, this, [this, pageIndex, pageGen] {
+    connect(ptask, &QObject::destroyed, this, [this, pageIndex, pageGen, callbackContext] {
+        trstartup::dispatch::Scope timing("renderer-cont-destroyed", callbackContext);
+        if (pageIndex == 0 && trstartup::enabled()) {
+            trstartup::mark("page-zero-render-task-destroyed");
+            qDebug() << "[startup-render] destroyed generation=" << pageGen->loadRelaxed()
+                     << "closing=" << m_closing.load();
+        }
         m_continuousRunning.fetch_sub(1);
         if (m_contPageGen.contains(pageIndex) && m_contPageGen[pageIndex] == pageGen)
             m_contPageGen.remove(pageIndex);
@@ -2696,16 +2787,23 @@ void PdfRenderer::requestPageForContinuous(int pageIndex, double scale, int prio
             qDebug() << "[perf] cont DEQUEUE page=" << nx.page
                      << "prio=" << nx.priority << "con lai=" << m_continuousQueue.size();
             const int queueGen = m_continuousGen->loadRelaxed();
-            if (!m_closing.load())
-                QMetaObject::invokeMethod(this, [this, nx, queueGen] {
+            if (!m_closing.load()) {
+                const auto dequeueContext = trstartup::dispatch::capture(this, m_doc, nullptr,
+                    nx.page, queueGen, m_continuousGen.get());
+                trstartup::dispatch::mark("renderer-cont-dequeue", "enqueue", dequeueContext);
+                QMetaObject::invokeMethod(this, [this, nx, queueGen, dequeueContext] {
+                    trstartup::dispatch::Scope timing("renderer-cont-dequeue", dequeueContext);
                     if (!m_closing.load() && queueGen == m_continuousGen->loadRelaxed())
                         requestPageForContinuous(nx.page, nx.scale, nx.priority);
                 }, Qt::QueuedConnection);
+            }
         }
     }, Qt::QueuedConnection);
 
     connect(ptask, &ProgressiveRenderTask::finished, this,
-            [this, pageIndex, renderedScale, gen, pageGen, scale, renderAnnots, hideOwn](int idx, QImage img) {
+            [this, pageIndex, renderedScale, gen, pageGen, scale, renderAnnots, hideOwn, content, callbackContext](int idx, QImage img) {
+        trstartup::dispatch::Scope timing("renderer-cont-finished", callbackContext);
+        if(pageContent(pageIndex)!=content)return;
         if (m_contPageGen.value(pageIndex) == pageGen)
             m_contPageGen.remove(pageIndex);
         if (img.isNull()) {
@@ -2730,10 +2828,15 @@ void PdfRenderer::requestPageForContinuous(int pageIndex, double scale, int prio
                 m_contNullRetry[idx] = nRetry + 1;
                 qDebug() << "[perf] cont anh RONG page=" << idx
                          << "— dat lai lan" << (nRetry + 1) << "/" << kContNullRetryMax;
-                if (!m_closing.load())   // L22b: như trên — không post khi đang đóng tab
-                    QMetaObject::invokeMethod(this, [this, idx, scale]{
+                if (!m_closing.load()) {  // L22b: như trên — không post khi đang đóng tab
+                    const auto retryContext = trstartup::dispatch::capture(this, m_doc, nullptr,
+                        idx, gen, pageGen.get());
+                    trstartup::dispatch::mark("renderer-cont-retry", "enqueue", retryContext);
+                    QMetaObject::invokeMethod(this, [this, idx, scale, retryContext]{
+                        trstartup::dispatch::Scope timing("renderer-cont-retry", retryContext);
                         requestPageForContinuous(idx, scale);
                     }, Qt::QueuedConnection);
+                }
             } else {
                 qDebug() << "[perf] cont drop page=" << idx << "reason=nullResult (het luot thu lai)";
             }
@@ -2757,9 +2860,12 @@ void PdfRenderer::requestPageForContinuous(int pageIndex, double scale, int prio
             if (!img.isNull() && !m_cache.contains(pageIndex)) {
                 m_cacheBytes += static_cast<qint64>(img.sizeInBytes());
                 s_globalCacheBytes.fetch_add(static_cast<qint64>(img.sizeInBytes()));
+                trstartup::dispatch::mark("renderer-cont-cache-insert", "begin", callbackContext);
                 m_cache.insert(pageIndex, img);
+                trstartup::dispatch::mark("renderer-cont-cache-insert", "end", callbackContext);
                 qDebug() << "[perf] cont genStale — GIU vao bo dem page=" << idx
                          << "imgW=" << img.width();
+                trstartup::dispatch::Scope evictTiming("renderer-cont-evict", callbackContext);
                 evictCache();
             } else {
                 qDebug() << "[perf] cont drop page=" << idx << "reason=genStale";
@@ -2768,10 +2874,13 @@ void PdfRenderer::requestPageForContinuous(int pageIndex, double scale, int prio
             // 🔴 LƯỢT 31b: THAY ảnh cũ bằng ảnh vừa vẽ (cacheInsert tự trừ size cũ). Bản cũ
             // `if (!contains)` giữ ảnh tạm 357px từ lần mở lại ⇒ hit mem kế tiếp phát lại
             // ảnh mờ đè lên ảnh net vừa về.
+            trstartup::dispatch::mark("renderer-cont-cache-insert", "begin", callbackContext);
             cacheInsert(pageIndex, img);
+            trstartup::dispatch::mark("renderer-cont-cache-insert", "end", callbackContext);
             qDebug() << "[perf] cache add page=" << pageIndex
                      << "global=" << (s_globalCacheBytes.load() / 1048576) << "MB"
                      << "pages(tab)=" << m_cache.size();
+            trstartup::dispatch::Scope evictTiming("renderer-cont-evict", callbackContext);
             evictCache();
         }
 
@@ -2783,18 +2892,21 @@ void PdfRenderer::requestPageForContinuous(int pageIndex, double scale, int prio
         // chuyen sang siet theo DPI thi o 75 DPI trang A0 chi 2480px => chot NAY CHAN SACH
         // viec ghi dem, moi lan mo lai phai render lai tu dau. Phai so voi KY VONG theo DPI.
         const int outLong = qMax(img.width(), img.height());
+        trstartup::dispatch::mark("renderer-cont-page-size", "begin", callbackContext);
         const QSizeF fullSz = m_doc ? m_doc->pageSize(pageIndex) : QSizeF();
+        trstartup::dispatch::mark("renderer-cont-page-size", "end", callbackContext);
         // O Full chi nhan anh DAY DU theo tran cua chinh trang nay (fullQCapPx).
         const bool fullQualityImg = outLong >= int(fullQCapPx(pageIndex, qMax(fullSz.width(), fullSz.height())) * 0.9);
         if (!fullQualityImg)
             qDebug() << "[cache] KHONG ghi dia page=" << pageIndex
                      << "canhDai=" << outLong << "(chua du chat luong day du)";
-        if (fullQualityImg && !m_closing.load() && m_tileCache && m_tileCache->isOpen() && !m_writingCache.contains(pageIndex)) {
+        if (fullQualityImg && !m_contentChangedPages.contains(pageIndex) && !m_closing.load() && m_tileCache && m_tileCache->isOpen() && !m_writingCache.contains(pageIndex)) {
             m_writingCache.insert(pageIndex);
             QImage cacheImg = img;
             auto* watcher = new QFutureWatcher<void>(this);
             connect(watcher, &QFutureWatcher<void>::finished, this,
-                    [this, watcher, pageIndex]() {
+                    [this, watcher, pageIndex, callbackContext]() {
+                trstartup::dispatch::Scope timing("renderer-cont-cache-write-finished", callbackContext);
                 m_writingCache.remove(pageIndex);
                 watcher->deleteLater();
             });
@@ -2811,18 +2923,37 @@ void PdfRenderer::requestPageForContinuous(int pageIndex, double scale, int prio
         const double doneLong = qMax(fullSz.width(), fullSz.height());
         const double doneScale = doneLong > 0 ? double(outLong) / doneLong : renderedScale;
         noteFirstFrame();
+        trstartup::dispatch::Scope publishTiming("renderer-cont-publish", callbackContext);
         emit continuousPageReady(idx, img, doneScale);
     });
 
     connect(ptask, &ProgressiveRenderTask::pagePartial, this,
-            [this](int idx, double sc, QImage img) {
+            [this,pageGen,gen,content,callbackContext](int idx, double sc, QImage img) {
+        trstartup::dispatch::Scope timing("renderer-cont-partial", callbackContext);
+        if(pageGen->loadRelaxed()!=gen || pageContent(idx)!=content)return;
         emit pagePartial(idx, sc, img);
     });
 
     qDebug() << "[perf] cont render start page=" << pageIndex
              << "renderScale=" << renderedScale << "zoom=" << scale
              << (m_continuousUseZoomScale ? "(fast)" : "(quality)");
+    if (pageIndex == 0) trstartup::mark("page-zero-render-queued");
+    if (pageIndex == 0 && trstartup::enabled())
+        qDebug() << "[startup-render] before-start active=" << m_mainPool.activeThreadCount()
+                 << "max=" << m_mainPool.maxThreadCount()
+                 << "priority=" << int(m_mainPool.threadPriority());
+    trstartup::dispatch::mark("renderer-cont-task", "submit", callbackContext);
     m_mainPool.start(ptask, 5);
+    if (pageIndex == 0 && trstartup::enabled()) {
+        qDebug() << "[startup-render] after-start active=" << m_mainPool.activeThreadCount()
+                 << "max=" << m_mainPool.maxThreadCount();
+        QTimer::singleShot(500, this, [this] {
+            qDebug() << "[startup-render] at500ms active=" << m_mainPool.activeThreadCount()
+                     << "max=" << m_mainPool.maxThreadCount()
+                     << "admitted=" << m_continuousRunning.load()
+                     << "closing=" << m_closing.load();
+        });
+    }
 }
 
 void PdfRenderer::requestTiles(int page, double scale, QRect /*viewportPx*/) {
@@ -2860,13 +2991,15 @@ void PdfRenderer::preloadAdjacent(int pageIndex, double scale) {
         m_pendingRequests.insert(pendKey, QDateTime::currentMSecsSinceEpoch());
         int gen = m_generation->loadRelaxed();
         RenderRequest req{idx, 1.0, false, true, gen};
+        const auto content=pageContent(idx);
         // VIỆC 2 (SPEC_VIEWFAST 2026-08-31): trang nặng (hoặc chưa đếm → giả định nặng)
         // không được giữ khoá pdfium cả cục — dùng ProgressiveRenderTask nhả khoá từng lát.
         if (isHeavyPage(idx)) {
             auto* ptask = new ProgressiveRenderTask(this, m_doc, req, this,
                                                      m_generation);
             connect(ptask, &ProgressiveRenderTask::finished, this,
-                    [this, idx](int /*idx2*/, QImage img) {
+                    [this, idx, content](int /*idx2*/, QImage img) {
+                if(pageContent(idx)!=content)return;
                 qint64 fk = pendingCacheKey(idx, true);
                 m_pendingRequests.remove(fk);
                 if (!img.isNull() && !m_cache.contains(idx)) {
@@ -2887,7 +3020,8 @@ void PdfRenderer::preloadAdjacent(int pageIndex, double scale) {
         auto* task = new PageRenderTask(this, m_doc, req, this,
                                         m_generation);
         connect(task, &PageRenderTask::finished, this,
-                [this, idx](int /*idx2*/, QImage img) {
+                [this, idx, content](int /*idx2*/, QImage img) {
+            if(pageContent(idx)!=content)return;
             qint64 fk = pendingCacheKey(idx, true);
             m_pendingRequests.remove(fk);
             if (!img.isNull() && !m_cache.contains(idx)) {
@@ -2986,9 +3120,23 @@ void PdfRenderer::invalidatePage(int pageIndex) {
     m_generation->fetchAndAddOrdered(1);
     m_fullRenderGen->fetchAndAddOrdered(1);
     m_progressiveGen->fetchAndAddOrdered(1);
+    m_regionGeneration->fetchAndAddOrdered(1);
+    m_regionInFlightPage=-1;
+    m_tileGeneration->fetchAndAddOrdered(1);
+    cancelContinuousPage(pageIndex);
+    m_contPageGen.remove(pageIndex);
     m_pendingRequests.clear();
     m_fullRenderRunning = false;
     if (m_tileCache) m_tileCache->invalidatePage(pageIndex);
+}
+
+void PdfRenderer::setPageContent(int pageIndex,QByteArray pdf) {
+    setContentEditingPage(pageIndex);
+    if(pdf.isEmpty())m_pageContents.remove(pageIndex);
+    else m_pageContents.insert(pageIndex,RenderPageContent::create(std::move(pdf)));
+    m_contentChangedPages.insert(pageIndex);
+    m_suppressedFullQuality.remove(pageIndex);
+    invalidatePage(pageIndex);
 }
 
 void PdfRenderer::setCurrentPage(int page) {

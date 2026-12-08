@@ -15,8 +15,20 @@
 #include <QCoreApplication>
 #include <QFileInfo>
 #include <QDir>
+#include <QCryptographicHash>
 
 namespace extfeat {
+
+inline QSettings& userSettings() {
+#if defined(TR_EDIT_BETA) && TR_EDIT_BETA
+    static QSettings s(QSettings::IniFormat, QSettings::UserScope,
+                       QStringLiteral("TorReader-Edit-Beta"), QStringLiteral("ext"));
+#else
+    static QSettings s(QSettings::IniFormat, QSettings::UserScope,
+                       QStringLiteral("TorReader"), QStringLiteral("ext"));
+#endif
+    return s;
+}
 
 // ══════════════════════════════════════════════════════════════════════════
 // 🔴 KHÔNG GHI REGISTRY (spec §0.3: "App vẫn portable; không ghi registry").
@@ -34,11 +46,12 @@ inline QSettings& settings() {
         const QFileInfo fi(ini);
         const bool canWrite = QFileInfo(dir).isWritable()
                            && (!fi.exists() || fi.isWritable());
-        if (canWrite) {
+        // Reading a shipped INI never requires write access (ZIP extraction,
+        // Program Files and read-only media must keep their feature flags).
+        if (fi.exists() || canWrite) {
             s = new QSettings(ini, QSettings::IniFormat);
         } else {
-            s = new QSettings(QSettings::IniFormat, QSettings::UserScope,
-                              QStringLiteral("TorReader"), QStringLiteral("ext"));
+            s = &userSettings();
         }
     }
     return *s;
@@ -47,14 +60,31 @@ inline QSettings& settings() {
 // ── khoa QSettings ───────────────────────────────────────────────────────────
 inline const char* kProtectOriginal = "ext/protect_original";   // #4
 inline const char* kCaptureRegion   = "ext/capture_region";     // #3
+inline const char* kEditDev          = "ext/edit_dev";           // Edit PDF, L0
 
+inline QString readOnlyOverride(const char* key) {
+    const auto path = QFileInfo(settings().fileName()).absoluteFilePath().toUtf8();
+    return QStringLiteral("portable-overrides/")
+        + QString::fromLatin1(QCryptographicHash::hash(path, QCryptographicHash::Sha256).toHex())
+        + QLatin1Char('/') + QLatin1String(key);
+}
 inline bool flag(const char* key) {
+    // Deliberate changes on read-only media are scoped to that portable path;
+    // unrelated old UserScope flags cannot hide a shipped Edit entry point.
+    if (!settings().isWritable() && userSettings().contains(readOnlyOverride(key)))
+        return userSettings().value(readOnlyOverride(key)).toBool();
     return settings().value(QLatin1String(key), false).toBool();
 }
 inline void setFlag(const char* key, bool on) {
     QSettings& s = settings();
-    s.setValue(QLatin1String(key), on);
-    s.sync();
+    if (s.isWritable()) {
+        s.setValue(QLatin1String(key), on);
+        s.sync();
+    } else {
+        auto& writable = userSettings();
+        writable.setValue(readOnlyOverride(key), on);
+        writable.sync();
+    }
 }
 
 inline bool protectOriginal() { return flag(kProtectOriginal); }

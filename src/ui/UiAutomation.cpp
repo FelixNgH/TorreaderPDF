@@ -1,9 +1,13 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: LicenseRef-BBCreations-Proprietary
+// Copyright (c) 2026 B&B Creations. All rights reserved.
 #include "UiAutomation.h"
 #include "MainWindow.h"
+#include "ContinuousView.h"
 #include "CommandRegistry.h"
 #include "core/AppVersion.h"    // TR-BETA1 — TR_DISPLAY_VERSION cho tiêu đề ui-dump
 #include "BrandTheme.h"
+#include "AboutDialog.h"
+#include "core/ExtFeatures.h"
 
 #include <QtCore/QCoreApplication>
 #include <QtCore/QMap>
@@ -17,6 +21,15 @@
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QEventLoop>
 #include <QtCore/QVector>
+#include <QtCore/QDateTime>
+#include <QtCore/QSettings>
+#include <QtCore/QTemporaryDir>
+#include <QtCore/QCryptographicHash>
+#include <QtCore/QDir>
+#include <QtCore/QScopeGuard>
+#include <QtCore/QThreadPool>
+#include <QtCore/QLibrary>
+#include <memory>
 #include <QtWidgets/QApplication>
 #include <QtWidgets/QMenuBar>
 #include <QtWidgets/QMenu>
@@ -37,13 +50,22 @@
 #include <QtWidgets/QToolButton>
 #include <QtWidgets/QDialog>
 #include <QtWidgets/QMessageBox>
+#include <QtWidgets/QProgressBar>
+#include <QtWidgets/QPlainTextEdit>
+#include <QtWidgets/QSplitter>
 #include <QtGui/QAction>
 #include <QtGui/QImage>
 #include <QtGui/QPainter>
 #include <QtGui/QPixmap>
 #include <QtGui/QFontDatabase>
 #include <QtGui/QFontInfo>
+#ifdef TORREADER_NO_PDFIUM
+#include "PdfView.h"
+#endif
 #ifndef TORREADER_NO_PDFIUM
+#include "PdfGpuView.h"
+#include "edit/EditE18Evidence.h"
+#include "GlViewportCapture.h"
 #include <QtOpenGLWidgets/QOpenGLWidget>
 #include <QOpenGLContext>
 #include <QOpenGLFunctions>
@@ -61,9 +83,12 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 
 namespace UiAutomation {
 namespace {
+
+struct EditEvidenceFailure {};
 
 QString argValue(const QStringList& args, const QString& name)
 {
@@ -77,6 +102,13 @@ QString argValue(const QStringList& args, const QString& name)
             return s.mid(name.size() + 1);
     }
     return QString();
+}
+
+bool hasArg(const QStringList& args,const QString& name)
+{
+    for(const auto& value:args)
+        if(value==name || value.startsWith(name+QLatin1Char('=')))return true;
+    return false;
 }
 
 void spin(int ms)
@@ -332,6 +364,27 @@ static QJsonArray expectedMap(MainWindow* w)
     return arr;
 }
 
+QJsonObject navigationPaneState(MainWindow* w)
+{
+    const auto* splitter = w ? qobject_cast<QSplitter*>(w->centralWidget()) : nullptr;
+    QWidget* panel = nullptr;
+    if (w) {
+        for (QWidget* candidate : w->findChildren<QWidget*>()) {
+            if (classNameOf(candidate) == QStringLiteral("ThumbnailPanel")) {
+                panel = candidate;
+                break;
+            }
+        }
+    }
+    QSettings settings;
+    settings.sync();
+    return QJsonObject{
+        {QStringLiteral("visible"), panel && panel->isVisible()},
+        {QStringLiteral("width"), splitter ? splitter->sizes().value(0, -1) : -1},
+        {QStringLiteral("settingsFile"), settings.fileName()},
+        {QStringLiteral("savedWidth"), settings.value(QStringLiteral("ui/leftPanelWidth"), -1).toInt()}};
+}
+
 QJsonObject dumpAll(MainWindow* w)
 {
     QJsonObject root;
@@ -355,6 +408,7 @@ QJsonObject dumpAll(MainWindow* w)
         win[QStringLiteral("menubar_visible")] = false;
     }
     root[QStringLiteral("window")] = win;
+    if (w) root[QStringLiteral("navigationPane")] = navigationPaneState(w);
 
     {
         QJsonObject br;
@@ -770,19 +824,18 @@ static int g_glRead = 0;
 static QImage readGlFbo(QOpenGLWidget* gl)
 {
     if (!gl || !gl->isValid()) return QImage();
-    gl->makeCurrent();
-    QOpenGLContext* ctx = gl->context();
-    if (!ctx) { return QImage(); }
-    QOpenGLFunctions* f = ctx->functions();
-    const qreal dpr = gl->devicePixelRatioF();
-    const int pw = qRound(gl->width() * dpr), ph = qRound(gl->height() * dpr);
-    if (pw <= 0 || ph <= 0) { gl->doneCurrent(); return QImage(); }
-    f->glBindFramebuffer(GL_FRAMEBUFFER, gl->defaultFramebufferObject());
-    QImage img(pw, ph, QImage::Format_RGBA8888);
-    f->glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    f->glReadPixels(0, 0, pw, ph, GL_RGBA, GL_UNSIGNED_BYTE, img.bits());
-    gl->doneCurrent();
-    QImage out = img.mirrored(false, true).convertToFormat(QImage::Format_RGB32);
+    QImage out;
+    if (auto* continuous = qobject_cast<ContinuousView*>(gl->parentWidget());
+        continuous && continuous->viewport() == gl) {
+        // This scroll-area viewport is painted by ContinuousView::paintEvent.
+        // grabFramebuffer() invokes the bare QOpenGLWidget's empty paintGL()
+        // and clears the drawing. Paint through the scroll-area event filter
+        // immediately before reading; repaint() may only flush dirty children.
+        out = readViewportFramebuffer(*continuous);
+    } else {
+        // PdfGpuView paints through paintGL(), so let Qt render its latest frame.
+        out = gl->grabFramebuffer().convertToFormat(QImage::Format_RGB32);
+    }
     out.setDevicePixelRatio(1.0);
     return out;
 }
@@ -801,8 +854,10 @@ QImage grabWindow(MainWindow* w)
         QImage fb = readGlFbo(gl);
         if (fb.isNull() || fb.width() <= 0 || fb.height() <= 0)
             continue;
-        if (nearlyWhite(fb) || nearlyBlack(fb))
-            continue;
+        // A valid PDF framebuffer may contain only a short line of text on
+        // white paper. Dropping it at >97% white loses the glyphs when the
+        // window grab below repaints the bare Continuous GL viewport empty.
+        // Preserve the actual pixels, including legitimately blank pages.
         ++g_glRead;
         glImgs.append(qMakePair(gl, fb));
     }
@@ -822,8 +877,6 @@ QImage grabWindow(MainWindow* w)
             QOpenGLWidget* gl = pr.first;
             QImage fb = pr.second;
             if (!gl || fb.isNull() || fb.width() <= 0 || fb.height() <= 0)
-                continue;
-            if (nearlyWhite(fb) || nearlyBlack(fb))
                 continue;
             fb = fb.convertToFormat(QImage::Format_ARGB32_Premultiplied);
 
@@ -1124,19 +1177,38 @@ static bool centralLooksPainted(const QImage& img, const QRect& rect)
     return nonWhitePct(img, r) >= 2.0 || distinctColors(img.copy(r)) >= 40;
 }
 
+bool centralHasPageContent(MainWindow* w, QWidget* view)
+{
+    if (!w || !view || w->probePageCount() < 1) return false;
+    if (auto* continuous = qobject_cast<ContinuousView*>(view)) {
+        const int page = continuous->currentPage();
+        return continuous->document() && page >= 0 && page < w->probePageCount()
+            && continuous->probeHasPageContent(page);
+    }
+#ifndef TORREADER_NO_PDFIUM
+    if (auto* single = qobject_cast<PdfGpuView*>(view))
+        return single->hasDocument() && single->probeHasPageContent();
+#else
+    if (auto* single = qobject_cast<PdfView*>(view))
+        return single->hasImage();
+#endif
+    return false;
+}
+
 bool waitCentralPainted(MainWindow* w, int maxMs = 20000)
 {
     if (!w) return false;
-    QWidget* c = centralView(w);
-    if (!c) return true;
 
     QElapsedTimer timer;
     timer.start();
     for (;;) {
         spin(250);
         forceRepaint(w);
+        // Async opening can replace the loading container with the PDF view.
+        // A gray desk or loading badge already satisfies the pixel heuristic.
+        QWidget* c = centralView(w);
         const QImage img = grabWindow(w);
-        if (!img.isNull()) {
+        if (centralHasPageContent(w, c) && !img.isNull()) {
             const QRect rc = centralRectOnImage(w, c, img);
             if (!rc.isEmpty() && centralLooksPainted(img, rc))
                 return true;
@@ -1175,9 +1247,10 @@ QJsonObject doShot(MainWindow* w, const QString& pngPath, const QString& request
         if (ok && v >= 0) paintTimeoutMs = v;
     }
 
+    bool pageReady = true;
     if (hasOpen && (requested == QStringLiteral("grab")
                     || requested == QStringLiteral("auto"))) {
-        waitCentralPainted(w, paintTimeoutMs);
+        pageReady = waitCentralPainted(w, paintTimeoutMs);
     }
 
     forceRepaint(w);
@@ -1197,7 +1270,9 @@ QJsonObject doShot(MainWindow* w, const QString& pngPath, const QString& request
         img, centralRect.isEmpty() ? img.rect() : centralRect);
     const int centralDistinct = distinctColors(
         img.copy(centralRect.isEmpty() ? img.rect() : centralRect));
-    const bool centralPainted = cv ? centralLooksPainted(img, centralRect) : true;
+    const bool centralPageReady = !hasOpen || (pageReady && centralHasPageContent(w, cv));
+    const bool centralPainted = centralPageReady && (cv ? centralLooksPainted(img, centralRect) : true);
+    o[QStringLiteral("central_page_ready")] = centralPageReady;
 
     const double dpr = w->devicePixelRatioF();
     const double scale = dpr > 0.0 ? dpr : 1.0;
@@ -1226,7 +1301,9 @@ QJsonObject doShot(MainWindow* w, const QString& pngPath, const QString& request
         QFile::remove(pngPath);
         o[QStringLiteral("ok")] = false;
         o[QStringLiteral("png")] = pngPath;
-        o[QStringLiteral("loi")] = QStringLiteral("vung trang PDF trong (nonwhite < 2%)");
+        o[QStringLiteral("loi")] = centralPageReady
+            ? QStringLiteral("vung trang PDF trong (nonwhite < 2%)")
+            : QStringLiteral("PDF page content is not ready");
         o[QStringLiteral("w")] = img.width();
         o[QStringLiteral("h")] = img.height();
         o[QStringLiteral("method")] = method;
@@ -1288,10 +1365,17 @@ bool requested(const QStringList& args)
 {
     return args.contains(QStringLiteral("--ui-dump"))
         || args.contains(QStringLiteral("--ui-click"))
+        || args.contains(QStringLiteral("--ui-navpane-cycles"))
         || args.contains(QStringLiteral("--run"))
+        || std::any_of(args.cbegin(),args.cend(),[](const QString& value){return value.startsWith(QStringLiteral("--run="));})
         || args.contains(QStringLiteral("--ui-shot"))
         || args.contains(QStringLiteral("--uia-map"))        // U3 (Sol37 v2): ban do ky vieng cho quet UIA
-        || args.contains(QStringLiteral("--merge-shot"));   // Z2 probe-only (hoi quy nut Merge)
+        || args.contains(QStringLiteral("--merge-shot"))    // Z2 probe-only (hoi quy nut Merge)
+        || args.contains(QStringLiteral("--edit-e18"))
+        || args.contains(QStringLiteral("--edit-drawing-demo"))
+        || args.contains(QStringLiteral("--edit-fix-evidence"))
+        || args.contains(QStringLiteral("--edit-ui-evidence"))
+        || args.contains(QStringLiteral("--edit-beta-evidence"));
 }
 
 int run(QApplication& app)
@@ -1302,8 +1386,33 @@ int run(QApplication& app)
         if (!requested(args))
             return 0;
 
-        int width = 1280;
-        int height = 800;
+        const bool drawingDemo=args.contains(QStringLiteral("--edit-drawing-demo"));
+        const bool editFix=args.contains(QStringLiteral("--edit-fix-evidence"));
+        const bool editFixContinuous=editFix && argValue(args,QStringLiteral("--edit-fix-view"))==QStringLiteral("continuous");
+        const bool editE18=args.contains(QStringLiteral("--edit-e18")) || drawingDemo || editFix;
+        const bool editUi=args.contains(QStringLiteral("--edit-ui-evidence"));
+        const bool editBeta=args.contains(QStringLiteral("--edit-beta-evidence"));
+        const bool editWorkflow=argValue(args,QStringLiteral("--run"))==QStringLiteral("edit.workflow");
+        if(editBeta)QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+        const bool isolatedEdit=editE18 || editUi || editWorkflow;
+        std::unique_ptr<QTemporaryDir> evidenceSettings;
+        if(isolatedEdit){
+            // Keep the recording's view/recent-file preferences out of the
+            // owner's running app and normal settings profile.
+            evidenceSettings=std::make_unique<QTemporaryDir>();
+            if(!evidenceSettings->isValid())return 3;
+            QCoreApplication::setOrganizationName(QStringLiteral("TorReader-E18-Evidence"));
+            QCoreApplication::setApplicationName(QStringLiteral("TorReader-E18-Evidence"));
+            QSettings::setDefaultFormat(QSettings::IniFormat);
+            QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,evidenceSettings->path());
+        }
+        const QString settingsDir = argValue(args, QStringLiteral("--ui-settings-dir"));
+        if (!settingsDir.isEmpty()) {
+            QDir().mkpath(settingsDir);
+            QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDir);
+        }
+        int width = editE18?1920:1280;
+        int height = editE18?1080:800;
         const QString sizeArg = argValue(args, QStringLiteral("--size"));
         if (!sizeArg.isEmpty()) {
             QString s = sizeArg;
@@ -1330,6 +1439,16 @@ int run(QApplication& app)
 
         const QString openPath = argValue(args, QStringLiteral("--open"));
         const QString outPath = argValue(args, QStringLiteral("--out"));
+        int editTimeoutMs=90000;
+        if(hasArg(args,QStringLiteral("--edit-timeout-ms"))){
+            bool ok=false;const int value=argValue(args,QStringLiteral("--edit-timeout-ms")).toInt(&ok);
+            if(!ok || value<1 || value>3600000){
+                emitJson(QJsonObject{{QStringLiteral("ok"),false},
+                    {QStringLiteral("error"),QStringLiteral("--edit-timeout-ms must be between 1 and 3600000")}},outPath);
+                return 3;
+            }
+            editTimeoutMs=value;
+        }
 
         QString shotMethod = argValue(args, QStringLiteral("--shot-method"))
                                  .trimmed()
@@ -1342,7 +1461,11 @@ int run(QApplication& app)
         MainWindow* w = new MainWindow;
         w->setWindowTitle(QStringLiteral("TorReader PDF " TR_DISPLAY_VERSION));
         w->setAttribute(Qt::WA_ShowWithoutActivating);
-        if (qgetenv("TR_UI_OFFSCREEN_POS") == "1") {
+        if (isolatedEdit || qgetenv("TR_UI_OFFSCREEN_POS") == "1") {
+            if(isolatedEdit || editBeta){
+                w->setWindowFlag(Qt::WindowTransparentForInput,true);
+                w->setWindowFlag(Qt::WindowDoesNotAcceptFocus,true);
+            }
             w->resize(width, height);
             w->move(-20000, -20000);
         } else {
@@ -1354,6 +1477,320 @@ int run(QApplication& app)
             w->move(0, 0);
         }
         w->show();
+        const auto closeEditEvidence=qScopeGuard([&]{
+            if(!isolatedEdit && !editBeta)return;
+            // _Exit skips the Edit session's QTemporaryDir destructor. Tear
+            // down the controller and drain its deferred PDFium cleanup first.
+            delete w;
+            QThreadPool::globalInstance()->waitForDone();
+        });
+
+        if(editWorkflow){
+            QJsonObject result{{QStringLiteral("ok"),false},{QStringLiteral("timeoutMs"),editTimeoutMs}};
+            const auto fail=[&](const QString& message){
+                result[QStringLiteral("error")]=message;emitJson(result,outPath);return 3;
+            };
+            if(openPath.isEmpty() || !QFileInfo::exists(openPath))return fail(QStringLiteral("Edit workflow requires an existing --open PDF"));
+            QString argsJson;
+            for(int i=0;i<args.size();++i){
+                if(args.at(i)==QStringLiteral("--run") && i+2<args.size()){
+                    const QString candidate=args.at(i+2);
+                    if(!candidate.startsWith(QStringLiteral("--")))argsJson=candidate;
+                    break;
+                }
+                if(args.at(i).startsWith(QStringLiteral("--run=")) && i+1<args.size()){
+                    const QString candidate=args.at(i+1);
+                    if(!candidate.startsWith(QStringLiteral("--")))argsJson=candidate;
+                    break;
+                }
+            }
+            QJsonParseError parseError;
+            const auto workflow=QJsonDocument::fromJson(argsJson.toUtf8(),&parseError);
+            if(parseError.error!=QJsonParseError::NoError || !workflow.isObject())
+                return fail(QStringLiteral("--run edit.workflow requires a JSON object"));
+            const auto steps=workflow.object().value(QStringLiteral("steps")).toArray();
+            if(steps.isEmpty())return fail(QStringLiteral("Edit workflow JSON must contain a non-empty steps array"));
+#if !defined(TORREADER_NO_PDFIUM)
+            using namespace tr::edit;
+            auto* controller=w->findChild<QObject*>(QStringLiteral("contentEditController"));
+            if(!controller)return fail(QStringLiteral("Edit workflow requires the enabled Edit module"));
+            w->openFile(openPath);
+            QElapsedTimer openTimer;openTimer.start();
+            while(w->probePageCount()<1 && openTimer.elapsed()<editTimeoutMs)spin(20);
+            if(w->probePageCount()<1)return fail(QStringLiteral("Timed out opening the source PDF"));
+            QLibrary module(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("tr_edit_module")));
+            module.setLoadHints(QLibrary::ResolveAllSymbolsHint|QLibrary::PreventUnloadHint);
+            using RunWorkflow=bool (*)(QObject*,const QJsonArray*,int,QJsonArray*,QString*);
+            const auto runWorkflow=reinterpret_cast<RunWorkflow>(module.resolve("tr_edit_run_workflow"));
+            if(!runWorkflow)return fail(module.errorString());
+            QJsonArray completed;QString error;
+            const int remaining=qMax(1,editTimeoutMs-int(openTimer.elapsed()));
+            const bool ok=runWorkflow(controller,&steps,remaining,&completed,&error);
+            result[QStringLiteral("ok")]=ok;
+            result[QStringLiteral("steps")]=completed;
+            result[QStringLiteral("error")]=error;
+            emitJson(result,outPath);
+            return ok?0:3;
+#else
+            return fail(QStringLiteral("Edit workflow requires a PDFium build"));
+#endif
+        }
+
+        if(editBeta) {
+            QJsonObject result{{"ok",false},{"version",QCoreApplication::applicationVersion()},
+                {"applicationName",QCoreApplication::applicationName()},{"organizationName",QCoreApplication::organizationName()},
+                {"settingsFile",QSettings().fileName()},{"extensionSettingsFile",extfeat::settings().fileName()},
+                {"physicalInputUsed",false}};
+            QString error;
+#if defined(TR_EDIT_BETA) && TR_EDIT_BETA && !defined(TORREADER_NO_PDFIUM)
+            using namespace tr::edit;
+            const QDir directory(argValue(args,QStringLiteral("--edit-beta-evidence")));
+            QLibrary module(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("tr_edit_module")));
+            using Measure=bool (*)(QMainWindow*,QObject*,const L3E18Options*,const L3E18Bindings*,QString*);
+            const auto measure=reinterpret_cast<Measure>(module.resolve("tr_edit_beta_evidence"));
+            auto* controller=w->findChild<QObject*>(QStringLiteral("contentEditController"));
+            L3E18Options options;options.directory=directory.absolutePath();options.source=openPath;
+            options.timeoutMs=editTimeoutMs;
+            L3E18Bindings bindings;bindings.open=[w](const QString& path){w->openFile(path);spin(1800);};
+            bindings.capture=[w]{return grabWindow(w);};
+            bindings.idle=[w]{auto* tab=w->currentTabForProbe();
+                if(!tab || !tab->view || !tab->renderer || !tab->renderer->waitIdle(0))return false;
+                if(!w->probeIsFastMode())return tab->view->hasImage() && !tab->view->renderPending();
+                auto* view=w->continuousViewForProbe();
+                return view && view->hasPageImage(tab->currentPage)
+                    && !view->renderPending()
+                    && !tab->renderer->isContinuousPageActive(tab->currentPage);
+            };
+            bindings.library={&PdfDocument::libAddRef,&PdfDocument::libRelease,&PdfDocument::pdfiumGlobalMutex()};
+            if(!measure)error=module.errorString();
+            else if(!controller)error=QStringLiteral("The Edit beta controller is unavailable");
+            const bool edited=measure && controller && measure(w,controller,&options,&bindings,&error);
+            AboutDialog about(BrandTheme::mode()==BrandTheme::Mode::Dark,w);
+            about.setAttribute(Qt::WA_ShowWithoutActivating);about.setWindowFlag(Qt::WindowDoesNotAcceptFocus,true);
+            about.move(-18000,-18000);about.show();spin(200);
+            QString aboutText;
+            for(auto* label:about.findChildren<QLabel*>())if(label->text().contains(TR_DISPLAY_VERSION))aboutText=label->text();
+            const bool aboutOk=!aboutText.isEmpty() && about.grab().save(directory.filePath("about.png"));
+            result["aboutText"]=aboutText;result["aboutVerified"]=aboutOk;
+            bool eulaOk=true;QJsonArray eulas;
+            if(auto* tabs=about.findChild<QTabWidget*>(QStringLiteral("aboutTabs")))tabs->setCurrentIndex(2);else eulaOk=false;
+            for(bool vietnamese:{false,true}) {
+                const QString fileName=vietnamese?QStringLiteral("EULA.vi.txt"):QStringLiteral("EULA.txt");
+                QFile packaged(QDir(QCoreApplication::applicationDirPath()).filePath(fileName));
+                const QByteArray expected=packaged.open(QIODevice::ReadOnly)?packaged.readAll():QByteArray();
+                auto* button=about.findChild<QAbstractButton*>(vietnamese?"editEulaVietnamese":"editEulaEnglish");
+                if(button)button->click();spin(100);
+                auto* dialog=about.findChild<QDialog*>(QStringLiteral("editEulaDialog"));
+                auto* text=dialog?dialog->findChild<QPlainTextEdit*>(QStringLiteral("editEulaText")):nullptr;
+                const bool verified=button && button->isVisible() && !expected.isEmpty() && dialog && dialog->isVisible()
+                    && text && text->isReadOnly() && text->toPlainText()==QString::fromUtf8(expected)
+                    && text->toPlainText().contains(QStringLiteral("nothing in this EULA restricts your rights under those licenses"))
+                    && dialog->grab().save(directory.filePath(vietnamese?"eula-vi.png":"eula-en.png"));
+                eulaOk=eulaOk && verified;
+                eulas.append(QJsonObject{{"file",fileName},{"verified",verified},
+                    {"sha256",QString::fromLatin1(QCryptographicHash::hash(expected,QCryptographicHash::Sha256).toHex())}});
+                if(dialog){dialog->close();QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);}
+            }
+            if(eulaOk)eulaOk=about.grab().save(directory.filePath("about-licenses.png"));
+            result["eulaVerified"]=eulaOk;result["eulas"]=eulas;about.hide();
+            if(!eulaOk && error.isEmpty())error=QStringLiteral("About Licenses must open both packaged EULA languages unchanged");
+            result["ok"]=edited && aboutOk && eulaOk && QCoreApplication::applicationVersion()==QStringLiteral("2.6.0-edit-beta")
+                && QCoreApplication::applicationName()==QStringLiteral("TorReader PDF Edit Beta");
+#else
+            error=QStringLiteral("This verification requires the offline Edit beta build");
+#endif
+            result["error"]=error;emitJson(result,outPath);return result["ok"].toBool()?0:3;
+        }
+
+        if(editE18){
+            QString error;
+            bool ok=false;
+#ifndef TORREADER_NO_PDFIUM
+            using namespace tr::edit;
+            auto* controller=w->findChild<QObject*>(QStringLiteral("contentEditController"));
+            if(!controller)error=QStringLiteral("E18 requires the explicitly enabled EditGate and installed module");
+            else {
+                QLibrary module(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("tr_edit_module")));
+                module.setLoadHints(QLibrary::ResolveAllSymbolsHint|QLibrary::PreventUnloadHint);
+                using Record=bool (*)(QMainWindow*,QObject*,const L3E18Options*,const L3E18Bindings*,QString*);
+                const auto record=reinterpret_cast<Record>(module.resolve(editFix?"tr_edit_fix_evidence":drawingDemo?"tr_edit_record_drawing_demo":"tr_edit_record_l3_e18"));
+                if(!record)error=module.errorString();
+                else {
+                    L3E18Options options;
+                    options.source=openPath;
+                    options.timeoutMs=editTimeoutMs;
+                    options.directory=argValue(args,editFix?QStringLiteral("--edit-fix-evidence"):drawingDemo?QStringLiteral("--edit-drawing-demo"):QStringLiteral("--edit-e18"));
+                    options.checks=argValue(args,QStringLiteral("--edit-fix-checks"));
+                    options.continuous=editFixContinuous;
+                    if(drawingDemo){options.page=0;options.dwellMs=1500;}
+                    bool pageOk=false;
+                    const int page=argValue(args,QStringLiteral("--edit-e18-page")).toInt(&pageOk);
+                    if(pageOk)options.page=page-1;
+                    L3E18Bindings bindings;
+                    bindings.open=[w](const QString& path){w->openFile(path);spin(1800);};
+                    bindings.activateDocument=[w](quint64 documentId){
+                        for(int ordinal=0;ordinal<w->probeOpenDocCount();++ordinal){
+                            w->probeActivateTab(ordinal);
+                            auto* tab=w->currentTabForProbe();
+                            if(tab && tab->serial==documentId)return true;
+                        }
+                        return false;
+                    };
+                    bindings.focusView=[w,timeoutMs=options.timeoutMs](bool continuous,int page,const QPointF& point,double zoomPercent){
+                        QElapsedTimer render;render.start();
+                        w->probeSetView(continuous,zoomPercent,page+1,point.x(),point.y());
+                        bool complete=false;
+                        while(auto* tab=w->currentTabForProbe()){
+                            if(!tab->view || render.elapsed()>timeoutMs)break;
+                            if(continuous && w->continuousViewForProbe()
+                                ? w->continuousViewForProbe()->hasPageImage(page)
+                                : tab->view->hasImage() || !tab->view->renderVectorThumbnail(0.1).isNull()){
+                                complete=true;break;
+                            }
+                            spin(100);
+                        }
+                        qInfo().noquote()<<"[edit-focus] page="<<page+1<<"continuous="<<continuous
+                            <<"timeoutMs="<<timeoutMs<<"elapsedMs="<<render.elapsed()<<"complete="<<complete;
+                        if(!complete)return false;
+                        w->probeSetView(continuous,zoomPercent,page+1,point.x(),point.y());
+                        spin(700);
+                        return w->probeCurrentPage()==page;
+                    };
+                    bindings.focus=[focus=bindings.focusView,editFixContinuous](int page,const QPointF& point,double zoomPercent){
+                        return focus(editFixContinuous,page,point,zoomPercent);
+                    };
+                    bindings.current=[w]{
+                        SelectionViewState state;
+                        auto* tab=w->currentTabForProbe();
+                        if(!tab || !tab->doc || !tab->doc->isOpen() || !tab->view)return state;
+                        state.documentId=tab->serial;
+                        state.documentLifetime=tab->view;
+                        state.path=tab->doc->filePath();
+                        state.revision=quint64(QFileInfo(state.path).lastModified().toMSecsSinceEpoch());
+                        if(w->probeIsFastMode() && w->continuousViewForProbe()){
+                            auto* view=w->continuousViewForProbe();
+                            state.viewport=view->viewport();state.page=view->currentPage();
+                            if(view->contentEditPageVisible(tab->currentPage))state.page=tab->currentPage;
+                            state.displayToWidget=view->contentEditTransform(state.page);
+                            state.toolCompatible=true;
+                        }else{
+                            state.viewport=tab->view;
+                            state.page=tab->view->currentPage();
+                            const auto origin=tab->view->pdfToWidget({0,0});
+                            const double zoom=tab->view->zoom();
+                            state.displayToWidget=QTransform(zoom,0,0,zoom,origin.x(),origin.y());
+                            state.toolCompatible=tab->view->tool()==PdfGpuView::ViewTool::Pan;
+                        }
+                        return state;
+                    };
+                    bindings.capture=[w]{return grabWindow(w);};
+                    bindings.idle=[w]{auto* tab=w->currentTabForProbe();
+                        if(!tab || !tab->view || !tab->renderer || !tab->renderer->waitIdle(0))return false;
+                        if(!w->probeIsFastMode())return !tab->view->renderPending();
+                        auto* view=w->continuousViewForProbe();
+                        return view && view->hasPageImage(tab->currentPage)
+                            && !view->renderPending()
+                            && !tab->renderer->isContinuousPageActive(tab->currentPage);
+                    };
+                    QFile referenceFont(QStringLiteral(":/brand/fonts/BeVietnamPro-400.ttf"));
+                    if(referenceFont.open(QIODevice::ReadOnly))bindings.referenceFont=referenceFont.readAll();
+                    bindings.library={&PdfDocument::libAddRef,&PdfDocument::libRelease,&PdfDocument::pdfiumGlobalMutex()};
+                    ok=record(w,controller,&options,&bindings,&error);
+                }
+            }
+#else
+            error=QStringLiteral("E18 requires a PDFium build");
+#endif
+            emitJson(QJsonObject{{QStringLiteral("ok"),ok},{QStringLiteral("error"),error},
+                                 {QStringLiteral("physicalInputUsed"),false}},outPath);
+            std::fflush(stdout);
+            std::fflush(stderr);
+            return ok?0:3;
+        }
+
+        if(editUi) {
+            QJsonObject result{{"ok",false},{"physicalInputUsed",false},{"reviewStatus","Awaiting CEO visual review"}};
+            const auto fail=[&](const QString& error){result["error"]=error;emitJson(result,outPath);throw EditEvidenceFailure{};};
+            const QDir directory(argValue(args,QStringLiteral("--edit-ui-evidence")));
+            if(!directory.exists() || openPath.isEmpty())fail("An existing evidence directory and --open PDF are required");
+            const auto hashFile=[](const QString& path){
+                QFile file(path);if(!file.open(QIODevice::ReadOnly))return QByteArray();
+                QCryptographicHash hash(QCryptographicHash::Sha256);
+                return hash.addData(&file)?hash.result().toHex():QByteArray();
+            };
+            auto* bar=w->findChild<QToolBar*>("contentEditToolbar");
+            auto* toggle=w->findChild<QAction*>("contentEditEntry");
+            if(!bar || !toggle)fail("Toolbar evidence requires the explicitly enabled EditGate and installed module");
+            const auto sourceHash=hashFile(openPath);
+            if(sourceHash.isEmpty())fail("Cannot hash the source PDF");
+            w->openFile(openPath);spin(3000);toggle->setChecked(true);
+            QElapsedTimer ready;ready.start();
+            while(w->property("contentEditStatus").toString()!="ready" && ready.elapsed()<60000)spin(100);
+            if(w->property("contentEditStatus").toString()!="ready")fail("The app's Edit toolbar did not become ready");
+            QString documentTab;
+            for(auto* tabs:w->findChildren<QTabBar*>())for(int i=0;i<tabs->count();++i)
+                if(tabs->tabText(i).contains(QFileInfo(openPath).fileName()))documentTab=tabs->tabText(i);
+            if(documentTab.isEmpty())fail("The PDF tab does not preserve the Unicode source filename");
+            result["documentTabText"]=documentTab;
+            BrandTheme::applyToApp(BrandTheme::Mode::Light);spin(300);
+            QJsonArray captures;
+            const auto rectJson=[](const QRect& r){return QJsonArray{r.x(),r.y(),r.width(),r.height()};};
+            for(int targetWidth:{1296,1920}) {
+                w->resize(targetWidth,800);spin(500);
+                if(w->width()!=targetWidth || bar->height()!=42)fail("Unexpected toolbar/window dimensions");
+                QJsonArray controls;QVector<QRect> occupied;
+                for(auto* action:bar->actions()) {
+                    auto* widget=bar->widgetForAction(action);
+                    if(!action->isVisible() || !widget || !widget->isVisible())continue;
+                    const auto bounds=QRect(widget->mapTo(bar,QPoint()),widget->size());
+                    if(!bar->rect().contains(bounds))fail("Clipped Edit toolbar control: "+action->text());
+                    for(const auto& previous:occupied)if(previous.intersects(bounds))fail("Overlapping Edit toolbar controls");
+                    occupied.append(bounds);
+                    QJsonObject control{{"name",action->objectName()},{"text",action->text()},
+                        {"separator",action->isSeparator()},{"enabled",action->isEnabled()},{"rect",rectJson(bounds)}};
+                    if(auto* button=qobject_cast<QToolButton*>(widget)) {
+                        if(button->icon().isNull() || button->toolButtonStyle()!=Qt::ToolButtonIconOnly
+                            || button->toolTip().isEmpty() || button->accessibleName().isEmpty())
+                            fail("Missing icon, tooltip or accessible name: "+action->text());
+                        control["brandIcon"]=action->property("brandIcon").toString();
+                        control["tooltip"]=button->toolTip();control["accessibleName"]=button->accessibleName();
+                    }
+                    controls.append(control);
+                }
+                auto* overflow=w->findChild<QAction*>("contentEditOverflow");
+                if(!overflow || overflow->isVisible()!=(targetWidth==1296))fail("Unexpected Edit overflow state");
+                for(const auto* name:{"contentEditFilterProperties","contentEditChangeProperties","contentEditTransform","contentEditSaveCopy"}) {
+                    auto* action=w->findChild<QAction*>(name);
+                    if(!action || bar->actions().contains(action)!=(targetWidth==1920)
+                        || (targetWidth==1296 && !overflow->menu()->actions().contains(action)))fail("A trailing group is missing from its toolbar/menu location");
+                }
+                if(auto* progress=w->findChild<QProgressBar*>("contentEditProgress");progress && progress->isVisible())
+                    fail("The idle Edit progress bar is visible");
+                const auto image=grabWindow(w);
+                const double sx=double(image.width())/w->width(),sy=double(image.height())/w->height();
+                const auto origin=bar->mapTo(w,QPoint());
+                const auto toolbarImage=image.copy(QRect(qRound(origin.x()*sx),qRound(origin.y()*sy),
+                    qRound(bar->width()*sx),qRound(bar->height()*sy)));
+                const auto toolbarName=QString("edit-toolbar-%1.png").arg(targetWidth);
+                const auto windowName=QString("edit-window-%1.png").arg(targetWidth);
+                if(QFile::exists(directory.filePath(toolbarName)) || QFile::exists(directory.filePath(windowName)))fail("Refusing to overwrite existing toolbar evidence");
+                if(image.isNull() || toolbarImage.isNull() || !image.save(directory.filePath(windowName))
+                    || !toolbarImage.save(directory.filePath(toolbarName)))fail("Cannot save toolbar evidence PNGs");
+                captures.append(QJsonObject{{"windowWidth",targetWidth},{"windowSize",QJsonArray{image.width(),image.height()}},
+                    {"toolbarRect",rectJson(bar->geometry())},{"toolbarImage",toolbarName},{"windowImage",windowName},
+                    {"toolbarSha256",QString::fromLatin1(hashFile(directory.filePath(toolbarName)))},
+                    {"windowSha256",QString::fromLatin1(hashFile(directory.filePath(windowName)))},
+                    {"overflowVisible",overflow->isVisible()},{"controls",controls}});
+            }
+            const auto finalHash=hashFile(openPath);
+            if(finalHash!=sourceHash)fail("The source PDF hash changed during toolbar evidence capture");
+            result["ok"]=true;result["captures"]=captures;
+            result["source"]=openPath;result["sourceSha256Before"]=QString::fromLatin1(sourceHash);
+            result["sourceSha256After"]=QString::fromLatin1(finalHash);
+            result["theme"]=BrandTheme::modeName(BrandTheme::mode());
+            result["inputMethod"]="Qt QAction only; offscreen window, no OS input or clipboard commands";
+            emitJson(result,outPath);return 0;
+        }
 
         if (!openPath.isEmpty()) {
             w->openFile(openPath);
@@ -1375,6 +1812,73 @@ int run(QApplication& app)
             std::fflush(stdout);
             std::fflush(stderr);
             std::_Exit(0);
+        }
+
+        if (args.contains(QStringLiteral("--ui-navpane-cycles"))) {
+            bool countOk = false;
+            const int requestedCycles = argValue(args, QStringLiteral("--ui-navpane-cycles")).toInt(&countOk);
+            QObject* target = findTarget(w, QStringLiteral("view.navpane"));
+            auto* action = qobject_cast<QAction*>(target);
+            if (!countOk || requestedCycles < 1 || requestedCycles > 1000 || !action || !action->isCheckable()) {
+                emitJson(QJsonObject{{QStringLiteral("ok"), false},
+                    {QStringLiteral("error"), QStringLiteral("Invalid cycle count or Navigation Pane action is unavailable")}}, outPath);
+                std::fflush(stdout);
+                std::fflush(stderr);
+                std::_Exit(3);
+            }
+
+            QJsonArray cycles;
+            QJsonArray failures;
+            int cyclesPassed = 0;
+            for (int i = 1; i <= requestedCycles; ++i) {
+                if (action->isChecked()) action->trigger();
+                if (action->isChecked()) {
+                    failures.append(QStringLiteral("cycle %1 could not close the pane before reopening").arg(i));
+                    cycles.append(QJsonObject{{QStringLiteral("cycle"), i}, {QStringLiteral("passed"), false}});
+                    continue;
+                }
+                action->trigger();
+                spin(10);
+                const QJsonObject opened = navigationPaneState(w);
+                const bool openedOk = action->isChecked()
+                    && opened.value(QStringLiteral("visible")).toBool()
+                    && opened.value(QStringLiteral("width")).toInt() >= 180
+                    && opened.value(QStringLiteral("savedWidth")).toInt() == 260;
+                action->trigger();
+                spin(10);
+                const QJsonObject closed = navigationPaneState(w);
+                const bool closedOk = !action->isChecked()
+                    && !closed.value(QStringLiteral("visible")).toBool();
+                const bool passed = openedOk && closedOk;
+                if (passed) {
+                    ++cyclesPassed;
+                } else {
+                    failures.append(QStringLiteral("cycle %1: opened=%2, width=%3, saved=%4, closedVisible=%5")
+                        .arg(i).arg(openedOk).arg(opened.value(QStringLiteral("width")).toInt())
+                        .arg(opened.value(QStringLiteral("savedWidth")).toInt())
+                        .arg(closed.value(QStringLiteral("visible")).toBool()));
+                }
+                cycles.append(QJsonObject{
+                    {QStringLiteral("cycle"), i},
+                    {QStringLiteral("openedVisible"), opened.value(QStringLiteral("visible"))},
+                    {QStringLiteral("openedWidth"), opened.value(QStringLiteral("width"))},
+                    {QStringLiteral("savedWidth"), opened.value(QStringLiteral("savedWidth"))},
+                    {QStringLiteral("closedVisible"), closed.value(QStringLiteral("visible"))},
+                    {QStringLiteral("passed"), passed}});
+            }
+            const bool ok = cyclesPassed == requestedCycles && failures.isEmpty();
+            emitJson(QJsonObject{
+                {QStringLiteral("ok"), ok},
+                {QStringLiteral("cyclesRequested"), requestedCycles},
+                {QStringLiteral("cyclesPassed"), cyclesPassed},
+                {QStringLiteral("cycles"), cycles},
+                {QStringLiteral("navigationPaneAfterFinalClose"), navigationPaneState(w)},
+                {QStringLiteral("failures"), failures},
+                {QStringLiteral("loi19Accepted"), ok},
+                {QStringLiteral("h4Accepted"), false}}, outPath);
+            std::fflush(stdout);
+            std::fflush(stderr);
+            std::_Exit(ok ? 0 : 3);
         }
 
         // U3 (Sol37 v2): xuat ban do ky vieng (TrCmd) nhanh, khong can tai lieu,
@@ -1481,6 +1985,9 @@ int run(QApplication& app)
                 o[QStringLiteral("dialog")] = QJsonValue(QJsonValue::Null);
             }
             o[QStringLiteral("changed")] = changed;
+            if (name == QStringLiteral("view.navpane")) {
+                o[QStringLiteral("navigationPane")] = navigationPaneState(w);
+            }
             emitJson(o, outPath);
             std::fflush(stdout);
             std::fflush(stderr);
@@ -1574,6 +2081,8 @@ int run(QApplication& app)
         }
 
         return 0;
+    } catch (const EditEvidenceFailure&) {
+        return 3;
     } catch (...) {
         QJsonObject o;
         o[QStringLiteral("ok")] = false;

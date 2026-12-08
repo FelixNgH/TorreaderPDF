@@ -8,6 +8,10 @@
 #include "core/FeedbackVideo.h"    // TR-A1
 #include "ui/BrandTheme.h"
 #include <QElapsedTimer>
+#include "core/StartupTiming.h"
+#include "core/EditPhaseAudit.h"
+#include "core/ShutdownAudit.h"
+#include "core/StartupAuditProfile.h"
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
@@ -30,6 +34,7 @@
 #include <QFontDatabase>
 #include <QFile>
 #include <QFileInfo>
+#include <QStandardPaths>
 #include <QTextStream>
 #include <QDateTime>
 #include <QMenu>
@@ -77,13 +82,16 @@ public:
 #include "ui/UiAutomation.h"
 #include "ui/CommandRegistry.h"
 #include <QSemaphore>
+#include <QtConcurrent/QtConcurrentRun>
 #include "ui/ContinuousView.h"
+#include "ui/StartupViewAudit.h"
 #include "../tests/comment_tools_probe.h"
 #include "../tests/early_markup_probe.h"
 #include "../tests/heavy_visual_retry_probe.h"
 #include "../tests/markup_priority_probe.h"
 #include "../tests/pending_trim_probe.h"
 #include "../tests/text_markup_queue_probe.h"
+#include "../tests/edit/AnnotationVisualCacheProbe.h"
 #include <QOpenGLWidget>
 #include "ui/AboutDialog.h"
 #include "ui/ThemeTokens.h"
@@ -114,6 +122,7 @@ public:
 #include "ui/InfoDialog.h"
 #include "ui/AttachDialog.h"
 #include "core/PdfRenderer.h"
+#include "ui/RendererTeardownProbe.h"
 #include "core/PdfSigner.h"
 #include "core/TextSearch.h"
 #include "core/TextSelection.h"
@@ -225,6 +234,36 @@ static inline void trHashAdd(QCryptographicHash& h, const char* d, qsizetype n) 
 static QFile   g_logFile;
 static QMutex  g_logMutex;
 
+static void trFlushStdio(int rc, const char* route) {
+    tr::shutdownaudit::mark("stdio-flush", "begin", route, rc);
+    const int result = fflush(nullptr);
+    const int error = result == 0 ? 0 : errno;
+    tr::shutdownaudit::mark("stdio-flush", "end", route, rc, result, error);
+}
+
+static void trCloseLogAndTerminate(int rc, const char* route) {
+    tr::shutdownaudit::mark("text-log-flush", "begin", route, rc);
+    const bool flushed = g_logFile.flush();
+    tr::shutdownaudit::mark("text-log-flush", "end", route, rc, flushed,
+                           flushed ? 0 : static_cast<quint64>(g_logFile.error()));
+    tr::shutdownaudit::mark("text-log-close", "begin", route, rc);
+    g_logFile.close();
+    tr::shutdownaudit::mark("text-log-close", "end", route, rc, !g_logFile.isOpen(),
+                           static_cast<quint64>(g_logFile.error()));
+#ifdef Q_OS_WIN
+    tr::shutdownaudit::mark("self-terminate", "begin", route, rc);
+    if (!::TerminateProcess(::GetCurrentProcess(), static_cast<UINT>(rc))) {
+        const DWORD error = ::GetLastError();
+        tr::shutdownaudit::mark("self-terminate", "end", route, rc, 0, error);
+        tr::shutdownaudit::mark("crt-exit-fallback", "begin", route, rc);
+        ::_exit(rc);
+    }
+#else
+    tr::shutdownaudit::mark("crt-exit-fallback", "begin", route, rc);
+    _exit(rc);
+#endif
+}
+
 static void logHandler(QtMsgType type, const QMessageLogContext&, const QString& msg) {
     // The offscreen QA widget has no paint engine for QOpenGLWidget. Qt can emit
     // thousands of repetitive inactive-painter warnings while processing queued
@@ -286,7 +325,59 @@ static void trWriteLogTail(const wchar_t* dst) {
     DWORD w = 0; WriteFile(out, buf + start, n - start, &w, nullptr); CloseHandle(out);
 }
 static DWORD g_crashTid = 0;   // luong gap loi (luong ghi dump chay rieng, xem trCrashFilter)
+static void trCrashAppend(const wchar_t* path, const char* text, DWORD length) {
+    HANDLE file = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(file, text, length, &written, nullptr);
+        CloseHandle(file);
+    }
+}
+// Keep the first exception receipt independent of Qt, its file/mutex and
+// DbgHelp/loader work. A stalled dump must not hide the faulting identity.
+static void trCrashProgress(EXCEPTION_POINTERS* ep, const char* stage,
+                            DWORD result = 0, DWORD error = 0) {
+    const DWORD savedError = GetLastError();
+    FILETIME born{}, exited{}, kernel{}, user{};
+    GetProcessTimes(GetCurrentProcess(), &born, &exited, &kernel, &user);
+    const auto creation = (static_cast<unsigned long long>(born.dwHighDateTime) << 32)
+                        | born.dwLowDateTime;
+    const auto* record = ep ? ep->ExceptionRecord : nullptr;
+    const auto* context = ep ? ep->ContextRecord : nullptr;
+    unsigned long long ip = 0, sp = 0;
+#if defined(_M_X64)
+    if (context) { ip = context->Rip; sp = context->Rsp; }
+#elif defined(_M_IX86)
+    if (context) { ip = context->Eip; sp = context->Esp; }
+#elif defined(_M_ARM64)
+    if (context) { ip = context->Pc; sp = context->Sp; }
+#endif
+    char line[640];
+    const int n = snprintf(line, sizeof line,
+        "[CRASH] stage=%s pid=%lu creation_filetime=%llu tid=%lu writer_tid=%lu "
+        "tick_ms=%llu code=0x%08lX addr=0x%llX ip=0x%llX sp=0x%llX result=%lu error=%lu\n",
+        stage, GetCurrentProcessId(), creation, g_crashTid, GetCurrentThreadId(),
+        static_cast<unsigned long long>(GetTickCount64()),
+        record ? record->ExceptionCode : 0ul,
+        record ? static_cast<unsigned long long>(reinterpret_cast<ULONG_PTR>(record->ExceptionAddress)) : 0ull,
+        ip, sp, result, error);
+    if (n > 0 && n < static_cast<int>(sizeof line)) {
+        // The sidecar is authoritative if another Qt log writer still has an
+        // old file position. Its name identifies this process creation/fault.
+        wchar_t progress[MAX_PATH];
+        const int pathLength = _snwprintf_s(progress, MAX_PATH, _TRUNCATE,
+            L"%ls\\torreader_%lu_%llu_%lu.progress.log", g_crashDir,
+            GetCurrentProcessId(), creation, g_crashTid);
+        if (pathLength > 0) trCrashAppend(progress, line, static_cast<DWORD>(n));
+        trCrashAppend(g_logPathW, line, static_cast<DWORD>(n));
+        DWORD written = 0;
+        WriteFile(GetStdHandle(STD_ERROR_HANDLE), line, static_cast<DWORD>(n), &written, nullptr);
+    }
+    SetLastError(savedError);
+}
 static void trCrashWrite(EXCEPTION_POINTERS* ep) {
+    trCrashProgress(ep, "worker-enter");
     const DWORD code = ep->ExceptionRecord->ExceptionCode;
     SYSTEMTIME st; GetLocalTime(&st);
     wchar_t base[MAX_PATH], logTxt[MAX_PATH];
@@ -294,14 +385,23 @@ static void trCrashWrite(EXCEPTION_POINTERS* ep) {
              st.wHour, st.wMinute, st.wSecond, GetCurrentProcessId());
     swprintf(g_crashDump, MAX_PATH, L"%ls.dmp", base);
     swprintf(logTxt, MAX_PATH, L"%ls.log.txt", base);
+    trCrashProgress(ep, "dump-open-begin");
     HANDLE f = CreateFileW(g_crashDump, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const DWORD openError = f == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    trCrashProgress(ep, "dump-open-end", f != INVALID_HANDLE_VALUE, openError);
     if (f != INVALID_HANDLE_VALUE) {
         MINIDUMP_EXCEPTION_INFORMATION mei{g_crashTid, ep, FALSE};
-        MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), f, MiniDumpWithIndirectlyReferencedMemory,
-                          &mei, nullptr, nullptr);
+        trCrashProgress(ep, "dump-write-begin");
+        const BOOL dumped = MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), f,
+            MiniDumpWithIndirectlyReferencedMemory, &mei, nullptr, nullptr);
+        const DWORD dumpError = dumped ? ERROR_SUCCESS : GetLastError();
+        trCrashProgress(ep, "dump-write-end", dumped, dumpError);
         CloseHandle(f);
     }
+    trCrashProgress(ep, "log-tail-begin");
     trWriteLogTail(logTxt);
+    trCrashProgress(ep, "log-tail-end");
+    trCrashProgress(ep, "module-lookup-begin");
     HMODULE m = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                        static_cast<LPCWSTR>(ep->ExceptionRecord->ExceptionAddress), &m);
@@ -312,16 +412,25 @@ static void trCrashWrite(EXCEPTION_POINTERS* ep) {
                            static_cast<unsigned long>(code), ep->ExceptionRecord->ExceptionAddress, mod,
                            static_cast<unsigned long long>(reinterpret_cast<ULONG_PTR>(ep->ExceptionRecord->ExceptionAddress)
                                                            - reinterpret_cast<ULONG_PTR>(m)), g_crashDump);
-    if (n > 0 && g_logFile.isOpen()) { g_logFile.write(line, n); g_logFile.flush(); }
+    if (n > 0 && n < static_cast<int>(sizeof line))
+        trCrashAppend(g_logPathW, line, static_cast<DWORD>(n));
+    trCrashProgress(ep, "worker-complete");
 }
 static DWORD WINAPI trCrashWorker(LPVOID p) { trCrashWrite(static_cast<EXCEPTION_POINTERS*>(p)); return 0; }
 // Owner 02/11: tran stack (de quy) lam bo loc chay tren stack da can => dmp 0 byte, khong co dong [CRASH]. Ghi tren luong RIENG (stack moi).
 static LONG WINAPI trCrashFilter(EXCEPTION_POINTERS* ep) {
     g_crashTid = GetCurrentThreadId();
+    trCrashProgress(ep, "exception");
+    trCrashProgress(ep, "worker-create-begin");
     if (HANDLE th = CreateThread(nullptr, 1u << 20, trCrashWorker, ep, 0, nullptr)) {
-        WaitForSingleObject(th, 120000);
+        trCrashProgress(ep, "worker-wait-begin");
+        const DWORD waited = WaitForSingleObject(th, 120000);
+        const DWORD waitError = waited == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
+        trCrashProgress(ep, "worker-wait-end", waited, waitError);
         CloseHandle(th);
     } else {
+        const DWORD createError = GetLastError();
+        trCrashProgress(ep, "worker-create-failed", 0, createError);
         trCrashWrite(ep);
     }
     return EXCEPTION_CONTINUE_SEARCH;   // de WER / exit code nhu cu
@@ -350,7 +459,15 @@ static void trTerminateHandler() {
 // khi tao MainWindow. Qua 10 MB thi doi ten thanh torreader.log.1 (ghi de).
 static void installTextLog() {
     QString path = QString::fromLocal8Bit(qgetenv("TORREADER_LOG"));
-    if (path.isEmpty()) path = QDir::tempPath() + QLatin1String("/torreader.log");
+    if (path.isEmpty()) {
+#if defined(TR_EDIT_BETA) && TR_EDIT_BETA
+        const auto directory = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+        QDir().mkpath(directory);
+        path = QDir(directory).filePath(QStringLiteral("torreader-edit-beta.log"));
+#else
+        path = QDir::tempPath() + QLatin1String("/torreader.log");
+#endif
+    }
     const QFileInfo fi(path);
     if (fi.exists() && fi.size() > 10 * 1024 * 1024) {
         const QString rotated = path + QLatin1String(".1");
@@ -364,7 +481,11 @@ static void installTextLog() {
     {
         QString la = qEnvironmentVariable("LOCALAPPDATA");
         if (la.isEmpty()) la = QDir::tempPath();
+#if defined(TR_EDIT_BETA) && TR_EDIT_BETA
+        const QString dir = QDir::toNativeSeparators(la + QLatin1String("/TorReader-Edit-Beta/crash"));
+#else
         const QString dir = QDir::toNativeSeparators(la + QLatin1String("/TorReader/crash"));
+#endif
         QDir().mkpath(dir);
         dir.left(MAX_PATH - 80).toWCharArray(g_crashDir);
         QDir::toNativeSeparators(QFileInfo(path).absolutePath() + QLatin1Char('/') + QFileInfo(path).fileName())
@@ -415,30 +536,31 @@ struct TRFileWriter {
 //   2. Không đụng đường ĐÓNG TAB (app vẫn chạy) — hàm này chỉ ở cuối vòng đời app.
 //   3. Bật `--thoat-cham` (xem Bisect.h) = đường CŨ, để CEO tái hiện crash.
 static void trThoatNhanh(int rc, MainWindow* w) {
+    tr::shutdownaudit::mark("event-loop-returned", "mark", "viewer", rc, trExitReady());
     if (trThoatCham()) {
         qDebug().noquote() << QStringLiteral("[thoat] duongCu rc=%1 lyDo=thoatCham").arg(rc);
+        tr::shutdownaudit::mark("normal-return-selected", "mark", "viewer", rc);
         return;   // đường cũ: chạy đủ hàm huỷ, crash 0x80000003 quay lại nếu có
     }
     if (!trExitReady()) {
         // Không đi qua closeEvent (qApp->quit() ở GateDialog, probe tự quit) ⇒
         // KHÔNG chắc việc bắt buộc đã xong ⇒ không giết, đi tiếp như cũ.
         qDebug().noquote() << QStringLiteral("[thoat] duongCu rc=%1 lyDo=closeEventChuaXong").arg(rc);
+        tr::shutdownaudit::mark("normal-return-selected", "mark", "viewer", rc);
         return;
     }
+    tr::shutdownaudit::mark("settings-sync", "begin", "viewer", rc);
     QSettings().sync();              // đẩy hết ghi QSettings còn treo (token, ngôn ngữ, ocr/root)
+    tr::shutdownaudit::mark("settings-sync", "end", "viewer", rc);
+    tr::shutdownaudit::mark("draft-cleanup", "begin", "viewer", rc);
     const int left = w ? w->removeDraftsForExit() : 0;
+    tr::shutdownaudit::mark("draft-cleanup", "end", "viewer", rc, left);
     if (left > 0)
         qWarning().noquote() << QStringLiteral("[thoat] banNhapConLai=%1 (handle PDFium con mo)").arg(left);
     const qint64 sauDon = trExitDoneClock().isValid() ? trExitDoneClock().elapsed() : -1;
     qDebug().noquote() << QStringLiteral("[thoat] nhanh rc=%1 sauDonMs=%2").arg(rc).arg(sauDon);
-    fflush(nullptr);                 // stdout + stderr (probe in ra đây) — TRƯỚC khi giết
-    g_logFile.flush();
-    g_logFile.close();
-#ifdef Q_OS_WIN
-    if (!::TerminateProcess(::GetCurrentProcess(), static_cast<UINT>(rc))) ::_exit(rc);
-#else
-    _exit(rc);
-#endif
+    trFlushStdio(rc, "viewer");
+    trCloseLogAndTerminate(rc, "viewer");
 }
 #endif
 
@@ -548,6 +670,8 @@ public:
         // doc lai sau do la use-after-free (SIGSEGV o memcycle-probe khi bat TORREADER_GUILOCK).
         const char* cls = recv ? recv->metaObject()->className() : "?";
         const int evType = int(ev->type());
+        tr::editphase::Scope layoutPhase("main-window-layout",0,0,-1,0,
+            evType==QEvent::LayoutRequest && qstrcmp(cls,"MainWindow")==0);
         QElapsedTimer t; t.start();
         const bool r = QApplication::notify(recv, ev);
         const qint64 ms = t.elapsed();
@@ -660,7 +784,9 @@ static int trMainImpl(int argc, char* argv[]) {
     QApplication::setHighDpiScaleFactorRoundingPolicy(
         Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
 
+    trstartup::mark("qt-application-begin");
     TrProbeApp app(argc, argv);
+    trstartup::mark("qt-application-end");
     // ── TR-A2: chờ việc chạy nền của pool xong TRƯỚC khi QCoreApplication bị huỷ ──
     // Đo được (twotab-probe, bản đóng gói 10/11): sau khi in "TWOTAB: DONE" thì
     //   [closeorder] LIB-DESTROY …
@@ -675,18 +801,64 @@ static int trMainImpl(int argc, char* argv[]) {
     struct WaitPoolAtExit {
         ~WaitPoolAtExit() { QThreadPool::globalInstance()->waitForDone(3000); }
     } waitPoolAtExit;
+#if defined(TR_EDIT_BETA) && TR_EDIT_BETA
+    app.setApplicationName("TorReader PDF Edit Beta");
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+#else
     app.setApplicationName("TorReader PDF");
-    BrandTheme::loadFonts(); { QFont f(BrandTheme::bodyFamily()); if (!QFontDatabase::families().contains(BrandTheme::bodyFamily())) f.setFamily("Segoe UI"); f.setPixelSize(13); app.setFont(f); }
-    app.setApplicationVersion(FELIXPDF_VERSION);
+#endif
+    app.setApplicationVersion(TR_DISPLAY_VERSION);
     app.setOrganizationName("Loc Nguyen Huy");
     app.setOrganizationDomain("torreader.cloud");
+    trstartup::configureAuditProfile();
+    installTextLog();
+    trstartup::mark("text-log-ready");
+#ifndef TORREADER_NO_PDFIUM
+    QStringList filesToOpen;
+    std::unique_ptr<SingleInstance> instance;
+    const auto arguments = QCoreApplication::arguments().mid(1);
+    const auto startInstance = [&] {
+        for (const auto& argument : arguments)
+            if (!argument.isEmpty() && !argument.startsWith(QLatin1String("--")))
+                filesToOpen.append(QFileInfo(argument).absoluteFilePath());
+        instance = std::make_unique<SingleInstance>(SingleInstance::userName());
+        trstartup::mark("single-instance-begin");
+        const auto result = instance->start(filesToOpen);
+        trstartup::mark("single-instance-end");
+        if (result == SingleInstance::Forwarded) trstartup::mark("single-instance-forwarded");
+        return result;
+    };
+    // Explorer launches only need the IPC endpoint. Leave command/probe modes
+    // on their existing paths; a secondary must not initialize the viewer.
+    const bool normalLaunch = std::none_of(arguments.cbegin(), arguments.cend(),
+        [](const QString& argument) { return argument.startsWith(QLatin1String("--")); });
+    if (normalLaunch) {
+        g_trRealAppPath = true;
+        const auto result = startInstance();
+        if (result == SingleInstance::Forwarded) return 0;
+        if (result == SingleInstance::Failed) {
+            qCritical() << "Cannot connect to the running TorReader window";
+            return 1;
+        }
+    }
+#endif
     {
+        trstartup::Scope timing("brand-fonts");
+        BrandTheme::loadFonts();
+    }
+    {
+        trstartup::Scope timing("system-font-families");
+        QFont f(BrandTheme::bodyFamily());
+        if (!QFontDatabase::families().contains(BrandTheme::bodyFamily())) f.setFamily("Segoe UI");
+        f.setPixelSize(13);
+        app.setFont(f);
+    }
+    {
+        trstartup::Scope timing("legacy-settings");
         QSettings settings;
         legacysettings::removeExternalAi(settings);
         legacysettings::removeExternalAi(extfeat::settings());
-        QSettings fallback(QSettings::IniFormat, QSettings::UserScope,
-                           QStringLiteral("TorReader"), QStringLiteral("ext"));
-        legacysettings::removeExternalAi(fallback);
+        legacysettings::removeExternalAi(extfeat::userSettings());
     }
 
     // ── TR-RC4 — CÀI HANDLER GHI LOG **TRƯỚC** MỌI DÒNG CHẨN ĐOÁN ───────────────
@@ -700,7 +872,6 @@ static int trMainImpl(int argc, char* argv[]) {
     // không có biến đó ⇒ mất. Vì vậy gốc là THỨ TỰ cài handler, không phải watchdog.
     // Nay handler được cài ngay khi đã có tên + phiên bản app (dòng trên), tức trước
     // cả EarlyOpen và trước watchdog ⇒ mọi dòng chẩn đoán đều vào tệp.
-    installTextLog();
     qDebug() << "[gate] app version =" << FELIXPDF_VERSION;
 
     // TORREADER_HEADLESS=1: bộ lọc sự kiện MỨC APP chặn QEvent::Show của MỌI
@@ -4789,7 +4960,7 @@ static int trMainImpl(int argc, char* argv[]) {
                 else
                     d += QStringLiteral(" stroke=none");
                 d += QStringLiteral(" sw=") + QString::number(double(s.sw), 'f', 3);
-                d += QStringLiteral(" drawMode=") + QString::number(s.fillMode) + (s.hasStroke ? QStringLiteral("+stroke") : QStringLiteral());
+                d += QStringLiteral(" drawMode=") + QString::number(s.fillMode) + (s.hasStroke ? QStringLiteral("+stroke") : QString());
                 if (!s.dash.isEmpty()) {
                     d += QStringLiteral(" dash=[");
                     for (int i = 0; i < s.dash.size(); ++i) {
@@ -6130,14 +6301,17 @@ static int trMainImpl(int argc, char* argv[]) {
     // Probe giao dien (SPEC_PROBE_LOG_SNAPSHOT muc 4): mo cua so that (ke ca
     // theme), nap pdf, cho waitMs roi lam DUNG viec cua muc 3 nhung ghi ra
     // <outdir>/uiprobe.png + <outdir>/uiprobe.txt. Dung lai khuon --guiprobe.
-    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--uiprobe")) {
-        const QString inputPath = QString::fromLocal8Bit(argv[2]);
-        const QString outDir    = QString::fromLocal8Bit(argv[3]);
-        int waitMs = (argc >= 5) ? QString::fromLocal8Bit(argv[4]).toInt() : 8000;
+    if (argc >= 4 && QCoreApplication::arguments().value(1) == QLatin1String("--uiprobe")) {
+        // Qt preserves Windows Unicode paths; narrow argv can lose Vietnamese
+        // characters and leave the probe waiting in a failed-open modal dialog.
+        const auto probeArguments = QCoreApplication::arguments();
+        const QString inputPath = probeArguments.value(2);
+        const QString outDir    = probeArguments.value(3);
+        int waitMs = (argc >= 5) ? probeArguments.value(4).toInt() : 8000;
         if (waitMs <= 0) waitMs = 8000;   // mac dinh 8000, khong phai 3000
         int shotTab = -1;
         if (argc >= 6) {
-            const int val = QString::fromLocal8Bit(argv[5]).toInt();
+            const int val = probeArguments.value(5).toInt();
             if (val >= 0 && val <= 5)
                 shotTab = val;
         }
@@ -6411,6 +6585,9 @@ static int trMainImpl(int argc, char* argv[]) {
     // tu dong dong hop thoai/menu bat ra. Bao: ten · bat/tat · ms tu luc bam toi luc co cua so (phan hoi) · so cua so da dong · song.
     // PASS = khong sap, moi muc co luot chay; "-" = khong mo tep (muc can tep phai mo di).
     if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--tools-menu-selftest")) {
+        // This path intentionally exercises the complete MainWindow/QApplication
+        // teardown and lets the process return normally for shutdown diagnostics.
+        g_trRealAppPath = true;
         const QString inputPath = QString::fromLocal8Bit(argv[2]);
         const QString outDir = argc >= 4 ? QString::fromLocal8Bit(argv[3]) : QString();
         auto say = [](const QString& m) {
@@ -6511,8 +6688,11 @@ static int trMainImpl(int argc, char* argv[]) {
     //   dat VIEWPROBE_GL=1 de chup framebuffer GL (Continuous khong bi trang).
     // Probe: lai che do xem lien tuc + zoom + trang de nghiem thu annot tren ban ve CAD nang
     if (argc >= 7 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--viewprobe")) {
-        QString inputPath = QString::fromLocal8Bit(argv[2]);
-        QString outPng = QString::fromLocal8Bit(argv[3]);
+        // Qt recovers the native Windows Unicode command line; narrow argv
+        // can already have replaced Vietnamese filename characters with '?'.
+        const QStringList probeArgs = QCoreApplication::arguments();
+        QString inputPath = probeArgs.value(2);
+        QString outPng = probeArgs.value(3);
         bool continuous = (QString::fromLocal8Bit(argv[4]) == QLatin1String("1"));
         bool zoomOk = false;
         double zoomPercent = QString::fromLocal8Bit(argv[5]).toDouble(&zoomOk);
@@ -8282,6 +8462,23 @@ static int trMainImpl(int argc, char* argv[]) {
     #include "ui/QualityTabRecoveryProbe.inc"
     #include "ui/DesktopRamProbe.inc"
     #include "ui/PageCacheMemoryProbe.inc"
+    #include "ui/DocumentLifetimeProbe.inc"
+    if (QCoreApplication::arguments().value(1) == QStringLiteral("--renderer-teardown-probe")) {
+        g_trRealAppPath = true;
+        const auto args = QCoreApplication::arguments();
+        if (args.size() != 3) return 2;
+        PdfDocument document;
+        if (!document.open(args[2])) return 2;
+        return runRendererTeardownProbe(document);
+    }
+    #include "ui/PagePrefetchCancelProbe.inc"
+    if (QCoreApplication::arguments().value(1) == QStringLiteral("--annotation-visual-cache-probe")) {
+        g_trRealAppPath = true;
+        const auto args = QCoreApplication::arguments();
+        if (args.size() != 3) return 2;
+        return annotationVisualCacheProbe::run(args[2]);
+    }
+    #include "ui/ContinuousConversionProbe.inc"
     #include "ui/ThumbnailMemoryProbe.inc"
     #include "ui/ThumbnailRenderSafetyProbe.inc"
     if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--twotab-probe")) {
@@ -8695,12 +8892,23 @@ static int trMainImpl(int argc, char* argv[]) {
         w.probeSetFastMode(true);
         QCoreApplication::processEvents();
 
-        w.openFile(inputPath);
+        w.openFile(inputPath, /*interactiveErrors=*/false);
 
         const int loops = qMax(waitMs / 50, 80);
         for (int i = 0; i < loops; ++i) {
             QCoreApplication::processEvents();
+            if (w.probeOpenDocCount() == 0) {
+                fprintf(stderr, "VIEWFAST_PROBE: FAIL cannot open %s\n", inputPath.toUtf8().constData());
+                return 2;
+            }
             QThread::msleep(50);
+        }
+
+        const auto* tab = w.currentTabForProbe();
+        if (!tab || !tab->doc || !tab->doc->isOpen() || tab->doc->pageCount() <= 0) {
+            fprintf(stderr, "VIEWFAST_PROBE: FAIL PDF did not open with pages: %s\n",
+                    inputPath.toUtf8().constData());
+            return 2;
         }
 
         QPixmap pm = w.grab();
@@ -11742,9 +11950,21 @@ static int trMainImpl(int argc, char* argv[]) {
         return overallOk ? 0 : 1;
     }
 
-    if (UiAutomation::requested(QCoreApplication::arguments()))
-        return UiAutomation::run(app);
-    trWarmGl();
+    if (UiAutomation::requested(QCoreApplication::arguments())) {
+        const QStringList args=QCoreApplication::arguments();
+        bool normalEditWorkflow=false;
+        for(int i=0;i<args.size();++i){
+            if(args.at(i)==QStringLiteral("--run") && i+1<args.size())normalEditWorkflow=args.at(i+1)==QStringLiteral("edit.workflow");
+            else if(args.at(i).startsWith(QStringLiteral("--run=")))normalEditWorkflow=args.at(i).mid(6)==QStringLiteral("edit.workflow");
+        }
+        const int rc=UiAutomation::run(app);
+        if(normalEditWorkflow)g_trRealAppPath=true;
+        return rc;
+    }
+    if (filesToOpen.isEmpty()) {
+        trstartup::Scope timing("warm-gl");
+        trWarmGl();
+    }
 
     // ══════════════════════════════════════════════════════════════════════════
     // TR-AG1 (SPEC_AGENTIC 2026-11-08) — probe nghiệm thu 3 tính năng mở rộng
@@ -14194,43 +14414,100 @@ static int trMainImpl(int argc, char* argv[]) {
     }
 
     g_trRealAppPath = true;   // LƯỢT 36: đường app thật — thoát như cũ, KHÔNG fast-kill
-    QStringList filesToOpen;
-    for (const auto& argument : QCoreApplication::arguments().mid(1))
-        if (!argument.isEmpty() && !argument.startsWith(QLatin1String("--")))
-            filesToOpen.append(QFileInfo(argument).absoluteFilePath());
-    SingleInstance instance(SingleInstance::userName());
-    const auto instanceResult = instance.start(filesToOpen);
-    if (instanceResult == SingleInstance::Forwarded) return 0;
-    if (instanceResult == SingleInstance::Failed) {
-        qCritical() << "Cannot connect to the running TorReader window";
-        return 1;
+    if (!instance) {
+        const auto result = startInstance();
+        if (result == SingleInstance::Forwarded) return 0;
+        if (result == SingleInstance::Failed) {
+            qCritical() << "Cannot connect to the running TorReader window";
+            return 1;
+        }
     }
     qInfo() << "[instance] primary pid=" << QCoreApplication::applicationPid();
     // A secondary invocation forwards paths before loading any PDFium document.
     if (!filesToOpen.isEmpty() && qEnvironmentVariableIsEmpty("TORREADER_NO_EARLY"))
         EarlyOpen::start(filesToOpen.first());
+    trstartup::mark("main-window-begin");
     MainWindow window;
+    trstartup::mark("main-window-end");
     window.setWindowTitle("TorReader PDF " TR_DISPLAY_VERSION);
     window.resize(1280, 800);
     window.show();
+    trstartup::mark("window-show-returned");
     // DB-GD v7 (WIN0): ve khung (menu/toolbar/rail) NGAY truoc khi openFile chay dong bo tren luong UI —
     // truoc day cua so hien khung tieu de + client TRANG vai giay tren Windows (Sol: anh 3 s trang 100%).
-    window.repaint();
-    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
-    window.prewarmGl();   // DB-ZOOMNET2: khoi tao GL luc con o man Welcome
+    {
+        trstartup::Scope timing("window-first-repaint");
+        window.repaint();
+    }
+    const auto openInitialFiles = [&] {
+        // Qt arguments preserve Windows Unicode, including Explorer paths.
+        trstartup::mark("initial-open-begin");
+        for (const auto& file : filesToOpen) window.openFile(file);
+        trstartup::mark("initial-open-returned");
+    };
+    // openFile starts asynchronous PDF loading. Queue it before welcome/recent
+    // work can occupy the first event pass; the actual view creates its GL
+    // context when needed, without a throwaway welcome-view warm-up first.
+    if (!filesToOpen.isEmpty()) openInitialFiles();
+    {
+        trstartup::Scope timing("window-first-process-events");
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+    }
+    trstartup::mark("window-first-event-pass");
+    if (filesToOpen.isEmpty()) window.prewarmGl();
+    trstartup::mark("window-prewarm-end");
     // 1027 (muc 6.3): prewarm GL (~90 ms) + phan DONG BO cua openFile (~160 ms) tren cung mot luot
     // xu ly su kien = mot cu dung 250–290 ms o nhip dau tien. Nhuong vong lap giua hai viec de moi
     // cu < 200 ms (khong doi thu tu hay ket qua).
-    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+    {
+        trstartup::Scope timing("window-second-process-events");
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+    }
 
-    // Qt arguments preserve Windows Unicode; initial and forwarded paths use the same list.
-    for (const auto& file : filesToOpen) window.openFile(file);
-    instance.onOpen([&window](const QStringList& files) {
+    if (filesToOpen.isEmpty()) openInitialFiles();
+    instance->onOpen([&window](const QStringList& files) {
         for (const auto& file : files) window.openFile(file);
         if (window.isMinimized()) window.showNormal();
         window.raise(); window.activateWindow();
         qInfo() << "[instance] accepted tabs=" << window.probeTabCount();
+        trstartup::mark("forwarded-open-returned");
     });
+    if (trstartup::enabled()) {
+        // Observe the normal viewer without substituting the automation/probe
+        // open path. A raster at the current scale is a readiness proxy; the
+        // offscreen platform cannot prove native visibility or visual sharpness.
+        auto* audit = qEnvironmentVariableIsEmpty("TR_STARTUP_AUDIT_RASTER")
+                && qEnvironmentVariableIsEmpty("TR_STARTUP_AUDIT_STATE")
+            ? nullptr : new StartupViewAudit(window);
+        auto* timer = new QTimer(&window);
+        timer->setInterval(20);
+        auto lastTick = std::make_shared<QElapsedTimer>();
+        lastTick->start();
+        QObject::connect(timer, &QTimer::timeout, &window, [&, timer, lastTick, audit] {
+            const auto gap = lastTick->restart();
+            if (gap > 200) {
+                std::fprintf(stderr, "[startup-heartbeat] gap_ms=%lld\n", static_cast<long long>(gap));
+                std::fflush(stderr);
+            }
+            auto* view = window.findChild<ContinuousView*>();
+            if (!window.probeContinuousVisible() || !view || !view->hasPageImage(0)) return;
+            const double target = view->zoom() * view->devicePixelRatioF();
+            if (view->pageImageScale(0) + 0.01 < target) return;
+            trstartup::mark("first-page-target-scale-raster");
+            if (audit) audit->captureRaster(view);
+            const QString shot = qEnvironmentVariable("TR_STARTUP_AUDIT_SHOT");
+            if (!shot.isEmpty()) window.grab().save(shot, "PNG");
+            timer->stop();
+        });
+        timer->start();
+        const int exitMs = qEnvironmentVariableIntValue("TR_STARTUP_AUDIT_EXIT_MS");
+        if (exitMs > 0) QTimer::singleShot(exitMs, &window, [audit, &window] {
+            if (audit) audit->recordGuards("before-timed-close");
+            tr::shutdownaudit::mark("close-request", "begin", "viewer", 0);
+            const bool closed = window.close();
+            tr::shutdownaudit::mark("close-request", "end", "viewer", 0, closed);
+        });
+    }
 #endif
 
     // 0927 LƯỢT 11 — điểm đặt THOÁT NHANH của app thật. exec() trả về ⇔ cửa sổ đã
@@ -14238,6 +14515,7 @@ static int trMainImpl(int argc, char* argv[]) {
     // exec() không trả về) ⇒ mọi việc bắt buộc xong, an toàn để huỷ tiến trình.
     // `window` là biến cục bộ ⇒ lệnh này CỐ TÌNH chạy TRƯỚC hàm huỷ của nó.
     g_trStallArm = true;
+    trstartup::mark("event-loop-enter");
     const int rc = app.exec();
     trThoatNhanh(rc, &window);
     return rc;
@@ -14246,16 +14524,28 @@ static int trMainImpl(int argc, char* argv[]) {
 // 🔴 LƯỢT 36 (mục 0) — wrapper: probe về tới đây là CÒN task nền sống ⇒ giết tiến
 // trình sau khi flush, không chạy hàm huỷ (xem g_trRealAppPath ở đầu file).
 int main(int argc, char* argv[]) {
+    // A version query must finish before constructing Qt widgets, touching a
+    // profile, or forwarding arguments to an existing viewer.
+    for (int i = 1; i < argc; ++i) {
+        if (qstrcmp(argv[i], "--version") == 0) {
+            fputs("TorReader PDF " TR_DISPLAY_VERSION "\n", stdout);
+            return fflush(stdout) == 0 ? 0 : 1;
+        }
+    }
+    trstartup::mark("main-enter");
     const int rc = trMainImpl(argc, argv);
-    if (g_trRealAppPath) return rc;   // app thật: trThoatNhanh đã xử lý (hoặc --thoat-cham)
-    fflush(nullptr);                  // stdout+stderr của probe → file .txt của bat
+    if (g_trRealAppPath) {
+        tr::shutdownaudit::mark("normal-main-return", "mark", "normal", rc);
+        if(qEnvironmentVariableIsSet("TR_EDIT_SHUTDOWN_AUDIT")){
+            fputs("[shutdown] normal-main-return\n",stderr);
+            fflush(stderr);
+        }
+        return rc;   // app thật hoặc probe shutdown: không dùng fast-exit wrapper
+    }
+    trFlushStdio(rc, "probe");         // stdout+stderr của probe → file .txt của bat
+    tr::shutdownaudit::mark("settings-sync", "begin", "probe", rc);
     QSettings().sync();               // settings probe vừa đổi (dark mode…) không mất
-    g_logFile.flush();
-    g_logFile.close();
-#ifdef Q_OS_WIN
-    if (!::TerminateProcess(::GetCurrentProcess(), static_cast<UINT>(rc))) ::_exit(rc);
-#else
-    _exit(rc);
-#endif
+    tr::shutdownaudit::mark("settings-sync", "end", "probe", rc);
+    trCloseLogAndTerminate(rc, "probe");
     return rc;   // không tới được
 }

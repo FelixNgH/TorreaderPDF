@@ -12,6 +12,7 @@
 #include <QHash>
 #include <QRectF>
 #include <QString>
+#include <memory>
 #include "annotations/AnnotationManager.h"
 #include "core/PdfDocument.h"
 #include "core/PdfRenderer.h"
@@ -250,10 +251,11 @@ private:
     // `doItemsLayout` đang chạy ⇒ đọc vùng cũ.
     QTimer        m_scrollDebounce;
     int           m_currentPage = -1;
-    QAtomicInt    m_contentGen{0};
-    QAtomicInt    m_bookmarkGen{0};
-    QAtomicInt    m_propsGen{0};
-    QAtomicInt    m_sigGen{0};
+    // Workers own their cancellation state, never the QWidget containing it.
+    std::shared_ptr<QAtomicInt> m_contentGen = std::make_shared<QAtomicInt>(0);
+    std::shared_ptr<QAtomicInt> m_bookmarkGen = std::make_shared<QAtomicInt>(0);
+    std::shared_ptr<QAtomicInt> m_propsGen = std::make_shared<QAtomicInt>(0);
+    std::shared_ptr<QAtomicInt> m_sigGen = std::make_shared<QAtomicInt>(0);
     AnnotationManager* m_annotMgr   = nullptr;
     int                m_annotPages = 0;
     QColor       m_annColor = Qt::red; // bb-ok: mau du lieu nguoi dung chon

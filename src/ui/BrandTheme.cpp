@@ -9,12 +9,17 @@
 #include <QAction>
 #include <QLineEdit>
 #include <QIcon>
+#include <QIconEngine>
 #include <QPainter>
 #include <QPalette>
 #include <QPixmap>
+#include <QPixmapCache>
 #include <QRegularExpression>
 #include <QStandardPaths>
+#include <QStyle>
+#include <QStyleOption>
 #include <QSvgRenderer>
+#include <utility>
 
 namespace BrandTheme {
 
@@ -244,10 +249,7 @@ QStringList fontReport() {
 static QString svgRgb(const QColor& c) { return c.name(QColor::HexRgb); }
 static qreal svgOpacity(const QColor& c) { return c.alphaF(); }
 
-static QPixmap renderSvg(const QString& path, const QColor& color, int nominal, qreal dpr) {
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) return QPixmap();
-    QByteArray data = file.readAll();
+static QPixmap renderSvgData(const QByteArray& data, const QColor& color, const QSize& size, qreal dpr) {
     QString svg = QString::fromUtf8(data);
     svg.replace("stroke=\"currentColor\"",
                 QString("stroke=\"%1\" stroke-opacity=\"%2\"")
@@ -258,14 +260,67 @@ static QPixmap renderSvg(const QString& path, const QColor& color, int nominal, 
     QSvgRenderer renderer(svg.toUtf8());
     if (!renderer.isValid()) return QPixmap();
 
-    int phys = qRound(nominal * dpr);
-    QPixmap pix(phys, phys);
+    QPixmap pix(qMax(1, qRound(size.width() * dpr)), qMax(1, qRound(size.height() * dpr)));
     pix.setDevicePixelRatio(dpr);
     pix.fill(Qt::transparent);
     QPainter painter(&pix);
-    renderer.render(&painter, QRectF(0, 0, nominal, nominal));
+    renderer.render(&painter, QRectF(QPointF(), QSizeF(size)));
     painter.end();
     return pix;
+}
+
+static QPixmap renderSvg(const QString& path, const QColor& color, int nominal, qreal dpr) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return QPixmap();
+    return renderSvgData(file.readAll(), color, QSize(nominal, nominal), dpr);
+}
+
+namespace {
+// Keep the SVG and its theme colours until Qt actually paints an icon. Building
+// every size/state here used to rasterize 9-12 bitmaps per toolbar/menu action
+// before the first window could be shown. QPixmapCache bounds the on-demand
+// bitmap memory across icons and DPI changes.
+class SvgIconEngine final : public QIconEngine {
+public:
+    SvgIconEngine(QByteArray data, QString key, QColor normal, QColor disabled,
+                  QColor active, QColor checkedActive, bool singleColor = false)
+        : m_data(std::move(data)), m_key(std::move(key)), m_normal(normal),
+          m_disabled(disabled), m_active(active), m_checkedActive(checkedActive), m_singleColor(singleColor) {}
+
+    QIconEngine* clone() const override { return new SvgIconEngine(*this); }
+    bool isNull() override { return m_data.isEmpty(); }
+    QSize actualSize(const QSize& size, QIcon::Mode, QIcon::State) override { return size; }
+    QPixmap pixmap(const QSize& size, QIcon::Mode mode, QIcon::State state) override {
+        return scaledPixmap(size, mode, state, 1.0);
+    }
+    QPixmap scaledPixmap(const QSize& size, QIcon::Mode mode, QIcon::State state, qreal scale) override {
+        if (size.isEmpty() || scale <= 0.0) return {};
+        const QColor color = mode == QIcon::Disabled ? m_disabled
+            : mode == QIcon::Active ? (state == QIcon::On ? m_checkedActive : m_active) : m_normal;
+        const QString key = QStringLiteral("tr-brand/%1/%2/%3x%4/%5/%6")
+            .arg(m_key, color.name(QColor::HexArgb)).arg(size.width()).arg(size.height()).arg(scale).arg(int(mode));
+        QPixmap pix;
+        if (!QPixmapCache::find(key, &pix)) {
+            pix = renderSvgData(m_data, color, size, scale);
+            if (!pix.isNull() && ((m_singleColor && mode != QIcon::Normal) || mode == QIcon::Selected)) {
+                QStyleOption option;
+                option.palette = qApp->palette();
+                pix = qApp->style()->generatedIconPixmap(mode, pix, &option);
+            }
+            if (!pix.isNull()) QPixmapCache::insert(key, pix);
+        }
+        return pix;
+    }
+    void paint(QPainter* painter, const QRect& rect, QIcon::Mode mode, QIcon::State state) override {
+        const auto pix = scaledPixmap(rect.size(), mode, state, painter->device()->devicePixelRatioF());
+        painter->drawPixmap(rect, pix);
+    }
+private:
+    QByteArray m_data;
+    QString m_key;
+    QColor m_normal, m_disabled, m_active, m_checkedActive;
+    bool m_singleColor;
+};
 }
 
 QIcon icon(const QString& name) {
@@ -275,7 +330,7 @@ QIcon icon(const QString& name) {
 
     QString path = QString(":/brand/icons/%1.svg").arg(name);
     QFile file(path);
-    if (!file.exists()) {
+    if (!file.open(QIODevice::ReadOnly)) {
         cache[cacheKey] = QIcon();
         return QIcon();
     }
@@ -285,22 +340,9 @@ QIcon icon(const QString& name) {
     QColor dColor = disabledStroke(t);
     QColor activeColor = toColor(t.cTxt);
 
-    QIcon ico;
-    const int nominals[3] = { 20, 30, 40 };
-    const qreal dprs[3] = { 1.0, 1.5, 2.0 };
-    for (int i = 0; i < 3; ++i) {
-        QPixmap pn = renderSvg(path, normalColor, nominals[i], dprs[i]);
-        QPixmap pd = renderSvg(path, dColor, nominals[i], dprs[i]);
-        QPixmap pa = renderSvg(path, activeColor, nominals[i], dprs[i]);
-        if (!pn.isNull()) ico.addPixmap(pn, QIcon::Normal, QIcon::Off);
-        if (!pd.isNull()) ico.addPixmap(pd, QIcon::Disabled, QIcon::Off);
-        if (!pa.isNull()) ico.addPixmap(pa, QIcon::Active, QIcon::Off);
-        // Nut dang bat (nen accent dac o Toi/HC) + re chuot: icon cTxt xanh tren nen xanh gan nhu mat ⇒ giu trang.
-        if (mode() != Mode::Light) {
-            QPixmap pw = renderSvg(path, QColor(Qt::white), nominals[i], dprs[i]);
-            if (!pw.isNull()) ico.addPixmap(pw, QIcon::Active, QIcon::On);
-        }
-    }
+    // Checked hover stays white on the solid accent background in Dark/HC.
+    const QColor checkedActive = mode() == Mode::Light ? activeColor : QColor(Qt::white);
+    QIcon ico(new SvgIconEngine(file.readAll(), cacheKey, normalColor, dColor, activeColor, checkedActive));
 
     cache[cacheKey] = ico;
     return ico;
@@ -314,15 +356,9 @@ QIcon iconColored(const QString& name, const QColor& c) {
     if (hit != cache.constEnd()) return *hit;
     QString path = QString(":/brand/icons/%1.svg").arg(name);
     QFile file(path);
-    if (!file.exists()) return QIcon();
+    if (!file.open(QIODevice::ReadOnly)) return QIcon();
 
-    QIcon ico;
-    const int nominals[3] = { 20, 30, 40 };
-    const qreal dprs[3] = { 1.0, 1.5, 2.0 };
-    for (int i = 0; i < 3; ++i) {
-        QPixmap pn = renderSvg(path, c, nominals[i], dprs[i]);
-        if (!pn.isNull()) ico.addPixmap(pn, QIcon::Normal, QIcon::Off);
-    }
+    QIcon ico(new SvgIconEngine(file.readAll(), key, c, c, c, c, true));
     cache.insert(key, ico);
     return ico;
 }

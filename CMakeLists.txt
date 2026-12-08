@@ -1,5 +1,10 @@
 cmake_minimum_required(VERSION 3.25)
-project(TorReader VERSION 2.5.0 LANGUAGES CXX)
+option(TR_EDIT_BETA "Build the isolated offline Edit PDF beta" OFF)
+if(TR_EDIT_BETA)
+    project(TorReader VERSION 2.6.0 LANGUAGES CXX)
+else()
+    project(TorReader VERSION 2.5.0 LANGUAGES CXX)
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -389,6 +394,10 @@ if(NOT TORREADER_NO_PDFIUM)
 endif()
 
 # ── Windows version resource (single source of truth = PROJECT_VERSION) ───────
+set(TR_RESOURCE_VERSION "${PROJECT_VERSION}.0")
+if(TR_EDIT_BETA)
+    set(TR_RESOURCE_VERSION "${PROJECT_VERSION}-edit-beta")
+endif()
 configure_file(
     resources/torreader_version.h.in
     ${CMAKE_CURRENT_BINARY_DIR}/torreader_version.h
@@ -418,6 +427,9 @@ target_compile_definitions(TorReader PRIVATE
 
 if(TORREADER_STORE_BUILD)
     target_compile_definitions(TorReader PRIVATE TORREADER_STORE_BUILD)
+endif()
+if(TR_EDIT_BETA)
+    target_compile_definitions(TorReader PRIVATE TR_EDIT_BETA=1)
 endif()
 # TR-BETA1 — phải đặt SAU add_executable (lỗi lần cấu hình đầu: gọi trước target).
 if(TR_BETA_NO_AI)
@@ -495,6 +507,30 @@ add_custom_command(TARGET TorReader POST_BUILD
     COMMENT "TR-A1: copy feedback.conf beside TorReader.exe"
 )
 
+# Keep the engine static for tests and inside the optional UI module. The app
+# links only the small Qt host adapter; gate-off must not load editing code.
+if(NOT TORREADER_NO_PDFIUM)
+    find_package(harfbuzz CONFIG REQUIRED)
+    add_library(tr_edit STATIC src/edit/PdfContentEdit.cpp src/edit/EditSelection.cpp
+        src/edit/EditVectorContent.cpp src/edit/EditText.cpp)
+    target_include_directories(tr_edit PUBLIC src)
+    target_link_libraries(tr_edit PUBLIC Qt6::Core Qt6::Gui PRIVATE pdfium ${QPDF_TARGET}
+        harfbuzz::harfbuzz harfbuzz::harfbuzz-subset ZLIB::ZLIB)
+    add_library(tr_edit_ui STATIC src/edit/EditSelectionUi.cpp src/edit/EditE18Evidence.cpp
+        src/edit/EditFixEvidence.cpp src/edit/EditBetaEvidence.cpp)
+    target_include_directories(tr_edit_ui PUBLIC src)
+    target_link_libraries(tr_edit_ui PUBLIC tr_edit Qt6::Widgets PRIVATE Qt6::Concurrent pdfium)
+    add_library(tr_edit_module MODULE src/edit/EditSelectionModule.cpp)
+    target_link_libraries(tr_edit_module PRIVATE tr_edit_ui pdfium)
+    set_target_properties(tr_edit_module PROPERTIES PREFIX ""
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    if(WIN32)
+        target_compile_definitions(tr_edit PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    endif()
+    target_sources(TorReader PRIVATE src/ui/MainWindowEdit.cpp)
+    add_dependencies(TorReader tr_edit_module)
+endif()
+
 # ── Tests (optional, -DBUILD_TESTS=ON) ────────────────────────────────────────
 # TR-TH1: the page drag/drop regression test MUST run headless. The platform is
 # pinned to "offscreen" both here (CTest ENVIRONMENT) and in the test's main(),
@@ -502,6 +538,727 @@ add_custom_command(TARGET TorReader POST_BUILD
 if(BUILD_TESTS)
     enable_testing()
     find_package(Qt6 REQUIRED COMPONENTS Test)
+
+    # Core tests stay independent of TorReader/main; L1 UI uses an offscreen host.
+    if(NOT TORREADER_NO_PDFIUM)
+
+        add_executable(TestEditL0
+            tests/edit/TestEditL0.cpp
+            tests/edit_fixtures/EditFixtures.cpp)
+        target_include_directories(TestEditL0 PRIVATE tests)
+        target_link_libraries(TestEditL0 PRIVATE
+            tr_edit Qt6::Test pdfium ${QPDF_TARGET})
+        if(WIN32)
+            target_compile_definitions(tr_edit PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+            target_compile_definitions(TestEditL0 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+            # Dynamic, per-program WFP filters do not change the owner's
+            # firewall profiles and are removed by Windows when this exits.
+            add_executable(TestEditOffline tests/edit/TestEditOffline.cpp)
+            target_compile_definitions(TestEditOffline PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+            target_link_libraries(TestEditOffline PRIVATE Qt6::Core fwpuclnt rpcrt4)
+            add_dependencies(TestEditL0 TestEditOffline)
+        endif()
+        add_executable(TestEditGate tests/edit/TestEditGate.cpp)
+        target_include_directories(TestEditGate PRIVATE src)
+        target_link_libraries(TestEditGate PRIVATE Qt6::Core Qt6::Test)
+        add_dependencies(TestEditL0 TestEditGate)
+        add_executable(TestEditBetaGate tests/edit/TestEditGate.cpp)
+        target_include_directories(TestEditBetaGate PRIVATE src)
+        target_compile_definitions(TestEditBetaGate PRIVATE TR_EDIT_BETA=1)
+        target_link_libraries(TestEditBetaGate PRIVATE Qt6::Core Qt6::Test)
+        add_executable(TestEditEvidencePixels tests/edit/TestEditEvidencePixels.cpp)
+        target_include_directories(TestEditEvidencePixels PRIVATE src)
+        target_link_libraries(TestEditEvidencePixels PRIVATE Qt6::Gui Qt6::Test)
+        if(WIN32)
+            target_compile_definitions(TestEditEvidencePixels PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        endif()
+        add_test(NAME tr_edit_evidence_pixels COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditEvidencePixels>"
+            "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_evidence_pixels.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+        set_tests_properties(tr_edit_evidence_pixels PROPERTIES TIMEOUT 30
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+        add_executable(TestEditGlCapture tests/edit/TestEditGlCapture.cpp)
+        target_include_directories(TestEditGlCapture PRIVATE src)
+        target_link_libraries(TestEditGlCapture PRIVATE Qt6::OpenGLWidgets Qt6::Test)
+        if(WIN32)
+            target_compile_definitions(TestEditGlCapture PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        endif()
+        add_test(NAME tr_edit_gl_capture COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditGlCapture>"
+            "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_gl_capture.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+        set_tests_properties(tr_edit_gl_capture PROPERTIES TIMEOUT 60
+            SKIP_RETURN_CODE 77 SKIP_REGULAR_EXPRESSION "SKIP"
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+        add_executable(TestEditSharpRegion tests/edit/TestEditSharpRegion.cpp)
+        target_include_directories(TestEditSharpRegion PRIVATE src)
+        target_link_libraries(TestEditSharpRegion PRIVATE Qt6::Gui Qt6::Test pdfium)
+        if(WIN32)
+            target_compile_definitions(TestEditSharpRegion PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        endif()
+        add_test(NAME tr_edit_sharp_region COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditSharpRegion>"
+            "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_sharp_region.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+        set_tests_properties(tr_edit_sharp_region PROPERTIES TIMEOUT 60
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+        add_executable(TestEditL1 tests/edit/TestEditL1.cpp tests/edit_fixtures/EditFixtures.cpp)
+        target_include_directories(TestEditL1 PRIVATE tests)
+        target_link_libraries(TestEditL1 PRIVATE tr_edit Qt6::Test pdfium ${QPDF_TARGET})
+        add_executable(TestEditL2 tests/edit/TestEditL2.cpp tests/edit_fixtures/EditFixtures.cpp)
+        target_include_directories(TestEditL2 PRIVATE tests)
+        target_link_libraries(TestEditL2 PRIVATE tr_edit Qt6::Test pdfium ${QPDF_TARGET})
+        add_executable(TestEditFallbackFonts tests/edit/TestEditFallbackFonts.cpp tests/edit_fixtures/EditFixtures.cpp)
+        target_include_directories(TestEditFallbackFonts PRIVATE tests)
+        target_compile_definitions(TestEditFallbackFonts PRIVATE
+            "TR_EDIT_VIETNAMESE_FONT=\"${CMAKE_CURRENT_SOURCE_DIR}/resources/brand/fonts/BeVietnamPro-400.ttf\"")
+        target_link_libraries(TestEditFallbackFonts PRIVATE tr_edit Qt6::Test pdfium ${QPDF_TARGET})
+        if(WIN32)
+            target_compile_definitions(TestEditFallbackFonts PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        endif()
+        foreach(encoding standard winansi differences large-text gs-font nested-form unchanged)
+            foreach(mode new inc)
+                add_test(NAME tr_edit_fallbackFont_${encoding}_${mode} COMMAND ${CMAKE_COMMAND}
+                    "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditFallbackFonts>"
+                    "-DTEST_CASE=saveReopen:${encoding}-${mode}"
+                    "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_fallbackFont_${encoding}_${mode}.txt"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+                set_tests_properties(tr_edit_fallbackFont_${encoding}_${mode} PROPERTIES TIMEOUT 120
+                    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+                    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;PATH=path_list_prepend:C:/vcpkg/installed/x64-windows/bin")
+            endforeach()
+        endforeach()
+        add_executable(TestEditL3 tests/edit/TestEditL3.cpp tests/edit_fixtures/EditFixtures.cpp)
+        target_include_directories(TestEditL3 PRIVATE tests)
+        target_compile_definitions(TestEditL3 PRIVATE
+            "TR_EDIT_VIETNAMESE_FONT=\"${CMAKE_CURRENT_SOURCE_DIR}/resources/brand/fonts/BeVietnamPro-400.ttf\"")
+        if(WIN32)
+            target_compile_definitions(TestEditL3 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        endif()
+        target_link_libraries(TestEditL3 PRIVATE tr_edit Qt6::Test pdfium ${QPDF_TARGET})
+        add_executable(RunEditQpdfCheck tests/edit/RunEditQpdfCheck.cpp)
+        set_target_properties(RunEditQpdfCheck PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+        target_link_libraries(RunEditQpdfCheck PRIVATE ${QPDF_TARGET})
+        add_executable(RunEditHardFuzz
+            tests/edit/RunEditHardFuzz.cpp
+            tests/edit_fixtures/EditFixtures.cpp)
+        target_include_directories(RunEditHardFuzz PRIVATE tests)
+        target_compile_definitions(RunEditHardFuzz PRIVATE
+            "TR_EDIT_VIETNAMESE_FONT=\"${CMAKE_CURRENT_SOURCE_DIR}/resources/brand/fonts/BeVietnamPro-400.ttf\"")
+        target_link_libraries(RunEditHardFuzz PRIVATE tr_edit Qt6::Gui pdfium ${QPDF_TARGET})
+        if(WIN32)
+            target_compile_definitions(RunEditHardFuzz PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        endif()
+        if(WIN32)
+            target_compile_definitions(TestEditL2 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        endif()
+        foreach(case batchProperties transforms copyPasteResources inlineImageResources textSubset ocg randomUndo atomicValidation tokenFilter mixedTransforms heavyVector clippingState textState textPositioning textTransformPrecision)
+            add_test(NAME tr_edit_l2_${case} COMMAND ${CMAKE_COMMAND}
+                "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditL2>"
+                "-DTEST_CASE=${case}"
+                "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_l2_${case}.txt"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+            set_tests_properties(tr_edit_l2_${case} PROPERTIES TIMEOUT 300
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+        endforeach()
+        foreach(case textEditAndAdd originalFont textLayers combiningMarksReedit nativeSplitLine actualTextEncoding saveFilenameLifetime heavyTextSave heavyTextSaveNewFile heavyTextSaveAfterUndo)
+            add_test(NAME tr_edit_l3_${case} COMMAND ${CMAKE_COMMAND}
+                "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditL3>"
+                "-DTEST_CASE=${case}"
+                "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_l3_${case}.txt"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+            set_tests_properties(tr_edit_l3_${case} PROPERTIES TIMEOUT 1800
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;PATH=path_list_prepend:C:/vcpkg/installed/x64-windows/bin")
+        endforeach()
+        set_tests_properties(tr_edit_l3_heavyTextSave tr_edit_l3_heavyTextSaveNewFile tr_edit_l3_heavyTextSaveAfterUndo PROPERTIES
+            SKIP_RETURN_CODE 77 SKIP_REGULAR_EXPRESSION "SKIP")
+        set_tests_properties(tr_edit_l2_heavyVector PROPERTIES TIMEOUT 1800
+            SKIP_RETURN_CODE 77 SKIP_REGULAR_EXPRESSION "SKIP")
+        add_executable(TestEditL1Ui tests/edit/TestEditL1Ui.cpp)
+        target_include_directories(TestEditL1Ui PRIVATE src)
+        target_link_libraries(TestEditL1Ui PRIVATE tr_edit_ui Qt6::Widgets Qt6::Test Qt6::CorePrivate pdfium)
+        add_dependencies(TestEditL1Ui tr_edit_module)
+        add_executable(TestEditL2Ui tests/edit/TestEditL2Ui.cpp tests/edit_fixtures/EditFixtures.cpp)
+        target_include_directories(TestEditL2Ui PRIVATE tests)
+        target_link_libraries(TestEditL2Ui PRIVATE tr_edit_ui Qt6::Widgets Qt6::Test pdfium ${QPDF_TARGET})
+        if(WIN32)
+            target_compile_definitions(TestEditL2Ui PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        endif()
+        add_dependencies(TestEditL2Ui tr_edit_module)
+        add_executable(TestEditPermissions tests/edit/TestEditPermissions.cpp tests/edit_fixtures/EditFixtures.cpp)
+        target_include_directories(TestEditPermissions PRIVATE tests)
+        target_link_libraries(TestEditPermissions PRIVATE tr_edit tr_edit_ui Qt6::Widgets Qt6::Test pdfium ${QPDF_TARGET})
+        target_compile_definitions(TestEditPermissions PRIVATE
+            "TR_EDIT_VIETNAMESE_FONT=\"${CMAKE_CURRENT_SOURCE_DIR}/resources/brand/fonts/BeVietnamPro-400.ttf\"")
+        if(WIN32)
+            target_compile_definitions(TestEditPermissions PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        endif()
+        add_dependencies(TestEditPermissions tr_edit_module)
+        foreach(case deniedEngine allowedModifyWithoutAnnotations authorizedSave deniedEntryAndOwnerAuthentication)
+            add_test(NAME tr_edit_permissions_${case} COMMAND ${CMAKE_COMMAND}
+                "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditPermissions>"
+                "-DTEST_CASE=${case}"
+                "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_permissions_${case}.txt"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+            set_tests_properties(tr_edit_permissions_${case} PROPERTIES TIMEOUT 120
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
+        endforeach()
+        add_executable(TestEditL3Ui tests/edit/TestEditL3Ui.cpp tests/edit_fixtures/EditFixtures.cpp
+            tests/edit_fixtures/ArchitecturalDrawing.cpp)
+        target_include_directories(TestEditL3Ui PRIVATE tests)
+        target_link_libraries(TestEditL3Ui PRIVATE tr_edit_ui Qt6::Widgets Qt6::Test pdfium ${QPDF_TARGET})
+        target_compile_definitions(TestEditL3Ui PRIVATE
+            "TR_EDIT_VIETNAMESE_FONT=\"${CMAKE_CURRENT_SOURCE_DIR}/resources/brand/fonts/BeVietnamPro-400.ttf\"")
+        if(WIN32)
+            target_compile_definitions(TestEditL3Ui PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        endif()
+        add_dependencies(TestEditL3Ui tr_edit_module)
+        add_executable(TestEditToolbar tests/edit/TestEditToolbar.cpp
+            tests/edit_fixtures/EditFixtures.cpp src/ui/BrandTheme.cpp resources/resources.qrc)
+        target_include_directories(TestEditToolbar PRIVATE tests)
+        target_link_libraries(TestEditToolbar PRIVATE tr_edit_ui Qt6::Widgets Qt6::Svg Qt6::Test pdfium ${QPDF_TARGET})
+        if(WIN32)
+            target_compile_definitions(TestEditToolbar PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        endif()
+        add_dependencies(TestEditToolbar tr_edit_module)
+        add_executable(TestToolRunDialog
+            tests/TestToolRunDialog.cpp
+            src/core/PdfToolKit.cpp
+            src/ui/ToolCatalog.cpp
+            src/ui/ToolRunDialog.cpp
+            src/ui/BrandTheme.cpp)
+        target_include_directories(TestToolRunDialog PRIVATE src)
+        target_link_libraries(TestToolRunDialog PRIVATE
+            Qt6::Widgets Qt6::Concurrent Qt6::Svg Qt6::Test pdfium ${QPDF_TARGET})
+        if(WIN32)
+            target_compile_definitions(TestToolRunDialog PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+            add_custom_command(TARGET TestToolRunDialog POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "$<TARGET_FILE:pdfium>" "$<TARGET_FILE_DIR:TestToolRunDialog>"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "$<TARGET_FILE:${QPDF_TARGET}>" "$<TARGET_FILE_DIR:TestToolRunDialog>")
+        endif()
+        foreach(case protectDialogUsesDisplayLabel removePasswordRejectsUnencryptedPdf removePasswordUsesEnteredPassword splitRangesRejectsOutOfRangePages)
+            add_test(NAME tr_tools_${case} COMMAND ${CMAKE_COMMAND}
+                "-DTEST_EXECUTABLE=$<TARGET_FILE:TestToolRunDialog>"
+                "-DTEST_CASE=${case}"
+                "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_tools_${case}.txt"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+            set_tests_properties(tr_tools_${case} PROPERTIES TIMEOUT 60
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;PATH=path_list_prepend:${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/bin;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
+        endforeach()
+        add_executable(TestPrintDialogLifecycle
+            tests/edit/TestPrintDialogLifecycle.cpp
+            src/ui/PrintDialog.cpp
+            src/core/PdfPrinter.cpp
+            src/ui/PrintDialog.h
+            src/core/PdfPrinter.h)
+        target_include_directories(TestPrintDialogLifecycle PRIVATE src)
+        target_link_libraries(TestPrintDialogLifecycle PRIVATE
+            Qt6::Widgets Qt6::PrintSupport Qt6::Concurrent Qt6::Test pdfium)
+        if(WIN32)
+            target_compile_definitions(TestPrintDialogLifecycle PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+            add_custom_command(TARGET TestPrintDialogLifecycle POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "$<TARGET_FILE:pdfium>" "$<TARGET_FILE_DIR:TestPrintDialogLifecycle>")
+        endif()
+        add_test(NAME tr_loi18_printerCreatedOnGuiThread COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:TestPrintDialogLifecycle>"
+            "-DTEST_CASE=printerIsCreatedOnGuiThread"
+            "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_loi18_printerCreatedOnGuiThread.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+        set_tests_properties(tr_loi18_printerCreatedOnGuiThread PROPERTIES TIMEOUT 60
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;PATH=path_list_prepend:${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/bin;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
+        foreach(case iconPixelsAtDeviceScales iconsAndAccessibility groupOrderAndIdle responsiveGeometry unavailableCommandsStayPut saveModesThroughMenu contextMenuCommands visibleEntryAction betaCaptureReadiness firstUseHintIsDismissible)
+            add_test(NAME tr_edit_ui_toolbar_${case} COMMAND ${CMAKE_COMMAND}
+                "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditToolbar>"
+                "-DTEST_CASE=${case}"
+                "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_ui_toolbar_${case}.txt"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+            set_tests_properties(tr_edit_ui_toolbar_${case} PROPERTIES TIMEOUT 120
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
+        endforeach()
+        foreach(case commands dragFrames documentSessions documentClose)
+            add_test(NAME tr_edit_l2_ui_${case} COMMAND ${CMAKE_COMMAND}
+                "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditL2Ui>"
+                "-DTEST_CASE=${case}"
+                "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_l2_ui_${case}.txt"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+            set_tests_properties(tr_edit_l2_ui_${case} PROPERTIES TIMEOUT 120
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
+        endforeach()
+        add_test(NAME tr_edit_l3_ui_textEditing COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditL3Ui>"
+            "-DTEST_CASE=textEditingActions"
+            "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_l3_ui_textEditing.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+        add_test(NAME tr_edit_l3_ui_heavyTextEditing COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditL3Ui>"
+            "-DTEST_CASE=heavyTextEditing"
+            "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_l3_ui_heavyTextEditing.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+        add_test(NAME tr_edit_l3_vietnameseReference COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditL3Ui>"
+            "-DTEST_CASE=vietnameseReference"
+            "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_l3_vietnameseReference.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+        add_test(NAME tr_edit_l3_combiningMarks COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditL3Ui>"
+            "-DTEST_CASE=combiningMarks"
+            "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_l3_combiningMarks.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+        add_test(NAME tr_edit_l3_e18Recording COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditL3Ui>"
+            "-DTEST_CASE=e18Recording"
+            "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_l3_e18Recording.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+        add_test(NAME tr_edit_l3_drawingDemoRecording COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditL3Ui>"
+            "-DTEST_CASE=drawingDemoRecording"
+            "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_l3_drawingDemoRecording.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+        set_tests_properties(tr_edit_l3_ui_textEditing tr_edit_l3_ui_heavyTextEditing tr_edit_l3_vietnameseReference tr_edit_l3_combiningMarks tr_edit_l3_e18Recording tr_edit_l3_drawingDemoRecording PROPERTIES TIMEOUT 120
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
+        set_tests_properties(tr_edit_l3_ui_heavyTextEditing PROPERTIES TIMEOUT 300
+            SKIP_RETURN_CODE 77 SKIP_REGULAR_EXPRESSION "SKIP")
+        find_package(Python3 COMPONENTS Interpreter QUIET)
+        if(Python3_Interpreter_FOUND)
+            set(TR_EDIT_STARTUP_DISPATCH "${CMAKE_CURRENT_BINARY_DIR}/EditStartupDispatch.inc")
+            add_custom_command(OUTPUT "${TR_EDIT_STARTUP_DISPATCH}"
+                COMMAND "${Python3_EXECUTABLE}" -B
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/ExtractStartupDispatch.py"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/core/PdfRenderer.cpp"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp" "${TR_EDIT_STARTUP_DISPATCH}"
+                DEPENDS src/core/PdfRenderer.cpp src/main.cpp tests/edit/ExtractStartupDispatch.py VERBATIM)
+            add_executable(TestEditStartupDispatch tests/edit/TestEditStartupDispatch.cpp
+                "${TR_EDIT_STARTUP_DISPATCH}")
+            target_include_directories(TestEditStartupDispatch PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" src)
+            target_compile_definitions(TestEditStartupDispatch PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+            target_link_libraries(TestEditStartupDispatch PRIVATE Qt6::Core Qt6::Gui Qt6::Concurrent Qt6::Test)
+            add_test(NAME tr_edit_startup_dispatch COMMAND ${CMAKE_COMMAND}
+                "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditStartupDispatch>"
+                "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_startup_dispatch.txt"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+            set_tests_properties(tr_edit_startup_dispatch PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+            set(TR_EDIT_STARTUP_GL "${CMAKE_CURRENT_BINARY_DIR}/EditStartupGl.inc")
+            add_custom_command(OUTPUT "${TR_EDIT_STARTUP_GL}"
+                COMMAND "${Python3_EXECUTABLE}" -B
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/ExtractStartupGl.py"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/PdfGpuView.cpp" "${TR_EDIT_STARTUP_GL}"
+                DEPENDS src/ui/PdfGpuView.cpp tests/edit/ExtractStartupGl.py VERBATIM)
+            add_executable(TestEditStartupDiagnostics tests/edit/TestEditStartupDiagnostics.cpp
+                "${TR_EDIT_STARTUP_GL}")
+            target_include_directories(TestEditStartupDiagnostics PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" src)
+            target_compile_definitions(TestEditStartupDiagnostics PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+            target_link_libraries(TestEditStartupDiagnostics PRIVATE Qt6::Core Qt6::Gui Qt6::Test)
+            add_test(NAME tr_edit_startup_diagnostics COMMAND ${CMAKE_COMMAND}
+                "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditStartupDiagnostics>"
+                "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_startup_diagnostics.txt"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+            set_tests_properties(tr_edit_startup_diagnostics PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+            set(TR_EDIT_THUMB_WORKERS "${CMAKE_CURRENT_BINARY_DIR}/EditThumbnailWorkers.inc")
+            add_custom_command(OUTPUT "${TR_EDIT_THUMB_WORKERS}"
+                COMMAND "${Python3_EXECUTABLE}" -B
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/ExtractThumbnailWorkers.py"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/ThumbnailPanel.cpp"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/ThumbnailPanel.h" "${TR_EDIT_THUMB_WORKERS}"
+                DEPENDS src/ui/ThumbnailPanel.cpp src/ui/ThumbnailPanel.h
+                    tests/edit/ExtractThumbnailWorkers.py VERBATIM)
+            add_executable(TestEditThumbnailWorkers tests/edit/TestEditThumbnailWorkers.cpp
+                "${TR_EDIT_THUMB_WORKERS}")
+            target_include_directories(TestEditThumbnailWorkers PRIVATE
+                "${CMAKE_CURRENT_BINARY_DIR}" src "${PDFIUM_DIR}/include")
+            target_link_libraries(TestEditThumbnailWorkers PRIVATE Qt6::Core Qt6::Concurrent Qt6::Test)
+            if(WIN32)
+                target_compile_definitions(TestEditThumbnailWorkers PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+            endif()
+            add_test(NAME tr_edit_thumbnail_worker_lifetime COMMAND ${CMAKE_COMMAND}
+                "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditThumbnailWorkers>"
+                "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_thumbnail_worker_lifetime.txt"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+            set_tests_properties(tr_edit_thumbnail_worker_lifetime PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+            set(TR_EDIT_H4_CORPUS "D:/mk_win/_chung/corpus_edit" CACHE PATH
+                "Generated corpus used by the deterministic H4 preparation regression")
+            add_test(NAME tr_edit_h4_seed1204_saveReopen COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditHardFuzzRegression.py"
+                --runner "$<TARGET_FILE:RunEditHardFuzz>"
+                --corpus-dir "${TR_EDIT_H4_CORPUS}"
+                --report "${CMAKE_BINARY_DIR}/tr_edit_h4_seed1204_saveReopen.json")
+            set_tests_properties(tr_edit_h4_seed1204_saveReopen PROPERTIES
+                TIMEOUT 360 RUN_SERIAL TRUE SKIP_RETURN_CODE 77
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+            add_test(NAME tr_edit_evidence_offscreen COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/TestEditOffscreen.py")
+            set_tests_properties(tr_edit_evidence_offscreen PROPERTIES TIMEOUT 30)
+            add_test(NAME tr_edit_offscreen_notices COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/TestEditOffscreenNotices.py")
+            set_tests_properties(tr_edit_offscreen_notices PROPERTIES TIMEOUT 30)
+            if(WIN32)
+                set(TR_EDIT_CRASH_FIXTURE "${CMAKE_CURRENT_BINARY_DIR}/EditCrashHandler.inc")
+                add_custom_command(OUTPUT "${TR_EDIT_CRASH_FIXTURE}"
+                    COMMAND "${Python3_EXECUTABLE}" -B
+                        "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/ExtractCrashHandler.py"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp" "${TR_EDIT_CRASH_FIXTURE}"
+                    DEPENDS src/main.cpp tests/edit/ExtractCrashHandler.py VERBATIM)
+                add_executable(TestEditCrashDiagnostics tests/edit/TestEditCrashDiagnostics.cpp
+                    "${TR_EDIT_CRASH_FIXTURE}")
+                target_include_directories(TestEditCrashDiagnostics PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+                target_compile_definitions(TestEditCrashDiagnostics PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+                target_link_libraries(TestEditCrashDiagnostics PRIVATE Qt6::Core Qt6::Test dbghelp)
+                add_test(NAME tr_edit_crash_diagnostics COMMAND ${CMAKE_COMMAND}
+                    "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditCrashDiagnostics>"
+                    "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_crash_diagnostics.txt"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+                set_tests_properties(tr_edit_crash_diagnostics PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE
+                    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+                    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+                add_test(NAME tr_edit_settings_guard COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/TestEditSettings.py")
+                set_tests_properties(tr_edit_settings_guard PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+                add_test(NAME tr_edit_startup_deadline COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/TestEditStartupDeadline.py")
+                set_tests_properties(tr_edit_startup_deadline PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+                add_test(NAME tr_edit_offline_msi COMMAND "${Python3_EXECUTABLE}" -B
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/TestEditMsi.py")
+                set_tests_properties(tr_edit_offline_msi PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
+                add_test(NAME tr_edit_offscreen_page COMMAND "${Python3_EXECUTABLE}" -B
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditOffscreenPage.py"
+                    --app "$<TARGET_FILE:TorReader>"
+                    --directory "${CMAKE_BINARY_DIR}/edit-offscreen-page")
+                set_tests_properties(tr_edit_offscreen_page PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE
+                    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+                add_test(NAME tr_edit_capture_readiness COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditCaptureReadiness.py"
+                    --app "$<TARGET_FILE:TorReader>"
+                    --directory "${CMAKE_BINARY_DIR}/edit-capture-readiness")
+                set_tests_properties(tr_edit_capture_readiness PROPERTIES TIMEOUT 150 RUN_SERIAL TRUE
+                    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+                add_test(NAME tr_edit_viewprobe_unicode COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditViewProbeUnicode.py"
+                    --app "$<TARGET_FILE:TorReader>"
+                    --directory "${CMAKE_BINARY_DIR}/edit-viewprobe-unicode")
+                set_tests_properties(tr_edit_viewprobe_unicode PROPERTIES TIMEOUT 150 RUN_SERIAL TRUE
+                    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+                add_test(NAME tr_edit_viewfast_invalid COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditViewFastInvalid.py"
+                    --app "$<TARGET_FILE:TorReader>"
+                    --report "${CMAKE_BINARY_DIR}/tr_edit_viewfast_invalid.json")
+                set_tests_properties(tr_edit_viewfast_invalid PROPERTIES TIMEOUT 100 RUN_SERIAL TRUE
+                    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+                add_test(NAME tr_edit_document_lifetime COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditDocumentLifetime.py"
+                    --app "$<TARGET_FILE:TorReader>"
+                    --report "${CMAKE_BINARY_DIR}/tr_edit_document_lifetime.json")
+                set_tests_properties(tr_edit_document_lifetime PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE
+                    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+                add_test(NAME tr_edit_renderer_teardown COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditRendererTeardown.py"
+                    --app "$<TARGET_FILE:TorReader>"
+                    --report-directory "${CMAKE_BINARY_DIR}/renderer-teardown-reports")
+                set_tests_properties(tr_edit_renderer_teardown PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE
+                    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+                add_test(NAME tr_edit_page_prefetch_cancel COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditPagePrefetchCancel.py"
+                    --app "$<TARGET_FILE:TorReader>"
+                    --report "${CMAKE_BINARY_DIR}/tr_edit_page_prefetch_cancel.json")
+                set_tests_properties(tr_edit_page_prefetch_cancel PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE
+                    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+                add_test(NAME tr_edit_annotation_visual_cache COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditAnnotationVisualCache.py"
+                    --app "$<TARGET_FILE:TorReader>"
+                    --report "${CMAKE_BINARY_DIR}/tr_edit_annotation_visual_cache.json")
+                set_tests_properties(tr_edit_annotation_visual_cache PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE
+                    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+                add_test(NAME tr_edit_continuous_conversion COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditContinuousConversion.py"
+                    --app "$<TARGET_FILE:TorReader>"
+                    --report "${CMAKE_BINARY_DIR}/tr_edit_continuous_conversion.json")
+                set_tests_properties(tr_edit_continuous_conversion PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE
+                    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+                add_test(NAME tr_edit_startup_ipc COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditStartupIpc.py"
+                    --app "$<TARGET_FILE:TorReader>"
+                    --report "${CMAKE_BINARY_DIR}/tr_edit_startup_ipc.json")
+                set_tests_properties(tr_edit_startup_ipc PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE
+                    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+                add_test(NAME tr_edit_startup_primary COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditStartupPrimary.py"
+                    --app "$<TARGET_FILE:TorReader>"
+                    --report "${CMAKE_BINARY_DIR}/tr_edit_startup_primary.json")
+                set_tests_properties(tr_edit_startup_primary PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE
+                    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+                add_test(NAME tr_edit_initial_fit COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditInitialFit.py"
+                    --app "$<TARGET_FILE:TorReader>"
+                    --report "${CMAKE_BINARY_DIR}/tr_edit_initial_fit.json")
+                set_tests_properties(tr_edit_initial_fit PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE
+                    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+                add_test(NAME tr_edit_startup_raster COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditStartupRaster.py"
+                    --app "$<TARGET_FILE:TorReader>"
+                    --report "${CMAKE_BINARY_DIR}/tr_edit_startup_raster.json")
+                set_tests_properties(tr_edit_startup_raster PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE
+                    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+                add_test(NAME tr_edit_startup_guards COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditStartupRaster.py"
+                    --app "$<TARGET_FILE:TorReader>"
+                    --report "${CMAKE_BINARY_DIR}/tr_edit_startup_guards.json" --guards-only)
+                set_tests_properties(tr_edit_startup_guards PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE
+                    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+                add_test(NAME tr_edit_startup_no_page COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditStartupNoPage.py"
+                    --app "$<TARGET_FILE:TorReader>"
+                    --report "${CMAKE_BINARY_DIR}/tr_edit_startup_no_page.json")
+                set_tests_properties(tr_edit_startup_no_page PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE
+                    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+                add_test(NAME tr_edit_startup_file_priority COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditStartupFilePriority.py"
+                    --app "$<TARGET_FILE:TorReader>"
+                    --report "${CMAKE_BINARY_DIR}/tr_edit_startup_file_priority.json")
+                set_tests_properties(tr_edit_startup_file_priority PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE
+                    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+                add_test(NAME tr_edit_startup_render_stages COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditStartupRenderStages.py"
+                    --app "$<TARGET_FILE:TorReader>"
+                    --report "${CMAKE_BINARY_DIR}/tr_edit_startup_render_stages.json")
+                set_tests_properties(tr_edit_startup_render_stages PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE
+                    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+                add_test(NAME tr_edit_startup_presentation_stages COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditStartupPresentationStages.py"
+                    --app "$<TARGET_FILE:TorReader>"
+                    --report "${CMAKE_BINARY_DIR}/tr_edit_startup_presentation_stages.json")
+                set_tests_properties(tr_edit_startup_presentation_stages PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE
+                    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+                add_test(NAME tr_edit_startup_conversion_priority COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditStartupConversionPriority.py"
+                    --app "$<TARGET_FILE:TorReader>"
+                    --report "${CMAKE_BINARY_DIR}/tr_edit_startup_conversion_priority.json")
+                set_tests_properties(tr_edit_startup_conversion_priority PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE
+                    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+                if(WIN32)
+                    add_test(NAME tr_edit_first_page_priority COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                        "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditFirstPagePriority.py"
+                        --app "$<TARGET_FILE:TorReader>"
+                        --report-directory "${CMAKE_BINARY_DIR}/first-page-priority-reports")
+                    set_tests_properties(tr_edit_first_page_priority PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE
+                        ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+                endif()
+                add_test(NAME tr_edit_startup_render_admission COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditStartupRenderAdmission.py"
+                    --app "$<TARGET_FILE:TorReader>"
+                    --report "${CMAKE_BINARY_DIR}/tr_edit_startup_render_admission.json")
+                set_tests_properties(tr_edit_startup_render_admission PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE
+                    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+                add_test(NAME tr_edit_phase_audit COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditPhaseAudit.py"
+                    --app "$<TARGET_FILE:TorReader>"
+                    --report-directory "${CMAKE_BINARY_DIR}/edit-phase-reports")
+                set_tests_properties(tr_edit_phase_audit PROPERTIES TIMEOUT 80 RUN_SERIAL TRUE
+                    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+                if(WIN32)
+                    add_test(NAME tr_edit_shutdown_audit COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                        "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditShutdownAudit.py"
+                        --app "$<TARGET_FILE:TorReader>"
+                        --report-directory "${CMAKE_BINARY_DIR}/shutdown-audit-reports")
+                    set_tests_properties(tr_edit_shutdown_audit PROPERTIES TIMEOUT 150 RUN_SERIAL TRUE
+                        ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+                endif()
+            endif()
+            add_test(NAME tr_edit_cli_workflow COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditCliWorkflow.py"
+                --app "$<TARGET_FILE:TorReader>"
+                --scratch-root "${CMAKE_BINARY_DIR}/edit-cli-workflow")
+            set_tests_properties(tr_edit_cli_workflow PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;PATH=path_list_prepend:${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/bin")
+            set(TR_EDIT_EXPECTED_VERSION "TorReader PDF ${PROJECT_VERSION}")
+            if(TR_EDIT_BETA)
+                string(APPEND TR_EDIT_EXPECTED_VERSION "-edit-beta")
+            elseif(TR_BETA_NO_AI)
+                string(APPEND TR_EDIT_EXPECTED_VERSION " beta1")
+            endif()
+            add_test(NAME tr_edit_cli_version COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditVersion.py"
+                --app "$<TARGET_FILE:TorReader>" --expected "${TR_EDIT_EXPECTED_VERSION}")
+            set_tests_properties(tr_edit_cli_version PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;PATH=path_list_prepend:${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/bin")
+            add_test(NAME tr_loi19_navigationPaneRestoresWidth COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunNavigationPaneRegression.py"
+                --app "$<TARGET_FILE:TorReader>"
+                --scratch-root "${CMAKE_BINARY_DIR}/loi19-navigation-pane")
+            set_tests_properties(tr_loi19_navigationPaneRestoresWidth PROPERTIES
+                TIMEOUT 300 RUN_SERIAL TRUE
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;PATH=path_list_prepend:${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/bin")
+            add_test(NAME tr_edit_fix_app COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditFix.py"
+                --app "$<TARGET_FILE:TorReader>"
+                --directory "${CMAKE_BINARY_DIR}/edit-fix-app-evidence")
+            set_tests_properties(tr_edit_fix_app PROPERTIES TIMEOUT 1200 SKIP_RETURN_CODE 77
+                RUN_SERIAL TRUE)
+            add_test(NAME tr_edit_l3_e18Video COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/TestL3E18Video.py")
+            set_tests_properties(tr_edit_l3_e18Video PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+            add_test(NAME tr_edit_l3_drawingDemoVideo COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/TestDrawingDemoVideo.py")
+            set_tests_properties(tr_edit_l3_drawingDemoVideo PROPERTIES TIMEOUT 60)
+            if(WIN32)
+                add_executable(EditDemoH264 tests/edit/EditDemoH264.cpp)
+                target_link_libraries(EditDemoH264 PRIVATE mfplat mfreadwrite mfuuid ole32)
+            endif()
+        endif()
+        add_executable(TestEditL1HeavyUi tests/edit/TestEditL1HeavyUi.cpp)
+        target_link_libraries(TestEditL1HeavyUi PRIVATE tr_edit_ui Qt6::Widgets Qt6::Test pdfium)
+        add_dependencies(TestEditL1 TestEditL1Ui TestEditL1HeavyUi TestEditL0)
+        if(WIN32)
+            target_compile_definitions(TestEditL1 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+            target_compile_definitions(TestEditL1HeavyUi PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        endif()
+        foreach(case hitTest marquee filters coordinates s100kSelection heavySelection)
+            add_test(NAME tr_edit_l1_${case} COMMAND ${CMAKE_COMMAND}
+                "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditL1>"
+                "-DTEST_CASE=${case}"
+                "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_l1_${case}.txt"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+            set_tests_properties(tr_edit_l1_${case} PROPERTIES TIMEOUT 1800
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+        endforeach()
+        set_tests_properties(tr_edit_l1_heavySelection PROPERTIES SKIP_RETURN_CODE 77 SKIP_REGULAR_EXPRESSION "SKIP")
+        add_test(NAME tr_edit_l1_ui COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditL1Ui>"
+            "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_l1_ui.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+        set_tests_properties(tr_edit_l1_ui PROPERTIES TIMEOUT 30
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
+        add_test(NAME tr_edit_ui_futureIndexRelease COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditL1Ui>"
+            "-DTEST_CASE=releaseFutureIndex"
+            "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_ui_futureIndexRelease.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+        set_tests_properties(tr_edit_ui_futureIndexRelease PROPERTIES TIMEOUT 30
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
+        add_test(NAME tr_edit_ui_workflowDocumentReady COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditL1Ui>"
+            "-DTEST_CASE=automationWaitsForDocument"
+            "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_ui_workflowDocumentReady.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+        set_tests_properties(tr_edit_ui_workflowDocumentReady PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
+        add_test(NAME tr_edit_l1_heavyUi COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditL1HeavyUi>"
+            "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_l1_heavyUi.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+        set_tests_properties(tr_edit_l1_heavyUi PROPERTIES TIMEOUT 120
+            SKIP_RETURN_CODE 77 SKIP_REGULAR_EXPRESSION "SKIP"
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
+        foreach(case copy temporarySessions objects save undoRedo opLog s100k heavy)
+            add_test(NAME tr_edit_${case} COMMAND ${CMAKE_COMMAND}
+                "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditL0>"
+                "-DTEST_CASE=${case}"
+                "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_${case}.txt"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+            set_tests_properties(tr_edit_${case} PROPERTIES TIMEOUT 300)
+        endforeach()
+        set_tests_properties(tr_edit_heavy PROPERTIES
+            TIMEOUT 1800 SKIP_RETURN_CODE 77 SKIP_REGULAR_EXPRESSION "SKIP")
+        add_test(NAME tr_edit_gate COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditGate>"
+            "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_gate.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+        add_test(NAME tr_edit_beta_gate COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditBetaGate>"
+            "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_beta_gate.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+        set_tests_properties(tr_edit_beta_gate PROPERTIES TIMEOUT 60
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+        if(WIN32)
+            add_test(NAME tr_edit_offline_blocked COMMAND TestEditOffline
+                "$<TARGET_FILE:TestEditL0>" "$<TARGET_FILE:TestEditGate>"
+                "${CMAKE_CTEST_COMMAND}" "${CMAKE_BINARY_DIR}")
+            set_tests_properties(tr_edit_offline_blocked PROPERTIES TIMEOUT 1800 SKIP_RETURN_CODE 77)
+            foreach(case copy temporarySessions objects save undoRedo opLog s100k heavy gate offline_blocked)
+                set_tests_properties(tr_edit_${case} PROPERTIES
+                    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+            endforeach()
+        endif()
+        add_test(NAME tr_edit_offline COMMAND ${CMAKE_COMMAND}
+            -DEDIT_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/src/edit
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/CheckOffline.cmake)
+        if(WIN32)
+            add_custom_command(TARGET TestEditL0 POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "$<TARGET_FILE:pdfium>" "$<TARGET_FILE_DIR:TestEditL0>"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "$<TARGET_FILE:Qt6::Test>" "$<TARGET_FILE_DIR:TestEditL0>")
+        endif()
+
+        # L4: page + image ops over OpLog (independent of TorReader/main/UI).
+        add_library(tr_edit_page STATIC
+            src/edit/page_document.cpp
+            src/edit/page_ops.cpp
+            src/edit/page_image_ops.cpp)
+        target_include_directories(tr_edit_page PUBLIC src)
+        target_link_libraries(tr_edit_page PUBLIC tr_edit PRIVATE pdfium)
+
+        add_executable(TestEditPageL4 tests/edit/page_test_l4.cpp)
+        target_include_directories(TestEditPageL4 PRIVATE src tests)
+        target_link_libraries(TestEditPageL4 PRIVATE
+            tr_edit_page Qt6::Test pdfium ${QPDF_TARGET})
+        if(WIN32)
+            target_compile_definitions(tr_edit_page PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+            target_compile_definitions(TestEditPageL4 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        endif()
+        foreach(case
+            pageReorder
+            pageDelete
+            pageInsertBlank
+            pageInsertFromFile
+            pageMerge
+            pageSplit
+            pageSplitValidation
+            pageRotate
+            imageAddAndReplace
+            imageRotateAndCrop
+            imageCropTransparency
+            e1OriginalImmutable
+            e11RandomUndoRedo)
+            add_test(NAME tr_edit_page_${case} COMMAND ${CMAKE_COMMAND}
+                "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditPageL4>"
+                "-DTEST_CASE=${case}"
+                "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_page_${case}.txt"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+            set_tests_properties(tr_edit_page_${case} PROPERTIES TIMEOUT 300)
+            if(WIN32)
+                set_tests_properties(tr_edit_page_${case} PROPERTIES
+                    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+            endif()
+        endforeach()
+        if(WIN32)
+            add_custom_command(TARGET TestEditPageL4 POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "$<TARGET_FILE:pdfium>" "$<TARGET_FILE_DIR:TestEditPageL4>"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "$<TARGET_FILE:Qt6::Test>" "$<TARGET_FILE_DIR:TestEditPageL4>")
+        endif()
+    endif()
 
     add_executable(TestOfflineSettings tests/test_offline_settings.cpp src/core/Translator.cpp)
     target_include_directories(TestOfflineSettings PRIVATE src)
@@ -515,11 +1272,27 @@ if(BUILD_TESTS)
     add_test(NAME tr_single_instance COMMAND TestSingleInstance)
     set_tests_properties(tr_single_instance PROPERTIES TIMEOUT 20)
 
+    add_test(NAME tr_edit_ipc_takeover COMMAND ${CMAKE_COMMAND}
+        "-DTEST_EXECUTABLE=$<TARGET_FILE:TestSingleInstance>"
+        "-DTEST_CASE=takesOverAfterClosingPrimaryReleasesLock"
+        "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/tr_edit_ipc_takeover.txt"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+    set_tests_properties(tr_edit_ipc_takeover PROPERTIES TIMEOUT 15 RUN_SERIAL TRUE ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
     add_executable(TestSingleInstanceTempDir tests/test_single_instance_tempdir.cpp src/core/SingleInstance.cpp)
     target_include_directories(TestSingleInstanceTempDir PRIVATE src)
     target_link_libraries(TestSingleInstanceTempDir PRIVATE Qt6::Core Qt6::Network Qt6::Test)
     add_test(NAME tr_single_instance_tempdir COMMAND TestSingleInstanceTempDir)
     set_tests_properties(tr_single_instance_tempdir PROPERTIES TIMEOUT 25)
+
+    add_executable(TestSingleInstanceFailures tests/test_single_instance_failures.cpp src/core/SingleInstance.cpp)
+    target_include_directories(TestSingleInstanceFailures PRIVATE src)
+    target_link_libraries(TestSingleInstanceFailures PRIVATE Qt6::Core Qt6::Network Qt6::Test)
+    add_test(NAME tr_edit_ipc_failures COMMAND ${CMAKE_COMMAND}
+        "-DTEST_EXECUTABLE=$<TARGET_FILE:TestSingleInstanceFailures>"
+        "-DTEST_LOG=${CMAKE_CURRENT_BINARY_DIR}/tr_edit_ipc_failures.txt"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+    set_tests_properties(tr_edit_ipc_failures PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
     add_executable(TestNoteInputKeys tests/test_note_input_keys.cpp
         src/ui/NoteInputDialog.cpp src/ui/BrandTheme.cpp)
@@ -534,6 +1307,10 @@ if(BUILD_TESTS)
     target_link_libraries(TestNoteInputActivation PRIVATE Qt6::Widgets Qt6::Svg Qt6::Test)
     add_test(NAME tr_note_input_activation COMMAND TestNoteInputActivation)
     set_tests_properties(tr_note_input_activation PROPERTIES TIMEOUT 15)
+    # Existing widget regressions must also stay off the owner's desktop.
+    set_tests_properties(tr_note_input_keys tr_note_input_activation PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
 
     if(UNIX AND NOT APPLE AND NOT TORREADER_NO_PDFIUM)
         add_test(NAME tr_safesave COMMAND "$<TARGET_FILE:TorReader>" --safesave-test)
@@ -568,6 +1345,7 @@ if(BUILD_TESTS)
         add_test(NAME tr_th1_page_reorder COMMAND TestPageReorder)
         set_tests_properties(tr_th1_page_reorder PROPERTIES
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_LOGGING_RULES=qt.qpa.*=false;QT_OPENGL=software"
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins"
             TIMEOUT 180
         )
         # pdfium.dll + Qt6Test.dll must sit next to the test executable
@@ -580,6 +1358,49 @@ if(BUILD_TESTS)
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
                     "$<TARGET_FILE:Qt6::Test>"
                     "$<TARGET_FILE_DIR:TestPageReorder>/"
+            )
+        endif()
+    endif()
+
+    if(NOT TORREADER_NO_PDFIUM)
+        add_executable(TestCompareBk01
+            tests/test_compare_bk01.cpp
+            src/core/PdfCompare.cpp
+            src/core/PdfCompare.h
+            src/ui/CompareDialog.cpp
+            src/ui/CompareDialog.h
+            src/ui/BrandTheme.cpp
+            src/ui/BrandTheme.h
+        )
+        target_include_directories(TestCompareBk01 PRIVATE
+            src src/ui src/core
+            ${CMAKE_CURRENT_BINARY_DIR}
+            ${PDFIUM_DIR}/include
+        )
+        target_link_libraries(TestCompareBk01 PRIVATE
+            Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Svg Qt6::Concurrent Qt6::Test pdfium
+        )
+        set_target_properties(TestCompareBk01 PROPERTIES
+            AUTOMOC ON
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+        )
+        if(WIN32)
+            target_compile_definitions(TestCompareBk01 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        endif()
+        add_test(NAME tr_compare_bk01 COMMAND TestCompareBk01)
+        set_tests_properties(tr_compare_bk01 PROPERTIES
+            TIMEOUT 120
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_LOGGING_RULES=qt.qpa.*=false"
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins"
+        )
+        if(WIN32)
+            add_custom_command(TARGET TestCompareBk01 POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${PDFIUM_DIR}/bin/pdfium.dll"
+                    "$<TARGET_FILE_DIR:TestCompareBk01>/pdfium.dll"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "$<TARGET_FILE:Qt6::Test>"
+                    "$<TARGET_FILE_DIR:TestCompareBk01>/"
             )
         endif()
     endif()
@@ -790,6 +1611,15 @@ if(WIN32)
 endif()
 
 # ── Copy third-party license files to output (PDF builds only) ──────────────
+if(TR_EDIT_BETA)
+    add_custom_command(TARGET TorReader POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/resources/legal/EULA.txt"
+            "${CMAKE_SOURCE_DIR}/resources/legal/EULA.vi.txt"
+            $<TARGET_FILE_DIR:TorReader>
+        COMMENT "Copying Edit beta EULA (English and Vietnamese)" VERBATIM)
+endif()
+
 # POST_BUILD + $<TARGET_FILE_DIR:TorReader> de dich giai dung theo TUNG cau
 # hinh. MSVC da cau hinh: exe that o <out>/Release/, file(COPY) luc cau hinh
 # chi vao <out>/ => tessdata/licenses nam sai cho, OCR khong thay goi nguon.
@@ -797,7 +1627,7 @@ endif()
 if(NOT TORREADER_NO_PDFIUM)
     set(_license_dir "${CMAKE_SOURCE_DIR}/dist")
     if(NOT EXISTS "${_license_dir}/THIRD-PARTY-LICENSES.txt")
-        set(_license_dir "${CMAKE_SOURCE_DIR}/dist-release/TorReaderPDF-${PROJECT_VERSION}")
+        set(_license_dir "${CMAKE_SOURCE_DIR}/dist-release/TorReaderPDF-2.5.0")
     endif()
     add_custom_command(TARGET TorReader POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different

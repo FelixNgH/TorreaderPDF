@@ -1,34 +1,26 @@
-# Build output (anchored to repo root — do NOT use bare "bin/", it would also
-# match third_party/pdfium/bin/ which must stay tracked)
-/build/
-/build-*/
-
-# Rust (formibpdf)
-src/formibpdf/target/
-Cargo.lock
-
-# CMake / IDE
-CMakeCache.txt
-CMakeFiles/
-.vs/
-.vscode/
-*.user
-compile_commands.json
-
-# Packaging output
-*.zip
+build*/
+_tests/
+_probe*/
+_rac_crash_0927/
+dist/
 *.AppImage
-TR_AppDir/
-
-# OS junk
-.DS_Store
-Thumbs.db
-
-# aider
-.aider*
-
-# Ban sao luu cua cay phat trien — khong bao gio len repo cong khai
-*.bak
-*.bak-*
-*.bak.*
-*.CURRENT-*
+_eyacho.pdf
+*.dump_p0.png
+gpuview_dump_p0.png
+contview_dump_p0.png
+__pycache__/
+# RELEASE_TRIAL: goi/bo cai lon, khoa thu (khong dua vao git)
+proof/RELEASE_TRIAL_1029/**/layout/
+proof/RELEASE_TRIAL_1029/**/*.msix
+proof/RELEASE_TRIAL_1029/**/*.pfx
+proof/RELEASE_TRIAL_1029/**/unz/
+# B&B PRIVATE — nhan dien ban ve / MCP / cong thuc (owner 12/11): KHONG BAO GIO commit
+/private/
+src/private/
+*_PRIVATE*
+SPEC_KIEM_HO_SO_BB*
+NGHIEN_CUU_DRAWING_AGENT*
+THAM_KHAO_THUONG_MAI*
+DE_TR-AG1[8-9]*
+BAO_CAO_TR-AG*.md
+ket_qua/

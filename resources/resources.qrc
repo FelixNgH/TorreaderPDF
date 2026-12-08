@@ -1,6 +1,8 @@
 <!DOCTYPE RCC>
 <RCC version="1.0">
 <qresource prefix="/">
+    <file>legal/EULA.txt</file>
+    <file>legal/EULA.vi.txt</file>
     <file>icons/TorReader.ico</file>
     <file>fonts/DejaVuSans.ttf</file>
     <file>brand/fonts/Baloo2-600.ttf</file>
@@ -31,6 +33,8 @@
     <file>brand/icons/combine.svg</file>
     <file>brand/icons/contrast.svg</file>
     <file>brand/icons/copy.svg</file>
+    <file>brand/icons/clipboard-paste.svg</file>
+    <file>brand/icons/chevrons-right.svg</file>
     <file>brand/icons/eraser.svg</file>
     <file>brand/icons/eye.svg</file>
     <file>brand/icons/file-check.svg</file>

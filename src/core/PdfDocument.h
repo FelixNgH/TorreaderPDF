@@ -41,6 +41,8 @@ public:
     void close();
     bool isOpen() const { return m_doc != nullptr; }
     bool needsPassword() const { return m_needPassword; }
+    // Cached during open; the UI must never lock PDFium to refresh Edit access.
+    bool contentEditingAllowed() const { return m_doc && m_contentEditingAllowed; }
 
     int pageCount() const;
     QSizeF pageSize(int pageIndex) const; // in points (1pt = 1/72 inch)
@@ -89,6 +91,7 @@ private:
     QString         m_filePath;
     QByteArray      m_password;
     bool            m_needPassword = false;   // open() that bai vi can mat khau
+    bool            m_contentEditingAllowed = false;
     int             m_pageCount = 0;
     QVector<QSizeF> m_pageSizes;
     mutable QVector<QPointF> m_pageBoxOrigins;   // song song m_pageSizes

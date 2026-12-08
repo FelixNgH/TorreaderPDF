@@ -516,8 +516,8 @@ bool pBool(const QVariantMap& p, const char* k, bool def) {
     return p.contains(QLatin1String(k)) ? p.value(QLatin1String(k)).toBool() : def;
 }
 
-// "1-3,5,8-9" → danh sách chỉ số 0-based (bỏ qua phần sai).
-QList<int> parseRanges(const QString& spec, int pageCount) {
+// "1-3,5,8-9" → danh sách chỉ số 0-based; mọi mục sai/vượt trang đều bị từ chối.
+QList<int> parseRanges(const QString& spec, int pageCount, QString* err) {
     QList<int> out;
     const QStringList parts = spec.split(QRegularExpression(QStringLiteral("[,;\\s]+")),
                                          Qt::SkipEmptyParts);
@@ -526,21 +526,39 @@ QList<int> parseRanges(const QString& spec, int pageCount) {
         if (s.isEmpty()) continue;
         const int dash = s.indexOf(QLatin1Char('-'));
         if (dash > 0) {
+            if (s.indexOf(QLatin1Char('-'), dash + 1) >= 0) {
+                if (err) *err = QStringLiteral("Invalid page range: %1.").arg(s);
+                return {};
+            }
             bool ok1 = false, ok2 = false;
             int a = s.left(dash).trimmed().toInt(&ok1);
             int b = s.mid(dash + 1).trimmed().toInt(&ok2);
-            if (!ok1 || !ok2) continue;
+            if (!ok1 || !ok2 || a < 1 || a > pageCount || b < 1 || b > pageCount) {
+                if (err) *err = QStringLiteral("Page range %1 is outside the document (1–%2).")
+                                    .arg(s).arg(pageCount);
+                return {};
+            }
             const int step = a <= b ? 1 : -1;
             for (int i = a; ; i += step) {
-                if (i >= 1 && i <= pageCount) out.append(i - 1);
+                out.append(i - 1);
                 if (i == b) break;
             }
         } else {
             bool ok = false;
             const int a = s.toInt(&ok);
-            if (ok && a >= 1 && a <= pageCount) out.append(a - 1);
+            if (!ok) {
+                if (err) *err = QStringLiteral("Invalid page range: %1.").arg(s);
+                return {};
+            }
+            if (a < 1 || a > pageCount) {
+                if (err) *err = QStringLiteral("Page %1 is outside the document (1–%2).")
+                                    .arg(a).arg(pageCount);
+                return {};
+            }
+            out.append(a - 1);
         }
     }
+    if (out.isEmpty() && err) *err = QStringLiteral("No valid page range was given.");
     return out;
 }
 
@@ -613,9 +631,12 @@ Result run(const QString& srcPath, const QString& opId, const QVariantMap& param
     QDir().mkpath(outDir);
     const QString stem = fi.completeBaseName();
 
+    QByteArray readPassword = pwd;
+    if (opId == QLatin1String(op::Decrypt) && params.contains(QStringLiteral("password")))
+        readPassword = pStr(params, "password").toUtf8();
     QVector<PageBox> boxes;
     QString err;
-    if (!readPages(srcPath, pwd, &boxes, &err)) {
+    if (!readPages(srcPath, readPassword, &boxes, &err)) {
         r.message = QStringLiteral("Cannot open the PDF: %1").arg(err);
         return r;
     }
@@ -651,10 +672,23 @@ Result run(const QString& srcPath, const QString& opId, const QVariantMap& param
         const QString spec = pStr(params, "ranges").trimmed();
         const QStringList parts = spec.split(QRegularExpression(QStringLiteral("[,;]+")),
                                              Qt::SkipEmptyParts);
-        int k = 0;
+        QList<QList<int>> selections;
         for (const QString& part : parts) {
-            const QList<int> idx = parseRanges(part, n);
-            if (idx.isEmpty()) continue;
+            QString rangeError;
+            const QList<int> idx = parseRanges(part, n, &rangeError);
+            if (idx.isEmpty()) {
+                r.message = rangeError;
+                return r;
+            }
+            selections.append(idx);
+        }
+        if (selections.isEmpty()) {
+            r.message = QStringLiteral("No valid page range was given.");
+            return r;
+        }
+
+        int k = 0;
+        for (const QList<int>& idx : selections) {
             ++k;
             const QString dst = QDir(outDir).filePath(
                 QStringLiteral("%1 (part %2, p%3-%4).pdf")
@@ -929,6 +963,10 @@ Result run(const QString& srcPath, const QString& opId, const QVariantMap& param
 
     // ── 10. Bỏ mã hoá ──────────────────────────────────────────────────────
     if (opId == QLatin1String(op::Decrypt)) {
+        if (!isEncrypted(srcPath)) {
+            r.message = QStringLiteral("This PDF is not encrypted; no password was removed.");
+            return r;
+        }
         const QString pw = pStr(params, "password", QString::fromLatin1(pwd));
         const QString dst = uniqueOut(outDir, stem, QStringLiteral("unlocked"));
         QString e;

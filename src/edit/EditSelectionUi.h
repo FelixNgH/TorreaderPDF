@@ -1,0 +1,77 @@
+#pragma once
+#include "EditSelection.h"
+#include "EditVectorUi.h"
+#include <QObject>
+#include <QIcon>
+#include <QJsonArray>
+#include <QPointer>
+#include <QWidget>
+class QMainWindow;
+class QToolBar;
+class QMenu;
+namespace tr::edit {
+struct SelectionViewState {
+    QPointer<QWidget> viewport;
+    QString path;
+    quint64 documentId=0, revision=0;
+    int page=-1;
+    QTransform displayToWidget;
+    bool toolCompatible=true;
+    // The tab owner may differ from a shared continuous-view viewport.
+    QPointer<QObject> documentLifetime;
+    // Authenticated viewer credentials and the content-modification permission.
+    // Passwords live only in memory; annotation permission does not grant Edit.
+    QByteArray password;
+    bool editingAllowed=true;
+};
+struct SelectionUiBindings {
+    // Keep the preferred page while visible; -1 chooses the current page.
+    std::function<SelectionViewState(int preferredPage)> current;
+    std::function<int(const QPoint&)> pageAt;
+    // Runs on a worker and may outlive the UI. Own its resources; do not capture
+    // a host/document pointer. The index returned must be detached from PDFium.
+    std::function<std::shared_ptr<SelectionIndex>(const QString&,int,std::atomic_bool&,std::atomic_int&)> load;
+    std::function<void()> activate;
+    std::function<VectorEditResult(const SelectionViewState&,const VectorEditRequest&,
+        std::atomic_bool&,std::atomic_int&)> edit;
+    std::function<void(std::function<bool(quint64)>)> registerCloseGuard;
+    std::function<void(quint64)> activateDocument;
+    std::function<std::shared_ptr<SelectionIndex>(const SelectionViewState&,
+        std::atomic_bool&,std::atomic_int&)> loadDocument;
+    // Schedules resource release; must never wait for PDFium on the UI thread.
+    std::function<void(quint64)> releaseDocument;
+    // Delivered on the UI thread, including edits completed after a tab switch.
+    // Empty updates with discard=true restore the document's original pages.
+    std::function<void(const SelectionViewState&,const QHash<int,QByteArray>&,bool discard)> contentChanged;
+    QByteArray textFallbackFont;
+    // The Qt-only host supplies the same theme-aware icons as its main toolbar.
+    std::function<QIcon(const QString&)> toolbarIcon;
+    // Optional host entry points, separate from the content-editing row.
+    QPointer<QToolBar> mainToolbar;
+    QPointer<QMenu> editMenu;
+    // Worker-owned owner-password verification; never capture the host/viewer.
+    std::function<bool(const SelectionViewState&,const QByteArray&,QString*)> authorizeOwner;
+};
+// Instantiated only behind EditGate. No worker, timer or widget exists when off.
+class SelectionUi final : public QObject {
+public:
+    static SelectionUi* install(QMainWindow&,SelectionUiBindings,bool gateEnabled);
+    ~SelectionUi() override;
+    bool ready() const;
+    bool isBusy() const;
+    int selectionCount() const;
+    void setActive(bool);
+    bool dragReady() const;
+    bool isDirty() const;
+    bool saveCopyTo(const QString&,SaveMode mode=SaveMode::NewFile);
+    bool discardChanges();
+    bool runAutomationWorkflow(const QJsonArray& steps,int timeoutMs,QJsonArray* results,
+                               QString* error=nullptr);
+protected:
+    bool eventFilter(QObject*,QEvent*) override;
+private:
+    SelectionUi(QMainWindow&,SelectionUiBindings);
+    struct Impl;
+    std::unique_ptr<Impl> d;
+};
+} // namespace tr::edit

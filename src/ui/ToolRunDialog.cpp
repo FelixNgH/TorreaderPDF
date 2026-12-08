@@ -52,7 +52,8 @@ ToolRunDialog::ToolRunDialog(const QString& opId, const QString& srcPath, QWidge
     m_pages = pdftk::pageCount(srcPath);
 
     const toolcat::Entry* e = toolcat::find(opId);
-    const QString title = e ? e->label : opId;
+    QString title = e ? e->label : opId;
+    title.replace(QStringLiteral("&&"), QStringLiteral("&"));
     setWindowTitle(title);
     setMinimumWidth(460);
 
@@ -61,6 +62,7 @@ ToolRunDialog::ToolRunDialog(const QString& opId, const QString& srcPath, QWidge
     root->setSpacing(10);
 
     auto* head = new QLabel(title, this);
+    head->setTextFormat(Qt::PlainText);
     head->setStyleSheet(QStringLiteral("font-size:15px; font-weight:600;"));
     root->addWidget(head);
 

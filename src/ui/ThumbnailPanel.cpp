@@ -846,7 +846,14 @@ ThumbnailPanel::ThumbnailPanel(QWidget* parent) : QWidget(parent) {
     updateSizeComboForTool(0);
 }
 
-ThumbnailPanel::~ThumbnailPanel() {}
+ThumbnailPanel::~ThumbnailPanel() {
+    // Do not join here: a worker may be waiting for the shared PDFium lock.
+    // Its document Task and captured counter survive this panel until it stops.
+    m_contentGen->fetchAndAddOrdered(1);
+    m_bookmarkGen->fetchAndAddOrdered(1);
+    m_propsGen->fetchAndAddOrdered(1);
+    m_sigGen->fetchAndAddOrdered(1);
+}
 
 // ── resizeEvent ───────────────────────────────────────────────────────────────
 void ThumbnailPanel::resizeEvent(QResizeEvent* event) {
@@ -960,12 +967,13 @@ void ThumbnailPanel::setDocument(PdfDocument* doc, PdfRenderer* renderer,
     m_draftThumbs.clear(); m_draftThumbMs.clear();
     m_currentPage = -1;
     updateDocCard();
-    m_contentGen.fetchAndAddOrdered(1);
-    m_bookmarkGen.fetchAndAddOrdered(1);
+    m_contentGen->fetchAndAddOrdered(1);
+    m_bookmarkGen->fetchAndAddOrdered(1);
+    m_propsGen->fetchAndAddOrdered(1);
     m_contentTree->clear();
     m_propertiesTree->clear();
 
-    m_sigGen.fetchAndAddOrdered(1);
+    m_sigGen->fetchAndAddOrdered(1);
     if (m_sigPanel) m_sigPanel->clearSignatures();
     QTimer::singleShot(0, this, [this]{
         if (m_stack && m_stack->currentIndex() == 6 && m_doc && m_doc->isOpen())
@@ -1152,8 +1160,10 @@ void ThumbnailPanel::clearThumbnails() {
     m_pendingThumbs.clear();
     m_draftThumbs.clear(); m_draftThumbMs.clear();
     m_outline->clear();
-    m_contentGen.fetchAndAddOrdered(1);
-    m_bookmarkGen.fetchAndAddOrdered(1);
+    m_contentGen->fetchAndAddOrdered(1);
+    m_bookmarkGen->fetchAndAddOrdered(1);
+    m_propsGen->fetchAndAddOrdered(1);
+    m_sigGen->fetchAndAddOrdered(1);
     m_contentTree->clear();
     m_propertiesTree->clear();
     m_currentPage = -1;
@@ -1540,7 +1550,7 @@ void ThumbnailPanel::buildBookmarks() {
     if (!m_doc || !m_doc->isOpen()) return;
 
     FPDF_DOCUMENT doc   = m_doc->raw();
-    int           myGen = m_bookmarkGen.fetchAndAddOrdered(1) + 1;
+    int           myGen = m_bookmarkGen->fetchAndAddOrdered(1) + 1;
 
     auto* watcher = new QFutureWatcher<QVector<BmEntry>>(this);
 
@@ -1550,15 +1560,15 @@ void ThumbnailPanel::buildBookmarks() {
     // rơi (chỉ giữ trong watcher) nên trước đây đóng tab lúc đang dựng bookmark
     // là đọc vùng đã free.
     trdoc::Task task(doc, "thumbPanel/bookmark");
-    auto future = QtConcurrent::run([task = std::move(task), doc, myGen, this]() -> QVector<BmEntry> {
+    auto future = QtConcurrent::run([task = std::move(task), doc, myGen, generation = m_bookmarkGen]() -> QVector<BmEntry> {
         QVector<BmEntry> entries;
         TimedPdfiumLock lock(__FILE__, __LINE__);
-        if (m_bookmarkGen.loadAcquire() != myGen) return entries;
+        if (generation->loadAcquire() != myGen || task.cancelled()) return entries;
 
         std::function<void(FPDF_BOOKMARK, int)> walk;
         walk = [&](FPDF_BOOKMARK bm, int depth) {
             while (bm) {
-                if (m_bookmarkGen.loadAcquire() != myGen) return;
+                if (generation->loadAcquire() != myGen || task.cancelled()) return;
 
                 unsigned long len = FPDFBookmark_GetTitle(bm, nullptr, 0);
                 std::vector<char> buf(len + 2, 0);
@@ -1590,7 +1600,7 @@ void ThumbnailPanel::buildBookmarks() {
     connect(watcher, &QFutureWatcher<QVector<BmEntry>>::finished, this,
             [this, watcher, myGen]() {
         watcher->deleteLater();
-        if (m_bookmarkGen.loadAcquire() != myGen) return;
+        if (m_bookmarkGen->loadAcquire() != myGen) return;
 
         auto entries = watcher->result();
         m_outline->clear();
@@ -1664,7 +1674,7 @@ void ThumbnailPanel::buildContentTree() {
 
     FPDF_DOCUMENT doc  = m_doc->raw();
     int           n    = m_doc->pageCount();
-    int           myGen = m_contentGen.fetchAndAddOrdered(1) + 1;
+    int           myGen = m_contentGen->fetchAndAddOrdered(1) + 1;
 
     auto* watcher = new QFutureWatcher<QList<QPair<int,QString>>>(this);
 
@@ -1672,14 +1682,14 @@ void ThumbnailPanel::buildContentTree() {
     // 0928 LƯỢT 14: token sổ việc nền — xem buildBookmarks. Task này còn tự
     // FPDF_LoadPage + FPDFText_LoadPage + tự đóng, tức nắm handle ngoài PageCache.
     trdoc::Task task(doc, "thumbPanel/noiDung");
-    auto future = QtConcurrent::run([task = std::move(task), doc, n, myGen, this]() {
+    auto future = QtConcurrent::run([task = std::move(task), doc, n, myGen, generation = m_contentGen]() {
         QList<QPair<int,QString>> results;
         for (int i = 0; i < n; ++i) {
-            if (m_contentGen.loadAcquire() != myGen || task.cancelled()) break;
+            if (generation->loadAcquire() != myGen || task.cancelled()) break;
             QString preview;
             {
                 TimedPdfiumLock lock(__FILE__, __LINE__);
-                if (m_contentGen.loadAcquire() != myGen) break;
+                if (generation->loadAcquire() != myGen || task.cancelled()) break;
                 FPDF_PAGE page = FPDF_LoadPage(doc, i);
                 if (page) {
                     FPDF_TEXTPAGE tp = FPDFText_LoadPage(page);
@@ -1705,7 +1715,7 @@ void ThumbnailPanel::buildContentTree() {
     connect(watcher, &QFutureWatcher<QList<QPair<int,QString>>>::finished,
             this, [this, watcher, myGen] {
         watcher->deleteLater();
-        if (m_contentGen.loadAcquire() != myGen) return;
+        if (m_contentGen->loadAcquire() != myGen) return;
         auto results = watcher->result();
         m_contentTree->clear();
         for (const auto& [idx, text] : results) {
@@ -1727,7 +1737,7 @@ void ThumbnailPanel::buildProperties() {
     FPDF_DOCUMENT doc      = m_doc->raw();
     QString       filePath = m_doc->filePath();
     int           pages    = m_doc->pageCount();
-    int           myGen    = m_propsGen.fetchAndAddOrdered(1) + 1;
+    int           myGen    = m_propsGen->fetchAndAddOrdered(1) + 1;
 
     struct Props {
         int     fileVersion = 0;
@@ -1739,11 +1749,11 @@ void ThumbnailPanel::buildProperties() {
     // 🔴 0928 LƯỢT 22: token lúc SPAWN + RAII move (xem bookmark — cùng khuôn).
     // 0928 LƯỢT 14: token sổ việc nền — xem buildBookmarks.
     trdoc::Task task(doc, "thumbPanel/thuocTinh");
-    auto future = QtConcurrent::run([task = std::move(task), doc, myGen, this]() -> Props {
+    auto future = QtConcurrent::run([task = std::move(task), doc, myGen, generation = m_propsGen]() -> Props {
         Props p;
         auto getMeta = [&](const char* tag) -> QString {
             TimedPdfiumLock lk(__FILE__, __LINE__);
-            if (m_propsGen.loadAcquire() != myGen) return {};
+            if (generation->loadAcquire() != myGen || task.cancelled()) return {};
             unsigned long len = FPDF_GetMetaText(doc, tag, nullptr, 0);
             if (!len) return {};
             std::vector<char> buf(len + 2, 0);
@@ -1751,7 +1761,11 @@ void ThumbnailPanel::buildProperties() {
             return QString::fromUtf16(
                 reinterpret_cast<const char16_t*>(buf.data())).trimmed();
         };
-        { TimedPdfiumLock lk(__FILE__, __LINE__); FPDF_GetFileVersion(doc, &p.fileVersion); }
+        {
+            TimedPdfiumLock lk(__FILE__, __LINE__);
+            if (generation->loadAcquire() != myGen || task.cancelled()) return p;
+            FPDF_GetFileVersion(doc, &p.fileVersion);
+        }
         p.title    = getMeta("Title");
         p.author   = getMeta("Author");
         p.subject  = getMeta("Subject");
@@ -1765,7 +1779,7 @@ void ThumbnailPanel::buildProperties() {
     connect(watcher, &QFutureWatcher<Props>::finished, this,
             [this, watcher, myGen, filePath, pages]() {
         watcher->deleteLater();
-        if (m_propsGen.loadAcquire() != myGen) return;
+        if (m_propsGen->loadAcquire() != myGen) return;
         Props p = watcher->result();
 
         auto add = [&](const QString& k, const QString& v) {
@@ -1814,22 +1828,22 @@ void ThumbnailPanel::loadSignatures() {
 
     FPDF_DOCUMENT doc      = m_doc->raw();
     QString       filePath = m_doc->filePath();
-    int           myGen    = m_sigGen.fetchAndAddOrdered(1) + 1;
+    int           myGen    = m_sigGen->fetchAndAddOrdered(1) + 1;
 
     auto* watcher = new QFutureWatcher<QList<SignatureInfo>>(this);
 
     trdoc::Task task(doc, "thumbPanel/chuKy");
-    auto future = QtConcurrent::run([task = std::move(task), doc, filePath, myGen, this]() -> QList<SignatureInfo> {
-        if (m_sigGen.loadAcquire() != myGen) return {};
+    auto future = QtConcurrent::run([task = std::move(task), doc, filePath, myGen, generation = m_sigGen]() -> QList<SignatureInfo> {
+        if (generation->loadAcquire() != myGen || task.cancelled()) return {};
         TimedPdfiumLock lk(__FILE__, __LINE__);
-        if (m_sigGen.loadAcquire() != myGen) return {};
+        if (generation->loadAcquire() != myGen || task.cancelled()) return {};
         return PdfSigner::readAndVerify(doc, filePath);
     });
 
     connect(watcher, &QFutureWatcher<QList<SignatureInfo>>::finished, this,
             [this, watcher, myGen]() {
         watcher->deleteLater();
-        if (m_sigGen.loadAcquire() != myGen) return;
+        if (m_sigGen->loadAcquire() != myGen) return;
         m_sigPanel->showSignatures(watcher->result());
     });
     watcher->setFuture(future);

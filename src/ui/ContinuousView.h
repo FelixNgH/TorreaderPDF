@@ -4,6 +4,7 @@
 #include <QSet>
 #include <QPixmap>
 #include <QImage>
+#include <QJsonObject>
 #include <QPointF>
 #include <QRect>
 #include <QTimer>
@@ -44,6 +45,8 @@ public:
     void setDocument(PdfDocument* doc, PdfRenderer* renderer,
                      const QHash<int, QList<AnnotVisual>>* visualsSrc = nullptr,
                      QHash<int, std::shared_ptr<VectorLayer>>* vecStore = nullptr);
+    // After initial fit/scroll restoration, admit the pending first render before yielding UI.
+    void startInitialRender();
     void clearDocument();
     // 🔴 0928 LƯỢT 22 — MainWindow cần biết view còn ĐANG CẦM renderer của tab
     // sắp đóng không (đóng tab hiện hành lúc ở Single thì onTabChanged không
@@ -76,6 +79,8 @@ public:
     // grabFramebuffer() trả ảnh trắng nên không chụp được bằng đường thường.
     // Vẽ bằng QPainter lên QImage (bỏ lớp vector GL) — không đụng gì tới tệp.
     QImage probeSnapshotViewport(int* pagesDrawn = nullptr, int* pagesWithPixmap = nullptr) const;
+    // Passive audit of the same cache/layout: no render request or event dispatch.
+    QJsonObject probeStartupState(int page = 0) const;
     // Z4 vong 18 TAM THOI (chanh doan loi 2 — bo sau chan doan)
     QString probeLayoutState() const {
         return QString("zoom=%1 pageW0=%2 psW0=%3 vpW=%4 vpH=%5 dpr=%6")
@@ -128,6 +133,13 @@ public:
 
     // Page index whose vertical midpoint is closest to the viewport center.
     int currentPage() const;
+    // Read-only mapping for the optional PDF content-selection overlay.
+    bool contentEditPosition(const QPoint& point, int* page, QPointF* display) const {
+        return resolvePageDisplayPos(point, page, display);
+    }
+    QTransform contentEditTransform(int page) const;
+    bool contentEditPageVisible(int page) const;
+    void centerContentEditPoint(int page,const QPointF& displayPoint);
 
     // Cong cu dang chon (SPEC_OCR_TAB_AND_SELECT phan 2). Mot nguon su that duy
     // nhat: dung chung enum PdfGpuView::ViewTool, khong chep enum ra cho nay.
@@ -187,6 +199,11 @@ public:
     // Probe-only (--owner3tab-probe LƯỢT 17): trang p da co anh raster trong chinh
     // kho ma "[perf] cont ACCEPT continuousPageReady" ghi vao. CHI-DOC.
     bool hasPageImage(int p) const { return !m_pageImages.value(p).isNull(); }
+    bool renderPending() const {
+        return m_contDownscaleInFlight > 0 || m_sharpTimer->isActive()
+            || m_fullRegionTimer->isActive() || m_contSettleTimer->isActive()
+            || m_zoomTimer->isActive() || m_scrollTimer->isActive();
+    }
     bool probeHasPageContent(int p) const {
         return hasPageImage(p) || !m_pageLowRes.value(p).isNull()
             || !m_pagePreview.value(p).isNull() || vectorWillRender(p);
@@ -371,6 +388,7 @@ private:
     int pageAtCenter() const;
     // Request renders for visible pages ± 1 buffer page.
     void requestVisiblePages();
+    void settlePrimaryPage();
     // True if any part of page i overlaps the current scrolled viewport.
     bool pageVisible(int i) const;
     // Request a continuous render for page at scale, but skip if an identical
@@ -429,6 +447,14 @@ private:
     // m_pageImageZoom giả ⇒ settle timer không vẽ lại ⇒ trang sai vĩnh viễn). docGen tăng ở MỌI
     // setDocument/clearDocument ⇒ định danh tài liệu gắn vào gen. Chỉ-tăng, không reset.
     quint64 m_contDocGen = 0;
+    struct PendingContinuousConversion {
+        qint64 imageKey;
+        int outputWidth;
+        double renderedScale;
+        quint64 docGen;
+        quint64 storeGen;
+    };
+    QHash<int, PendingContinuousConversion> m_contConversions;
     // LƯỢT 37: bằng chứng cho probe bước O — đếm thu nhỏ đang chạy + số lần guard bỏ bản cũ.
     int   m_contDownscaleInFlight = 0;
     qint64 m_contStaleDrops = 0;

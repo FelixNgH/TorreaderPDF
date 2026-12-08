@@ -306,7 +306,7 @@ public:
     explicit MainWindow(QWidget* parent = nullptr);
     ~MainWindow() override;
 
-    void openFile(const QString& path);
+    void openFile(const QString& path, bool interactiveErrors = true);
     void prewarmGl();   // DB-ZOOMNET2
     // TR-A1: open (or raise) the Feedback dialog — same path as the toolbar button.
     void openFeedbackDialog();
@@ -385,6 +385,7 @@ public:
     void probeSetPage(int page0Based);
     // Probe-only (--viewfast-probe): trang dang xem o che do hien tai.
     int probeCurrentPage() const;
+    ContinuousView* continuousViewForProbe() const { return m_continuousView; }
     bool probeIsFastMode() const { return m_fastMode; }
     // 1027 (7.4): bang ke cuoi cung, doi chieu voi RIENG. `r0`/`r1` = RIENG truoc/sau khi dong `nPoolClosed`
     // pool doc ranh (quy khoan bo nho noi bo PDFium). Tra ve nhieu dong "BANGKE | ..." + dong CON LAI/ket luan.
@@ -637,6 +638,8 @@ signals:
 
  private:
      void setupActionBar();
+     void setupContentEditing();
+     std::function<bool(quint64)> m_contentEditCloseGuard;
      void setupCommentBar();
      void syncCommentBar(int toolId);
      void placeCommentBar();

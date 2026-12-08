@@ -71,7 +71,7 @@ Toolbar and UI icons, bundled in the app.<br><br>
 <p style='color:%1; font-size:11px;'>
 All third-party libraries are used in compliance with their respective licenses.
 Qt is used under the LGPL v3 via dynamic linking, so the Qt libraries can be replaced
-or relinked. TorReader PDF bundles no proprietary or non-open-source code.
+or relinked. See the full notices for the licenses of all bundled components.
 </p>
 )";
 
@@ -258,8 +258,46 @@ AboutDialog::AboutDialog(bool dark, QWidget* parent) : QDialog(parent) {
     licBrowser->setHtml(QString::fromUtf8(kLicenseText).arg(BrandTheme::qssColor(t.fgDim)));
     licBrowser->setOpenExternalLinks(true);
     lLayout->addWidget(licBrowser, 1);
+    auto* legalButtons = new QHBoxLayout;
+#if defined(TR_EDIT_BETA) && TR_EDIT_BETA
+    const auto showEula = [this](const QString& resource, const QString& title) {
+        QFile file(resource);
+        const QString content = file.open(QIODevice::ReadOnly)
+            ? QString::fromUtf8(file.readAll()) : QStringLiteral("License text is unavailable.");
+        auto* dialog = new QDialog(this);
+        dialog->setObjectName(QStringLiteral("editEulaDialog"));
+        dialog->setWindowTitle(title);
+        dialog->resize(800, 600);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        if (testAttribute(Qt::WA_ShowWithoutActivating)) {
+            dialog->setAttribute(Qt::WA_ShowWithoutActivating);
+            dialog->setWindowFlag(Qt::WindowDoesNotAcceptFocus, true);
+        }
+        auto* layout = new QVBoxLayout(dialog);
+        auto* text = new QPlainTextEdit(content);
+        text->setObjectName(QStringLiteral("editEulaText"));
+        text->setReadOnly(true);
+        layout->addWidget(text);
+        auto* close = new QPushButton("Close");
+        layout->addWidget(close, 0, Qt::AlignRight);
+        connect(close, &QPushButton::clicked, dialog, &QDialog::accept);
+        dialog->move(mapToGlobal(rect().center()) - dialog->rect().center());
+        dialog->show();
+    };
+    for (bool vietnamese : {false, true}) {
+        auto* button = new QPushButton(vietnamese ? "EULA (Tiếng Việt)" : "EULA (English)");
+        button->setObjectName(vietnamese ? "editEulaVietnamese" : "editEulaEnglish");
+        legalButtons->addWidget(button);
+        connect(button, &QPushButton::clicked, this, [showEula, vietnamese] {
+            showEula(vietnamese ? QStringLiteral(":/legal/EULA.vi.txt") : QStringLiteral(":/legal/EULA.txt"),
+                     vietnamese ? QStringLiteral("Edit / Pro — Giấy phép sử dụng") : QStringLiteral("Edit / Pro — End User License Agreement"));
+        });
+    }
+#endif
+    legalButtons->addStretch();
     auto* fullBtn = new QPushButton("Open full notices\u2026");
-    lLayout->addWidget(fullBtn, 0, Qt::AlignRight);
+    legalButtons->addWidget(fullBtn);
+    lLayout->addLayout(legalButtons);
     connect(fullBtn, &QPushButton::clicked, this, [this]() {
         QString path = QCoreApplication::applicationDirPath() + "/THIRD-PARTY-LICENSES.txt";
         QFile file(path);

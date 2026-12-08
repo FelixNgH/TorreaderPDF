@@ -1662,16 +1662,19 @@ QList<AnnotVisual> AnnotationManager::loadPageVisuals(int page, bool* outOverlay
         if (aborted) *aborted = true;        // 🔴 LƯỢT 33e (muc 1): khoa ban cung la BO
         return result;
     }
-    QElapsedTimer _w; _w.start();
-    FPDF_PAGE fpage = PageCache::acquire(m_doc, page);
+    // The earlier presence check does not reserve the page while this worker
+    // waits for PDFium. Borrow only an existing entry under the shared lock;
+    // a loading acquire here can reparse a heavy page after another task evicts it.
+    const FPDF_PAGE fpage = PageCache::tryAcquire(m_doc, page, true);
     if (!fpage) {
         if (outOverlayCapable) *outOverlayCapable = false;
         if (hasForeign) *hasForeign = false;
-        if (aborted) *aborted = true;        // 🔴 LƯỢT 33f (muc 3): doc trang hong — KHONG thu lai (unloadable)
-        if (unloadable) *unloadable = true;  // 🔴 LƯỢT 33f (muc 3): hong VINH VIEN — dung thu lai
+        // Eviction is temporary, not an unreadable page. The caller must keep
+        // its old visuals and retry through the existing bounded prefetch path.
+        if (aborted) *aborted = true;
         return result;
     }
-    PageCache::PageBorrow _b(m_doc, page);   // R1: cap doi acquire()
+    PageCache::PageBorrow _b(m_doc, page, fpage);
 
     int count = FPDFPage_GetAnnotCount(fpage);
     bool capable = true;

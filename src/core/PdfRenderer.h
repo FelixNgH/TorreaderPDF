@@ -54,6 +54,21 @@ struct RenderRequest {
 class PdfRenderer;
 class ProgressiveRenderTask;
 
+// One immutable, self-contained vector page. Tasks retain their own revision
+// across progressive slices; replacing it never mutates a page being rendered.
+class RenderPageContent {
+public:
+    static std::shared_ptr<RenderPageContent> create(QByteArray pdf);
+    ~RenderPageContent();
+    FPDF_PAGE page(); // Caller holds the global PDFium mutex and page render guard.
+    FPDF_DOCUMENT document() const { return m_document; }
+private:
+    explicit RenderPageContent(QByteArray pdf);
+    QByteArray m_pdf;
+    FPDF_DOCUMENT m_document=nullptr;
+    FPDF_PAGE m_page=nullptr;
+};
+
 class PageRenderTask : public QObject, public QRunnable {
     Q_OBJECT
 public:
@@ -68,6 +83,7 @@ private:
     PdfDocument*                 m_pdfDoc = nullptr;
     RenderRequest                m_req;
     std::shared_ptr<QAtomicInt>  m_genRef;
+    std::shared_ptr<RenderPageContent> m_content;
     // 🔴 0928 LƯỢT 22: token ĐĂNG KÝ TRONG CTOR (thread spawn — UI), không chờ
     // run() — pool bão hoà thì task xếp hàng, beginClose phải thấy nó.
     trdoc::Task                  m_task;
@@ -123,6 +139,7 @@ private:
     PdfDocument*                 m_pdfDoc;
     RenderRequest                m_req;
     std::shared_ptr<QAtomicInt>  m_genRef;
+    std::shared_ptr<RenderPageContent> m_content;
     FPDF_BITMAP                  m_bmp = nullptr;
     FPDF_PAGE                    m_fpdfPage = nullptr;
     FPDF_DOCUMENT                m_poolHandle = nullptr;  // VIỆC B: handle từ pool (nếu dùng)
@@ -157,6 +174,7 @@ private:
     double                      m_scale;
     QRect                       m_regionPx;
     std::shared_ptr<QAtomicInt> m_genRef;
+    std::shared_ptr<RenderPageContent> m_content;
     int                         m_reqGen = 0;
     bool                        m_renderAnnotations = true;
     bool                        m_hideOwnAnnots = false;
@@ -191,6 +209,7 @@ private:
     double                      m_scale;
     QVector<QPoint>             m_tiles;
     std::shared_ptr<QAtomicInt> m_genRef;
+    std::shared_ptr<RenderPageContent> m_content;
     int                         m_reqGen = 0;
     bool                        m_renderAnnotations = true;
     bool                        m_hideOwnAnnots = false;
@@ -214,6 +233,8 @@ struct RegionEntry { QRect rect; QImage img; };
 class PdfRenderer : public QObject {
     Q_OBJECT
     friend class ProgressiveRenderTask;
+    // Test seam: exercise the real pools without timing-dependent PDF content.
+    friend int runRendererTeardownProbe(PdfDocument& document);
 public:
     explicit PdfRenderer(QObject* parent = nullptr);
     ~PdfRenderer() override;
@@ -279,6 +300,11 @@ void cancelPending();
     qint64 regionCacheBytes() const { return m_regionCacheBytes; }   // 1027 (7.4): cache vung/tile trong RAM cua tab
     int probeContinuousRunning() const { return m_continuousRunning.load(); }
     void invalidatePage(int pageIndex);
+    void setPageContent(int pageIndex,QByteArray pdf);
+    std::shared_ptr<RenderPageContent> pageContent(int pageIndex) const { return m_pageContents.value(pageIndex); }
+    QList<int> editedPages() const { return m_pageContents.keys(); }
+    void setContentEditingPage(int pageIndex) { m_contentRenderPages.insert(pageIndex);m_suppressedFullQuality.remove(pageIndex); }
+    bool isContentEditingPage(int pageIndex) const { return m_contentRenderPages.contains(pageIndex); }
     void setCurrentPage(int page);
     // 🔴 LƯỢT 31 (A3 + B5 — reviewer bắt): cửa sổ TRANG ĐANG HIỂN trong Continuous
     // (first..last). evictCache BẢO VỆ MỌI trang trong [first-2, last+2] (không chỉ
@@ -473,6 +499,9 @@ private:
     void cacheInsert(int pageIndex, const QImage& img);
 
     PdfDocument*                m_doc = nullptr;
+    QHash<int,std::shared_ptr<RenderPageContent>> m_pageContents; // UI thread only; tasks capture at dispatch.
+    QSet<int> m_contentChangedPages; // Never read/write original-file disk pixels after an edit.
+    QSet<int> m_contentRenderPages;
     QHash<int, QImage>          m_cache;             // key = pageIndex
     QHash<qint64, qint64>       m_pendingRequests;  // compositeKey(pageIndex,fullQuality) → timestamp (ms)
     std::shared_ptr<QAtomicInt> m_regionGeneration;

@@ -1,4 +1,5 @@
 #include "PdfDocument.h"
+#include "StartupTiming.h"
 #include "OcrTextLayer.h"
 #include "PageCache.h"
 #include "PdfRenderer.h"
@@ -11,6 +12,8 @@
 #include "DocTaskGate.h"
 #include <QMutex>
 #include <QDebug>
+#include <QThreadPool>
+#include <utility>
 #include <fpdf_text.h>
 #include <fpdf_transformpage.h>
 
@@ -75,6 +78,7 @@ static int s_refCount = 0;
 static void ensureInit() {
     QMutexLocker lock(&s_initMutex);
     if (s_refCount++ == 0) {
+        trstartup::Scope timing("pdfium-library-init");
         FPDF_LIBRARY_CONFIG config{};
         config.version          = 2;
         config.m_pUserFontPaths = nullptr;
@@ -100,6 +104,7 @@ static void ensureDestroy() {
             QStringLiteral("conTaiLieuSong=%1 — xem POOL-SKIP / FORGET-DOC truoc do").arg(live));
     PdfCloseTrace::note("LIB-DESTROY", QStringLiteral("bat dau FPDF_DestroyLibrary"));
     FPDF_DestroyLibrary();
+    PdfCloseTrace::note("LIB-DESTROY-DONE", QStringLiteral("FPDF_DestroyLibrary finished"));
 }
 
 void PdfDocument::libAddRef()  { ensureInit(); }
@@ -136,6 +141,31 @@ PdfDocument::PdfDocument() { ensureInit(); }
 
 PdfDocument::~PdfDocument() {
     close();
+    if (m_doc) {
+        // The bounded close left borrowers alive. Transfer the document, its
+        // mapped bytes and a library reference to a new owner; dropping only the
+        // library reference here destroyed PDFium beneath those workers (LOI-21).
+        auto pending = std::make_shared<PdfDocument>();
+        pending->m_doc = std::exchange(m_doc, nullptr);
+        pending->m_mapView = std::exchange(m_mapView, nullptr);
+        pending->m_fileSize = std::exchange(m_fileSize, 0);
+        pending->m_shadowPath = std::move(m_shadowPath);
+#ifdef _WIN32
+        pending->m_mapHandle = std::exchange(m_mapHandle, nullptr);
+        pending->m_fileHandle = std::exchange(m_fileHandle, INVALID_HANDLE_VALUE);
+#else
+        pending->m_fileFd = std::exchange(m_fileFd, -1);
+#endif
+        PdfCloseTrace::note("DOC-CLOSE-DEFER",
+            QStringLiteral("doc=%1 retained until its background tasks finish")
+                .arg(reinterpret_cast<quintptr>(pending->m_doc), 0, 16));
+        trdoc::whenIdle(pending->m_doc, [pending] {
+            // No waiting worker, UI event loop or expired QObject is needed.
+            // The ordinary destructor closes caches/doc, unmaps the file, then
+            // releases PDFium after the final borrower has returned its page.
+            QThreadPool::globalInstance()->start([pending] {});
+        });
+    }
     ensureDestroy();
 }
 
@@ -165,7 +195,13 @@ bool PdfDocument::open(const QString& filePath, const QString& password) {
         }
     }
     const bool ok = openFrom(src, password);
-    if (ok) m_filePath = filePath;   // danh tinh tai lieu van la tep that, du noi dung lay tu ban sao tam
+    if (ok) {
+        m_filePath = filePath;   // danh tinh tai lieu van la tep that, du noi dung lay tu ban sao tam
+        m_password = password.toUtf8();
+        BoundedPdfiumLock lock(__FILE__, __LINE__);
+        m_contentEditingAllowed = FPDF_GetSecurityHandlerRevision(m_doc) < 0
+            || (FPDF_GetDocPermissions(m_doc) & (1UL << 3)) != 0;
+    }
     if (!m_shadowPath.isEmpty()) {
         if (ok) {
             if (m_viewRot) PdfViewRotate::setRestore(m_doc, {orig, password.toUtf8()});
@@ -388,6 +424,8 @@ void PdfDocument::close() {
     if (m_fileFd >= 0) { ::close(m_fileFd); m_fileFd = -1; }
 #endif
     m_fileSize = 0;
+    m_password.clear();
+    m_contentEditingAllowed = false;
     if (!m_shadowPath.isEmpty()) { QFile::remove(m_shadowPath); m_shadowPath.clear(); }   // ban sao xoay tam (da go anh xa)
 }
 

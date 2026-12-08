@@ -19,14 +19,23 @@
 #include <QMessageBox>
 #include <QPageSize>
 #include <QElapsedTimer>
+#include <QFutureWatcher>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QtConcurrent>
 #include <QDebug>
+#include <QThread>
 
 static const QString kPdfPrinter = QStringLiteral("Save as PDF");
 
+namespace {
+QMutex s_printerNamesMutex;
+QFuture<QStringList> s_printerNamesFuture;
+}
+
 PrintDialog::PrintDialog(PdfDocument* doc, QWidget* parent)
     : QDialog(parent), m_doc(doc) {
-    m_printerFut = QtConcurrent::run([] { return std::make_shared<QPrinter>(); });
+    m_printerNamesFuture = warmUp();
     setWindowTitle("Print — TorReader PDF");
     setMinimumWidth(420);
 
@@ -37,22 +46,26 @@ PrintDialog::PrintDialog(PdfDocument* doc, QWidget* parent)
 
     // Printer selection
     m_printerCombo = new QComboBox;
-    {
-        // Luon co muc "Save as PDF" (khong phu thuoc may in) — may khong co may in van "in" duoc ra PDF.
-        QElapsedTimer et; et.start();
-        QStringList printers = QPrinterInfo::availablePrinterNames();
-        qDebug().noquote() << "[print] liet ke may in ms=" << et.elapsed();
+    m_printerCombo->addItem(kPdfPrinter);
+    auto* printerNamesWatcher = new QFutureWatcher<QStringList>(this);
+    connect(m_printerCombo, &QComboBox::activated, this,
+            [this] { m_printerSelectionChanged = true; });
+    connect(printerNamesWatcher, &QFutureWatcher<QStringList>::finished, this,
+            [this, printerNamesWatcher] {
+        const QString selected = m_printerSelectionChanged
+            ? m_printerCombo->currentText()
+            : QPrinterInfo::defaultPrinter().printerName();
+        const QStringList printers = printerNamesWatcher->result();
+        m_printerCombo->clear();
         for (const QString& name : printers)
             m_printerCombo->addItem(name);
         m_printerCombo->addItem(kPdfPrinter);
-        if (!printers.isEmpty()) {
-            QString defaultName = QPrinterInfo::defaultPrinter().printerName();
-            int idx = printers.indexOf(defaultName);
-            if (idx >= 0) m_printerCombo->setCurrentIndex(idx);
-        } else {
-            m_printerCombo->setCurrentIndex(m_printerCombo->count() - 1);
-        }
-    }
+        const int selectedIndex = printers.indexOf(selected);
+        m_printerCombo->setCurrentIndex(selectedIndex >= 0
+            ? selectedIndex : m_printerCombo->count() - 1);
+        printerNamesWatcher->deleteLater();
+    });
+    printerNamesWatcher->setFuture(m_printerNamesFuture);
     form->addRow("Printer:", m_printerCombo);
 
     // Paper size
@@ -115,6 +128,13 @@ PrintDialog::PrintDialog(PdfDocument* doc, QWidget* parent)
     });
     connect(printBtn,  &QPushButton::clicked, this, &PrintDialog::onPrint);
     connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
+}
+
+PrintDialog::~PrintDialog() {
+    Q_ASSERT_X(QThread::currentThread() == thread(), "PrintDialog::~PrintDialog",
+               "PrintDialog and its QPrinter must be destroyed on the GUI thread");
+    m_printerNamesFuture.waitForFinished();
+    m_printerPtr.reset();
 }
 
 QList<PrintDialog::PageRange> PrintDialog::parseRange() const {
@@ -209,16 +229,37 @@ void PrintDialog::onPrint() {
 }
 
 QPrinter& PrintDialog::printer() {
-    if (!m_printerPtr) m_printerPtr = m_printerFut.result();   // da xong tu luc mo hop thoai; neu chua thi cho (hiem)
+    Q_ASSERT_X(QThread::currentThread() == thread(), "PrintDialog::printer",
+               "QPrinter must be created and used on the GUI thread");
+    if (!m_printerPtr) {
+        m_printerPtr = std::make_unique<QPrinter>();
+        m_printerCreationThread = QThread::currentThread();
+    }
     return *m_printerPtr;
 }
 
-void PrintDialog::warmUp() {
-    QElapsedTimer et; et.start();
-    QPrinterInfo::availablePrinterNames();
-    QPrinterInfo::defaultPrinter();
-    QPrinter warm;   // QPrinter dau tien nap plugin may in + DEVMODE (~190 ms tren Windows); lam o luong nen de hop thoai khong dung UI
-    qDebug().noquote() << "[print] warmUp ms=" << et.elapsed();
+QFuture<QStringList> PrintDialog::warmUp() {
+    QMutexLocker lock(&s_printerNamesMutex);
+    if (!s_printerNamesFuture.isValid()) {
+        s_printerNamesFuture = QtConcurrent::run([] {
+            QElapsedTimer et;
+            et.start();
+            const QStringList names = QPrinterInfo::availablePrinterNames();
+            qDebug().noquote() << "[print] printer-name warmUp ms=" << et.elapsed();
+            return names;
+        });
+    }
+    return s_printerNamesFuture;
+}
+
+void PrintDialog::waitForWarmUp() {
+    QFuture<QStringList> future;
+    {
+        QMutexLocker lock(&s_printerNamesMutex);
+        future = s_printerNamesFuture;
+    }
+    if (future.isValid())
+        future.waitForFinished();
 }
 
 void PrintDialog::print(PdfDocument* doc, QWidget* parent) {

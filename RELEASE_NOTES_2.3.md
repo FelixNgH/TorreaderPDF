@@ -3,7 +3,7 @@
 **Release date:** 2026-08-02 · **Previous:** 2.2.4 (2026-07-26)
 
 The headline of 2.3: on large CAD drawing sets, **the page is sharp the moment you
-zoom or pan** — no more waiting seconds for the picture to catch up. TorReader PDF now
+zoom or pan** — no more waiting seconds for the picture to catch up. TorReader now
 uploads the page's vector geometry to the GPU and draws it directly, instead of
 asking the PDF engine to re-rasterise the viewport every time you move.
 
@@ -48,8 +48,8 @@ at whatever zoom you're at:
 - **Fills** triangulated (ear clipping with a fan fallback), so hatches and solid
   markers are filled, not hollow.
 - **Text** rendered per object by the PDF engine at 8 px/pt and drawn as textures —
-   which means embedded fonts are used, so **Vietnamese diacritics render exactly
-   right**. Textures are mip-mapped, so zooming out stays clean.
+  which means embedded fonts are used, so **Vietnamese diacritics render exactly
+  right**. Textures are mip-mapped, so zooming out stays clean.
 - **Images** taken at their native resolution rather than page resolution, so they
   are as sharp as the file allows.
 - **Clipping** to the page box and to per-object clip rectangles.
@@ -57,19 +57,6 @@ at whatever zoom you're at:
   the document, so a filled shape drawn later correctly covers lines drawn earlier.
 - **CropBox origin** handled — pages whose coordinate origin is not at (0, 0), which
   is common in Revit crop views, no longer draw offset from the paper.
-
-### Continuous (scrolling) mode
-
-Continuous scroll reuses the same `VectorGpuRenderer` layer as single-page view,
-with a per-page cache that keeps only the visible pages' vector layers in memory.
-Raster bitmaps for pages already drawn as vector are dropped, which is what makes
-scrolling cheap:
-
-- On a 25-page scroll of the 62 MB test set, resident memory went from
-  **2470 MB → 1689 MB** during the scroll, settling at **949 MB** once off-screen
-  pages were evicted.
-- Markups in Continuous are display-only (popups still work); to select or edit
-  markup, switch to single-page view.
 
 ### Markup: a comment on every annotation
 
@@ -114,8 +101,9 @@ indices for note geometry.
 
 ## Known limitations
 
-- **In Continuous mode, markup is display-only.** The vector layer is shared, but
-  selecting or editing markup requires switching to single-page view.
+- **Continuous (scrolling) mode still uses the CPU raster path.** The GPU vector layer
+  is currently wired into the single-page view only, so scrolling through heavy pages
+  behaves as it did in 2.2.4. This is the next piece of work.
 - **The sticky-note icon is page content**, so during a drag it does not follow the
   cursor; it lands at the new position once the vector layer is rebuilt (1.5–3 s on the
   heaviest pages). Markup shapes and note text do follow the cursor.

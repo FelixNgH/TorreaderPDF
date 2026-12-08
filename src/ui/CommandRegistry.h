@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: LicenseRef-BBCreations-Proprietary
+// Copyright (c) 2026 B&B Creations. All rights reserved.
 #pragma once
 #include <QtCore/QJsonObject>
 #include <QtCore/QList>

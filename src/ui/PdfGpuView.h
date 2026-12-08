@@ -132,6 +132,7 @@ public:
     // Accept a sharp region overlay rendered at true zoom (reuses PdfRenderer::requestRegion path).
     void setRegion(int page, double scale, QRect regionPx, const QImage& img);
     void invalidateSharp();
+    bool renderPending() const;
     void probeReleaseGl();   // probe-only (bang ke RAM 7.4): tra FBO/texture/VBO cua view de do RIENG tut = bo nho phia driver GL
     void invalidateTiles();
     void invalidateTileTextures();

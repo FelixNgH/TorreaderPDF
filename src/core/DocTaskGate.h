@@ -37,6 +37,7 @@
 #include <QStringList>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <fpdfview.h>
 
@@ -50,8 +51,24 @@ struct Registry {
     QHash<FPDF_DOCUMENT, std::shared_ptr<std::atomic<bool>>> flags;  // cờ huỷ, theo doc
     // loại việc → số đang chạy. Chỉ để log khi quá trần nói ra AI còn giữ doc.
     QHash<FPDF_DOCUMENT, QHash<QByteArray, int>> kinds;
+    QHash<FPDF_DOCUMENT, QList<std::function<void()>>> idleActions;
 };
 inline Registry& reg() { static Registry r; return r; }
+
+// Transfer cleanup ownership without occupying a worker while borrowers drain.
+// Registration and the final release use the same mutex, so neither can miss
+// the transition to idle. Actions run outside that mutex and must only enqueue
+// cleanup: the releasing caller may still hold the PDFium lock.
+inline void whenIdle(FPDF_DOCUMENT doc, std::function<void()> action) {
+    {
+        QMutexLocker lk(&reg().m);
+        if (reg().live.value(doc, 0) > 0) {
+            reg().idleActions[doc].append(std::move(action));
+            return;
+        }
+    }
+    action();
+}
 
 // Lấy (hoặc tạo) cờ huỷ của doc. shared_ptr ⇒ token giữ được dù bảng bị xoá.
 inline std::shared_ptr<std::atomic<bool>> flagOf(FPDF_DOCUMENT doc) {
@@ -102,21 +119,26 @@ public:
 private:
     void release() {
         if (!m_doc) return;
-        QMutexLocker lk(&reg().m);
-        const int left = reg().live.value(m_doc, 1) - 1;
-        if (left > 0) {
-            reg().live[m_doc] = left;
-            auto& k = reg().kinds[m_doc];
-            const QByteArray key(m_kind);
-            const int kl = k.value(key, 1) - 1;
-            if (kl > 0) k[key] = kl; else k.remove(key);
-            if (k.isEmpty()) reg().kinds.remove(m_doc);
-        } else {
-            reg().live.remove(m_doc);
-            reg().kinds.remove(m_doc);
+        QList<std::function<void()>> actions;
+        {
+            QMutexLocker lk(&reg().m);
+            const int left = reg().live.value(m_doc, 1) - 1;
+            if (left > 0) {
+                reg().live[m_doc] = left;
+                auto& k = reg().kinds[m_doc];
+                const QByteArray key(m_kind);
+                const int kl = k.value(key, 1) - 1;
+                if (kl > 0) k[key] = kl; else k.remove(key);
+                if (k.isEmpty()) reg().kinds.remove(m_doc);
+            } else {
+                reg().live.remove(m_doc);
+                reg().kinds.remove(m_doc);
+                actions = reg().idleActions.take(m_doc);
+            }
+            reg().w.wakeAll();                    // đánh thức beginClose() đang chờ
+            m_doc = nullptr;
         }
-        reg().w.wakeAll();                    // đánh thức beginClose() đang chờ
-        m_doc = nullptr;
+        for (auto& action : actions) action();
     }
     FPDF_DOCUMENT m_doc = nullptr;
     const char*   m_kind = nullptr;

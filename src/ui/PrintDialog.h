@@ -9,28 +9,35 @@
 class QComboBox;
 class QCheckBox;
 class QLineEdit;
+class QThread;
 
 class PrintDialog : public QDialog {
     Q_OBJECT
 public:
     explicit PrintDialog(PdfDocument* doc, QWidget* parent = nullptr);
+    ~PrintDialog() override;
 
     static void print(PdfDocument* doc, QWidget* parent = nullptr);
-    // Goi tu luong nen luc khoi dong: liet ke may in lan dau tren Windows ~200 ms (UX_THAT: khong dung UI >200 ms khi bam Print).
-    static void warmUp();
+    // Only enumerates printer names in the background; QPrinter remains GUI-thread-owned.
+    static QFuture<QStringList> warmUp();
+    static void waitForWarmUp();
 
 private slots:
     void onPrint();
 
 private:
+    friend class TestPrintDialogLifecycle;
+
     struct PageRange { int first; int last; };
     QList<PageRange> parseRange() const;
 
     PdfDocument* m_doc;
-    // QPrinter dung o luong nen (ctor ~190 ms tren Windows: mo may in mac dinh); main thread chi nhan ket qua khi can.
+    // QPrinter's platform objects and their timers are created and destroyed on this dialog's GUI thread.
     QPrinter& printer();
-    QFuture<std::shared_ptr<QPrinter>> m_printerFut;
-    std::shared_ptr<QPrinter> m_printerPtr;
+    QFuture<QStringList> m_printerNamesFuture;
+    std::unique_ptr<QPrinter> m_printerPtr;
+    QThread* m_printerCreationThread = nullptr;
+    bool m_printerSelectionChanged = false;
     QComboBox*   m_printerCombo = nullptr;
     QComboBox*   m_paperCombo  = nullptr;
     QComboBox*   m_colorCombo  = nullptr;

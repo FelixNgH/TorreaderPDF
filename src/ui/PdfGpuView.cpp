@@ -1,6 +1,8 @@
 #include "PdfGpuView.h"
+#include "SharpRenderRegion.h"
 #include "annotations/MarqueeSelect.h"
 #include "core/EarlyOpen.h"
+#include "core/StartupGlAudit.h"
 #include "PageSizeBadge.h"
 #include "LoadingBadge.h"
 #include "ThemeTokens.h"
@@ -182,15 +184,21 @@ PdfGpuView::~PdfGpuView() {
 
 void PdfGpuView::initializeGL() {
     initializeOpenGLFunctions();
+    if (trstartup::enabled())
+        trstartup::glaudit::context(this, QOpenGLContext::currentContext());
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
     m_program = new QOpenGLShaderProgram(this);
-    m_program->addShaderFromSourceCode(QOpenGLShader::Vertex,   kVert);
-    m_program->addShaderFromSourceCode(QOpenGLShader::Fragment, kFrag);
-    m_program->link();
+    const bool rasterVertex = m_program->addShaderFromSourceCode(QOpenGLShader::Vertex, kVert);
+    trstartup::glaudit::programStage(this, "raster", "vertex", rasterVertex, m_program);
+    const bool rasterFragment = m_program->addShaderFromSourceCode(QOpenGLShader::Fragment, kFrag);
+    trstartup::glaudit::programStage(this, "raster", "fragment", rasterFragment, m_program);
+    const bool rasterLink = m_program->link();
+    trstartup::glaudit::programStage(this, "raster", "link", rasterLink, m_program);
 
-    m_program->bind();
+    const bool rasterBind = m_program->bind();
+    trstartup::glaudit::programStage(this, "raster", "bind", rasterBind, m_program);
     m_program->setUniformValue("u_tex", 0);
     m_uTransform = m_program->uniformLocation("u_transform");
     m_uHasTex    = m_program->uniformLocation("u_hasTex");
@@ -265,9 +273,13 @@ void PdfGpuView::initializeGL() {
         }
     )";
     m_vecProg = new QOpenGLShaderProgram(this);
-    m_vecProg->addShaderFromSourceCode(QOpenGLShader::Vertex, vecVsrc);
-    m_vecProg->addShaderFromSourceCode(QOpenGLShader::Fragment, vecFsrc);
-    if (!m_vecProg->link()) {
+    const bool vectorVertex = m_vecProg->addShaderFromSourceCode(QOpenGLShader::Vertex, vecVsrc);
+    trstartup::glaudit::programStage(this, "vector", "vertex", vectorVertex, m_vecProg);
+    const bool vectorFragment = m_vecProg->addShaderFromSourceCode(QOpenGLShader::Fragment, vecFsrc);
+    trstartup::glaudit::programStage(this, "vector", "fragment", vectorFragment, m_vecProg);
+    const bool vectorLink = m_vecProg->link();
+    trstartup::glaudit::programStage(this, "vector", "link", vectorLink, m_vecProg);
+    if (!vectorLink) {
         qDebug() << "[GpuView] vector shader link failed:" << m_vecProg->log();
         delete m_vecProg; m_vecProg = nullptr;
     } else {
@@ -309,9 +321,13 @@ void PdfGpuView::initializeGL() {
         }
     )";
     m_fillProg = new QOpenGLShaderProgram(this);
-    m_fillProg->addShaderFromSourceCode(QOpenGLShader::Vertex, fillVsrc);
-    m_fillProg->addShaderFromSourceCode(QOpenGLShader::Fragment, fillFsrc);
-    if (!m_fillProg->link()) {
+    const bool fillVertex = m_fillProg->addShaderFromSourceCode(QOpenGLShader::Vertex, fillVsrc);
+    trstartup::glaudit::programStage(this, "fill", "vertex", fillVertex, m_fillProg);
+    const bool fillFragment = m_fillProg->addShaderFromSourceCode(QOpenGLShader::Fragment, fillFsrc);
+    trstartup::glaudit::programStage(this, "fill", "fragment", fillFragment, m_fillProg);
+    const bool fillLink = m_fillProg->link();
+    trstartup::glaudit::programStage(this, "fill", "link", fillLink, m_fillProg);
+    if (!fillLink) {
         qDebug() << "[GpuView] fill shader link failed:" << m_fillProg->log();
         delete m_fillProg; m_fillProg = nullptr;
     } else {
@@ -358,9 +374,13 @@ void PdfGpuView::initializeGL() {
         }
     )";
     m_tileProg = new QOpenGLShaderProgram(this);
-    m_tileProg->addShaderFromSourceCode(QOpenGLShader::Vertex, tileVsrc);
-    m_tileProg->addShaderFromSourceCode(QOpenGLShader::Fragment, tileFsrc);
-    if (!m_tileProg->link()) {
+    const bool tileVertex = m_tileProg->addShaderFromSourceCode(QOpenGLShader::Vertex, tileVsrc);
+    trstartup::glaudit::programStage(this, "tile", "vertex", tileVertex, m_tileProg);
+    const bool tileFragment = m_tileProg->addShaderFromSourceCode(QOpenGLShader::Fragment, tileFsrc);
+    trstartup::glaudit::programStage(this, "tile", "fragment", tileFragment, m_tileProg);
+    const bool tileLink = m_tileProg->link();
+    trstartup::glaudit::programStage(this, "tile", "link", tileLink, m_tileProg);
+    if (!tileLink) {
         qDebug() << "[GpuView] tile shader link failed:" << m_tileProg->log();
         delete m_tileProg; m_tileProg = nullptr;
     } else {
@@ -1010,8 +1030,10 @@ void PdfGpuView::setPage(int pageIndex, const QImage& pageImage, QSizeF pageSize
         m_tilePage = -1;
         m_tileScale = 0.0;
         m_sharpPage = -1; m_sharpImage = {};
-        scheduleTiles();
     }
+    // The final image can have a different resolution from a partial/cache
+    // image on the same page. Re-evaluate whether the viewport needs sharpening.
+    scheduleTiles();
     update();
 }
 
@@ -1224,13 +1246,12 @@ void PdfGpuView::requestTiles() {
     }
     // Vector overlay is additive (draws strokes on top of raster) — let
     // region render run normally so images/fills stay sharp underneath.
-    // Only pay for a sharp-region render when the base full-page image
-    // (capped at 4000px long edge, = PdfRenderer::kFullRenderMaxPx) is being
-    // upscaled. Below that the base is already sharp, so a region render is
-    // wasted work and stalls markup/page renders on the shared PDFium mutex.
-    constexpr double kBaseMaxPx = 4000.0;
+    // Heavy pages can have a smaller base than the nominal 4000px cap.
+    // Compare with the actual image so a low-resolution base is sharpened
+    // even when the display itself is below 4000px.
+    const double baseLongPx = qMax(m_lastImage.width(), m_lastImage.height());
     const double longSidePx = qMax(m_pageSizePt.width(), m_pageSizePt.height()) * m_zoom;
-    if (longSidePx <= kBaseMaxPx * 1.02) {
+    if (baseLongPx > 0 && longSidePx <= baseLongPx * 1.02) {
         m_sharpPage = -1; m_sharpImage = {};
         update();
         return;
@@ -1250,17 +1271,8 @@ void PdfGpuView::requestTiles() {
     int rw = qMin((int)pw, (int)(visRight - visLeft));
     int rh = qMin((int)ph, (int)(visBottom - visTop));
 
-    constexpr int kSnap = 256;
-    int sx = (rx / kSnap) * kSnap;
-    int sy = (ry / kSnap) * kSnap;
-    int ex = ((rx + rw + kSnap - 1) / kSnap) * kSnap;
-    int ey = ((ry + rh + kSnap - 1) / kSnap) * kSnap;
-    ex = qMin(ex, (int)pw);
-    ey = qMin(ey, (int)ph);
-    rx = sx; ry = sy; rw = ex - sx; rh = ey - sy;
-    if (rw <= 0 || rh <= 0) return;
-
-    QRect viewportPx(rx, ry, rw, rh);
+    const auto viewportPx=tr::ui::sharpRenderRegion(QRect(rx,ry,rw,rh),QSize(int(pw),int(ph)));
+    if(viewportPx.isEmpty())return;
     m_tilePage  = m_pageIndex;
     m_tileScale = m_zoom;
     emit tilesNeeded(m_pageIndex, m_zoom, viewportPx);
@@ -1315,6 +1327,10 @@ void PdfGpuView::invalidateSharp() {
     m_sharpImage = {};
     update();
     scheduleTiles();
+}
+
+bool PdfGpuView::renderPending() const {
+    return m_textureDirty || m_tileTimer->isActive() || m_zoomTimer->isActive();
 }
 
 void PdfGpuView::invalidateTiles() {
