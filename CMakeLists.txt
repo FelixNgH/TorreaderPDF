@@ -1232,6 +1232,7 @@ if(BUILD_TESTS)
             pageInsertBlank
             pageInsertFromFile
             pageMerge
+            pageExternalSourceRetry
             pageSplit
             pageSplitValidation
             pageRotate
