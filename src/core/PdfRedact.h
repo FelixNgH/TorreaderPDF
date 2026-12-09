@@ -2,12 +2,8 @@
 // ══════════════════════════════════════════════════════════════════════════════
 // TR-T2 (2.5.0) — Redact: xoá THẬT nội dung nằm dưới vùng chọn
 // ══════════════════════════════════════════════════════════════════════════════
-// Khác với "phủ đen": ở đây đối tượng chữ / đường nằm trong vùng bị XOÁ khỏi
-// trang (FPDFPage_RemoveObject) rồi mới vẽ ô đen lên. Trang có ảnh chồng lấn thì
-// cả trang được raster hoá lại (ảnh không cắt được từng phần) — khi đó lớp chữ
-// của trang đó mất hoàn toàn, đúng nghĩa "không còn nội dung bên dưới".
-//
-// Kiểm chứng: trích lại lớp chữ của tệp ra và đòi hỏi vùng đã xoá phải RỖNG.
+// Lõi L5 chạy qua op-log: xoá ký tự, cắt vector, sửa pixel cục bộ, quét Form/OCG.
+// Lưu bản mới và kiểm lại chữ sau mở lại trước khi xuất.
 #include <QString>
 #include <QRectF>
 #include <QVector>
@@ -31,7 +27,7 @@ struct Report {
     int pagesTouched = 0;
     int textRemoved = 0;
     int pathsRemoved = 0;
-    int pagesFlattened = 0;   // trang phải raster hoá vì có ảnh chồng lấn
+    int pagesFlattened = 0;   // giữ tương thích báo cáo; lõi L5 luôn bằng 0
     int boxesDrawn = 0;
     QStringList notes;
     bool ok() const { return pagesTouched > 0; }

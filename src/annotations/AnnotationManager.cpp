@@ -1,4 +1,5 @@
 #include "AnnotationManager.h"
+#include "core/AtomicFileReplace.h"
 #include <cstdio>
 #include "../core/PdfCoords.h"
 #include "../core/PageCache.h"

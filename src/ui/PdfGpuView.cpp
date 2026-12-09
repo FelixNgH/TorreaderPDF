@@ -1,4 +1,7 @@
 #include "PdfGpuView.h"
+#include "ViewCursorPolicy.h"
+#include <QDynamicPropertyChangeEvent>
+#include <QScopeGuard>
 #include "SharpRenderRegion.h"
 #include "annotations/MarqueeSelect.h"
 #include "core/EarlyOpen.h"
@@ -96,6 +99,7 @@ PdfGpuView::PdfGpuView(QWidget* parent)
     // B3 (SPEC_DC): badge "216 x 279 mm" goc duoi-trai khi re chuot
     m_sizeBadge = new PageSizeBadge(this);
     setMouseTracking(true);
+    updateViewCursor({});
     m_zoomTimer = new QTimer(this);
     m_zoomTimer->setSingleShot(true);
     m_zoomTimer->setInterval(150);
@@ -1384,15 +1388,19 @@ void PdfGpuView::setDarkMode(bool dark) {
 }
 
 void PdfGpuView::setTool(ViewTool tool) {
-    if (m_sigPickMode) { m_sigPickMode = false; m_sigActive = false; unsetCursor(); }
+    if (m_sigPickMode) { m_sigPickMode = false; m_sigActive = false; }
     m_tool = tool;
     m_hasSel = false;
     m_selDragging = false;
     m_selecting = false;   // dung marquee (translate) khi doi cong cu
+    m_drawingShape = false;
+    m_drawingFreehand = false;
+    m_freehandPoints.clear();
+    m_marquee = false;
     if (tool != ViewTool::SelectText)
         clearTextSelectionInternal();   // roi Select thi bo vung chon
-    setCursor(tool == ViewTool::SelectText ? Qt::IBeamCursor
-             : (tool != ViewTool::Pan ? Qt::CrossCursor : Qt::ArrowCursor));
+    m_panning = false;
+    updateViewCursor(m_lastHoverPos);
     update();
 }
 
@@ -1497,7 +1505,7 @@ void PdfGpuView::clearTextSelectionInternal() {
     emit textSelectionCleared();
 }
 
-void PdfGpuView::updateSelectCursor(const QPointF& widgetPos) {
+bool PdfGpuView::hasSelectableTextAt(const QPointF& widgetPos) {
     bool overText = false;
     QPointF pagePt;
     if (resolvePageSpacePos(widgetPos, &pagePt)) {
@@ -1507,13 +1515,36 @@ void PdfGpuView::updateSelectCursor(const QPointF& widgetPos) {
         const int idx = TextSelection::charIndexAt(info.tp, pagePt.x(), pagePt.y(), tolX, tolY);
         overText = idx >= 0;
     }
-    setCursor(overText ? Qt::IBeamCursor : Qt::ArrowCursor);
+    return overText;
+}
+
+bool PdfGpuView::event(QEvent* event) {
+    if (event->type() == QEvent::DynamicPropertyChange
+        && static_cast<QDynamicPropertyChangeEvent*>(event)->propertyName() == "contentEditActive")
+        updateViewCursor(m_lastHoverPos);
+    return QOpenGLWidget::event(event);
+}
+
+void PdfGpuView::updateViewCursor(const QPointF& widgetPos) {
+    const bool editing = property("contentEditActive").toBool();
+    const bool overMarkup = !editing && m_markupHit && hasPageContent()
+        && m_markupHit(m_pageIndex, widgetToPdf(widgetPos));
+    auto shape = ViewCursorPolicy::shapeFor(editing, overMarkup || m_hoveringLink,
+                                           m_panning || m_draggingAnnot || m_resizingCorner >= 0);
+    if (!editing && !m_panning && !m_draggingAnnot && m_resizingCorner < 0) {
+        if (m_sigPickMode || (m_tool != ViewTool::Pan && m_tool != ViewTool::SelectText))
+            shape = Qt::CrossCursor;
+        else if (m_selecting || (m_tool == ViewTool::SelectText && !overMarkup
+                 && !m_hoveringLink && hasSelectableTextAt(widgetPos)))
+            shape = Qt::IBeamCursor;
+    }
+    setCursor(shape);
 }
 
 void PdfGpuView::beginSignaturePick() {
     m_sigPickMode = true;
     m_sigActive = false;
-    setCursor(Qt::CrossCursor);
+    updateViewCursor(m_lastHoverPos);
     update();
 }
 
@@ -1677,7 +1708,7 @@ QRectF PdfGpuView::pdfRectToWidget(const QRectF& r) const {
 
 void PdfGpuView::keyPressEvent(QKeyEvent* e) {
     if (m_sigPickMode && e->key() == Qt::Key_Escape) {
-        m_sigPickMode = false; m_sigActive = false; unsetCursor(); update();
+        m_sigPickMode = false; m_sigActive = false; updateViewCursor(m_lastHoverPos); update();
         return;
     }
     QOpenGLWidget::keyPressEvent(e);
@@ -1777,6 +1808,7 @@ void PdfGpuView::setSelectedGroup(const QList<QRectF>& rectsDisp, const QStringL
 }
 
 void PdfGpuView::mousePressEvent(QMouseEvent* e) {
+    const auto cursorGuard = qScopeGuard([this, e] { updateViewCursor(e->position()); });
     if (m_sigPickMode && e->button() == Qt::LeftButton) {
         m_sigActive = true;
         m_sigStart = e->position();
@@ -1856,18 +1888,17 @@ void PdfGpuView::mousePressEvent(QMouseEvent* e) {
         m_selecting = true;
         m_selStart  = e->position();
         m_selEnd    = e->position();
-        setCursor(Qt::IBeamCursor);
         update();
         return;
     }
     if (e->button() == Qt::LeftButton || e->button() == Qt::MiddleButton) {
         m_panning      = true;
         m_lastMousePos = e->position();
-        setCursor(Qt::ClosedHandCursor);
     }
 }
 
 void PdfGpuView::mouseMoveEvent(QMouseEvent* e) {
+    const auto cursorGuard = qScopeGuard([this, e] { updateViewCursor(e->position()); });
     // B3 (SPEC_DC): kich thuoc trang hien o goc duoi-trai khi re chuot, tu an 2 s.
     if (m_sizeBadge && !m_pageSizePt.isEmpty())
         m_sizeBadge->flash(this, QStringLiteral("%1 × %2 mm")
@@ -1943,21 +1974,13 @@ void PdfGpuView::mouseMoveEvent(QMouseEvent* e) {
     }
     m_lastHoverPos = e->position();
     updateLinkHover(e->position());
-    // Select: I-beam chi khi roi tren chu; vung trong → mui ten.
-    if (m_tool == ViewTool::SelectText && !m_hoveringLink) {
-        QPointF pagePt;
-        if (resolvePageSpacePos(e->position(), &pagePt))
-            updateSelectCursor(e->position());
-        else
-            setCursor(Qt::ArrowCursor);
-    }
 }
 
 void PdfGpuView::mouseReleaseEvent(QMouseEvent* e) {
+    const auto cursorGuard = qScopeGuard([this, e] { updateViewCursor(e->position()); });
     if (m_sigPickMode && m_sigActive && e->button() == Qt::LeftButton) {
         m_sigActive = false;
         m_sigPickMode = false;
-        unsetCursor();
         double dx = qAbs(m_sigEnd.x() - m_sigStart.x());
         double dy = qAbs(m_sigEnd.y() - m_sigStart.y());
         if (dx < 8.0 || dy < 8.0) { update(); return; }
@@ -2037,7 +2060,6 @@ void PdfGpuView::mouseReleaseEvent(QMouseEvent* e) {
         } else {
             m_drawingShape = false;
         }
-        setCursor(m_tool != ViewTool::Pan ? Qt::CrossCursor : Qt::ArrowCursor);
         update();
         return;
     }
@@ -2046,7 +2068,6 @@ void PdfGpuView::mouseReleaseEvent(QMouseEvent* e) {
         if (m_freehandPoints.size() >= 2)
             emit freehandCommitRequested(m_pageIndex, m_freehandPoints);
         m_freehandPoints.clear();
-        setCursor(m_tool != ViewTool::Pan ? Qt::CrossCursor : Qt::ArrowCursor);
         update();
         return;
     }
@@ -2056,13 +2077,10 @@ void PdfGpuView::mouseReleaseEvent(QMouseEvent* e) {
         else
             updateTextSelectionFocus(e->position());
         m_selDragging = false;
-        setCursor(m_tool == ViewTool::SelectText ? Qt::IBeamCursor
-                                                  : Qt::ArrowCursor);
         return;
     }
     if (m_selecting && e->button() == Qt::LeftButton) {
         m_selecting = false;
-        setCursor(m_tool != ViewTool::Pan ? Qt::CrossCursor : Qt::ArrowCursor);
 
         QPointF p0(qMin(m_selStart.x(), m_selEnd.x()), qMin(m_selStart.y(), m_selEnd.y()));
         QPointF p1(qMax(m_selStart.x(), m_selEnd.x()), qMax(m_selStart.y(), m_selEnd.y()));
@@ -2103,7 +2121,6 @@ void PdfGpuView::mouseReleaseEvent(QMouseEvent* e) {
         m_pendingPartPage = -1;
         m_pendingPartScale = 0.0;
     }
-    setCursor(m_tool != ViewTool::Pan ? Qt::CrossCursor : Qt::ArrowCursor);
     update();
 }
 
@@ -2149,14 +2166,11 @@ void PdfGpuView::updateLinkHover(const QPointF& widgetPos) {
     if (hoverTxt.isEmpty()) {
         if (m_hoveringLink) {
             m_hoveringLink = false;
-            if (m_tool != ViewTool::SelectText)
-                setCursor(m_tool != ViewTool::Pan ? Qt::CrossCursor : Qt::ArrowCursor);
             emit linkHovered(QString());
         }
     } else {
         if (!m_hoveringLink) {
             m_hoveringLink = true;
-            setCursor(Qt::PointingHandCursor);
         }
         emit linkHovered(hoverTxt);
     }
@@ -2170,6 +2184,7 @@ void PdfGpuView::onLinksReady(quintptr doc, int pageIndex)
     if (!m_linksDoc || reinterpret_cast<quintptr>(m_linksDoc->raw()) != doc) return;
     if (!underMouse()) return;
     updateLinkHover(m_lastHoverPos);
+    updateViewCursor(m_lastHoverPos);
 }
 
 bool PdfGpuView::tryActivateLink(QMouseEvent* e) {

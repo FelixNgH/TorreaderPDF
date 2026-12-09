@@ -91,6 +91,7 @@ public:
     explicit RedactDialog(const QString& srcPath, QWidget* parent = nullptr);
 
     void addBox(int page, const QRectF& rectPt);
+    QString outputPath() const { return m_outputPath; }
 
 protected:
     bool eventFilter(QObject* o, QEvent* e) override;
@@ -104,6 +105,7 @@ private:
     void apply();
 
     QString       m_src;
+    QString       m_outputPath;
     int           m_pages = 0;
     QVector<pdfredact::Box> m_boxes;
     QSpinBox*     m_pageSpin = nullptr;

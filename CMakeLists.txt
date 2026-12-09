@@ -230,6 +230,7 @@ set(SOURCES
     # TR-AG6: bo nhan dien PDF ky hon (mo hinh doi tuong trang) — dung chung
     src/core/PdfStruct.cpp
     src/core/GeomSimplify.cpp
+    src/core/AtomicFileReplace.cpp
     src/core/EarlyOpen.cpp
     src/core/EarlyPreview.cpp
     src/core/ShellThumb.cpp
@@ -510,12 +511,25 @@ add_custom_command(TARGET TorReader POST_BUILD
 # Keep the engine static for tests and inside the optional UI module. The app
 # links only the small Qt host adapter; gate-off must not load editing code.
 if(NOT TORREADER_NO_PDFIUM)
+    set(TR_EDIT_LICENSE_PUBLIC_KEY_HEX "" CACHE STRING "Trusted Ed25519 Pro license public key (64 hex digits)")
+    if(NOT TR_EDIT_LICENSE_PUBLIC_KEY_HEX STREQUAL "")
+        string(LENGTH "${TR_EDIT_LICENSE_PUBLIC_KEY_HEX}" _edit_key_length)
+        if(NOT _edit_key_length EQUAL 64 OR NOT TR_EDIT_LICENSE_PUBLIC_KEY_HEX MATCHES "^[0-9A-Fa-f]+$")
+            message(FATAL_ERROR "TR_EDIT_LICENSE_PUBLIC_KEY_HEX must contain exactly 64 hex digits")
+        endif()
+    endif()
+    add_library(tr_edit_license STATIC src/edit/EditLicense.cpp)
+    target_include_directories(tr_edit_license PUBLIC src)
+    target_compile_definitions(tr_edit_license PRIVATE TR_EDIT_LICENSE_PUBLIC_KEY_HEX="${TR_EDIT_LICENSE_PUBLIC_KEY_HEX}")
+    target_link_libraries(tr_edit_license PUBLIC Qt6::Core PRIVATE OpenSSL::Crypto)
+    target_link_libraries(TorReader PRIVATE tr_edit_license)
     find_package(harfbuzz CONFIG REQUIRED)
+    find_package(Clipper2 CONFIG REQUIRED)
     add_library(tr_edit STATIC src/edit/PdfContentEdit.cpp src/edit/EditSelection.cpp
-        src/edit/EditVectorContent.cpp src/edit/EditText.cpp)
+        src/edit/EditVectorContent.cpp src/edit/EditText.cpp src/edit/EditPageEffects.cpp src/edit/EditRedact.cpp)
     target_include_directories(tr_edit PUBLIC src)
     target_link_libraries(tr_edit PUBLIC Qt6::Core Qt6::Gui PRIVATE pdfium ${QPDF_TARGET}
-        harfbuzz::harfbuzz harfbuzz::harfbuzz-subset ZLIB::ZLIB)
+        harfbuzz::harfbuzz harfbuzz::harfbuzz-subset ZLIB::ZLIB Clipper2::Clipper2)
     add_library(tr_edit_ui STATIC src/edit/EditSelectionUi.cpp src/edit/EditE18Evidence.cpp
         src/edit/EditFixEvidence.cpp src/edit/EditBetaEvidence.cpp)
     target_include_directories(tr_edit_ui PUBLIC src)
@@ -527,6 +541,7 @@ if(NOT TORREADER_NO_PDFIUM)
     if(WIN32)
         target_compile_definitions(tr_edit PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     endif()
+    target_link_libraries(TorReader PRIVATE tr_edit)
     target_sources(TorReader PRIVATE src/ui/MainWindowEdit.cpp)
     add_dependencies(TorReader tr_edit_module)
 endif()
@@ -538,6 +553,11 @@ endif()
 if(BUILD_TESTS)
     enable_testing()
     find_package(Qt6 REQUIRED COMPONENTS Test)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    add_test(NAME tr_license COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_license.py"
+        --root "${CMAKE_CURRENT_SOURCE_DIR}" --check)
+    set_tests_properties(tr_license PROPERTIES TIMEOUT 30)
 
     # Core tests stay independent of TorReader/main; L1 UI uses an offscreen host.
     if(NOT TORREADER_NO_PDFIUM)
@@ -548,6 +568,23 @@ if(BUILD_TESTS)
         target_include_directories(TestEditL0 PRIVATE tests)
         target_link_libraries(TestEditL0 PRIVATE
             tr_edit Qt6::Test pdfium ${QPDF_TARGET})
+        add_executable(TestEditRedact tests/edit/TestEditRedact.cpp src/core/PdfRedact.cpp)
+        target_link_libraries(TestEditRedact PRIVATE tr_edit Qt6::Test pdfium ${QPDF_TARGET})
+        add_executable(TestRedactUi tests/edit/TestRedactUi.cpp)
+        target_include_directories(TestRedactUi PRIVATE src)
+        target_link_libraries(TestRedactUi PRIVATE Qt6::Core Qt6::Test)
+        add_test(NAME tr_edit_redact_ui COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:TestRedactUi>"
+            "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_redact_ui.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+        set_tests_properties(tr_edit_redact_ui PROPERTIES TIMEOUT 30
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+        add_test(NAME tr_redact COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditRedact>"
+            "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_redact.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+        set_tests_properties(tr_redact PROPERTIES TIMEOUT 120)
         if(WIN32)
             target_compile_definitions(tr_edit PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
             target_compile_definitions(TestEditL0 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -560,12 +597,26 @@ if(BUILD_TESTS)
         endif()
         add_executable(TestEditGate tests/edit/TestEditGate.cpp)
         target_include_directories(TestEditGate PRIVATE src)
-        target_link_libraries(TestEditGate PRIVATE Qt6::Core Qt6::Test)
+        target_link_libraries(TestEditGate PRIVATE tr_edit_license Qt6::Core Qt6::Test)
         add_dependencies(TestEditL0 TestEditGate)
         add_executable(TestEditBetaGate tests/edit/TestEditGate.cpp)
         target_include_directories(TestEditBetaGate PRIVATE src)
         target_compile_definitions(TestEditBetaGate PRIVATE TR_EDIT_BETA=1)
         target_link_libraries(TestEditBetaGate PRIVATE Qt6::Core Qt6::Test)
+        # The RFC 8032 key is trusted only by this isolated test executable.
+        add_executable(TestEditProGate tests/edit/TestEditProGate.cpp src/edit/EditLicense.cpp resources/resources.qrc)
+        target_include_directories(TestEditProGate PRIVATE src)
+        target_compile_definitions(TestEditProGate PRIVATE
+            TR_EDIT_LICENSE_PUBLIC_KEY_HEX="d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+        target_link_libraries(TestEditProGate PRIVATE Qt6::Core Qt6::Widgets Qt6::Test OpenSSL::Crypto)
+        add_dependencies(TestEditProGate tr_edit_module)
+        add_test(NAME tr_edit_l6_pro_gate COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditProGate>"
+            "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_l6_pro_gate.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+        set_tests_properties(tr_edit_l6_pro_gate PROPERTIES TIMEOUT 60
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
         add_executable(TestEditEvidencePixels tests/edit/TestEditEvidencePixels.cpp)
         target_include_directories(TestEditEvidencePixels PRIVATE src)
         target_link_libraries(TestEditEvidencePixels PRIVATE Qt6::Gui Qt6::Test)
@@ -637,6 +688,82 @@ if(BUILD_TESTS)
             target_compile_definitions(TestEditL3 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
         endif()
         target_link_libraries(TestEditL3 PRIVATE tr_edit Qt6::Test pdfium ${QPDF_TARGET})
+        add_executable(TestEditL6 tests/edit/TestEditL6.cpp tests/edit_fixtures/EditFixtures.cpp)
+        target_include_directories(TestEditL6 PRIVATE tests)
+        target_compile_definitions(TestEditL6 PRIVATE
+            "TR_EDIT_VIETNAMESE_FONT=\"${CMAKE_CURRENT_SOURCE_DIR}/resources/brand/fonts/BeVietnamPro-400.ttf\"")
+        target_link_libraries(TestEditL6 PRIVATE tr_edit Qt6::Test pdfium ${QPDF_TARGET})
+        if(WIN32)
+            target_compile_definitions(TestEditL6 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        endif()
+        add_test(NAME tr_edit_l6_watermark COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditL6>"
+            "-DTEST_CASE=watermarkLifecycle"
+            "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_l6_watermark.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+        set_tests_properties(tr_edit_l6_watermark PROPERTIES TIMEOUT 120
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+        foreach(l6_feature header_footer bates)
+            add_test(NAME tr_edit_l6_${l6_feature} COMMAND ${CMAKE_COMMAND}
+                "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditL6>"
+                "-DTEST_CASE=${l6_feature}Lifecycle"
+                "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_l6_${l6_feature}.txt"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+            set_tests_properties(tr_edit_l6_${l6_feature} PROPERTIES TIMEOUT 120
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+        endforeach()
+        add_executable(TestEditL6Ui tests/edit/TestEditL6Ui.cpp tests/edit_fixtures/EditFixtures.cpp resources/resources.qrc)
+        target_include_directories(TestEditL6Ui PRIVATE tests)
+        target_link_libraries(TestEditL6Ui PRIVATE tr_edit_ui Qt6::Widgets Qt6::Test pdfium ${QPDF_TARGET})
+        if(WIN32)
+            target_compile_definitions(TestEditL6Ui PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        endif()
+        add_dependencies(TestEditL6Ui tr_edit_module)
+        add_test(NAME tr_edit_l6_unsaved_close COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditL6Ui>"
+            "-DTEST_CASE=closeWithUnsavedChanges"
+            "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_l6_unsaved_close.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+        set_tests_properties(tr_edit_l6_unsaved_close PROPERTIES TIMEOUT 180
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
+        add_test(NAME tr_edit_l6_watermark_ui COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditL6Ui>"
+            "-DTEST_CASE=watermarkUi"
+            "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_l6_watermark_ui.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+        set_tests_properties(tr_edit_l6_watermark_ui PROPERTIES TIMEOUT 120
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
+        # Exercise the production PDF widgets, including their mouse handlers.
+        add_executable(TestEditCursor
+            tests/edit/TestEditCursor.cpp tests/edit_fixtures/EditFixtures.cpp
+            src/ui/PdfGpuView.cpp src/ui/ContinuousView.cpp src/ui/BrandTheme.cpp
+            src/core/PdfDocument.cpp src/core/PdfRenderer.cpp src/core/PdfViewRotate.cpp
+            src/core/PageCache.cpp src/core/TileCacheFile.cpp src/core/TextSelection.cpp
+            src/core/PdfLinks.cpp src/core/VectorLayer.cpp src/core/VectorCacheFile.cpp
+            src/core/VectorGpuRenderer.cpp src/core/ForeignAnnotLayer.cpp
+            src/core/GeomSimplify.cpp src/core/EarlyOpen.cpp src/core/EarlyPreview.cpp
+            src/core/OcrTextLayer.cpp src/annotations/AnnotationManager.cpp
+            src/core/AtomicFileReplace.cpp
+            resources/resources.qrc)
+        target_include_directories(TestEditCursor PRIVATE src tests)
+        target_link_libraries(TestEditCursor PRIVATE tr_edit_ui Qt6::Test Qt6::Widgets
+            Qt6::OpenGLWidgets Qt6::Svg Qt6::Concurrent pdfium ${QPDF_TARGET})
+        if(WIN32)
+            target_compile_definitions(TestEditCursor PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        endif()
+        add_dependencies(TestEditCursor tr_edit_module)
+        foreach(cursor_case shapeFor defaultPan markupHover editToggle panRelease cancelDrawing)
+            add_test(NAME tr_edit_cursor_${cursor_case} COMMAND ${CMAKE_COMMAND}
+                "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditCursor>"
+                "-DTEST_CASE=${cursor_case}"
+                "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_cursor_${cursor_case}.txt"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+            set_tests_properties(tr_edit_cursor_${cursor_case} PROPERTIES TIMEOUT 60
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
+        endforeach()
         add_executable(RunEditQpdfCheck tests/edit/RunEditQpdfCheck.cpp)
         set_target_properties(RunEditQpdfCheck PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
         target_link_libraries(RunEditQpdfCheck PRIVATE ${QPDF_TARGET})
@@ -1235,6 +1362,7 @@ if(BUILD_TESTS)
             pageInsertFromFile
             pageMerge
             pageImportLayers
+            pageEditLayerPreview
             pageExternalPermissions
             pageEncryptionPreserved
             pageExternalSourceRetry

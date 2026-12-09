@@ -259,7 +259,6 @@ AboutDialog::AboutDialog(bool dark, QWidget* parent) : QDialog(parent) {
     licBrowser->setOpenExternalLinks(true);
     lLayout->addWidget(licBrowser, 1);
     auto* legalButtons = new QHBoxLayout;
-#if defined(TR_EDIT_BETA) && TR_EDIT_BETA
     const auto showEula = [this](const QString& resource, const QString& title) {
         QFile file(resource);
         const QString content = file.open(QIODevice::ReadOnly)
@@ -293,7 +292,6 @@ AboutDialog::AboutDialog(bool dark, QWidget* parent) : QDialog(parent) {
                      vietnamese ? QStringLiteral("Edit / Pro — Giấy phép sử dụng") : QStringLiteral("Edit / Pro — End User License Agreement"));
         });
     }
-#endif
     legalButtons->addStretch();
     auto* fullBtn = new QPushButton("Open full notices\u2026");
     legalButtons->addWidget(fullBtn);

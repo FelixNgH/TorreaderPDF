@@ -1,11 +1,12 @@
 #pragma once
 #include "EditVectorOps.h"
 #include "EditSelection.h"
+#include "EditPageEffects.h"
 #include <optional>
 
 namespace tr::edit {
 struct VectorEditRequest {
-    enum class Kind {Properties,Transform,Delete,Copy,Paste,Undo,Redo,Save,PrepareDrag,Discard,ReadText,ReplaceText,AddText,Cut};
+    enum class Kind {Properties,Transform,Delete,Copy,Paste,Undo,Redo,Save,PrepareDrag,Discard,ReadText,ReplaceText,AddText,Cut,Watermark,RemoveWatermark};
     Kind kind=Kind::PrepareDrag;
     QVector<ObjectId> ids;
     StrokeProperties properties;
@@ -21,6 +22,8 @@ struct VectorEditRequest {
     double pixelsPerPoint=1;
     QRectF dragDisplayBounds;
     bool acknowledgeSignature=false;
+    WatermarkSpec watermark;
+    QString watermarkImagePath;
 };
 struct VectorEditResult {
     QString error;

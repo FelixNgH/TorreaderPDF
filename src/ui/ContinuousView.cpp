@@ -1,4 +1,7 @@
 #include "ContinuousView.h"
+#include "ViewCursorPolicy.h"
+#include <QDynamicPropertyChangeEvent>
+#include <QScopeGuard>
 #include "annotations/MarqueeSelect.h"
 #include "ImageDown.h"
 #include "SharpRenderRegion.h"
@@ -80,6 +83,8 @@ ContinuousView::ContinuousView(QWidget* parent)
     corner->setObjectName("contCorner");
     setCornerWidget(corner);
     viewport()->setMouseTracking(true);
+    viewport()->installEventFilter(this);
+    updateViewCursor({});
 
     // B3 (SPEC_DC): badge "216 x 279 mm" goc duoi-trai khi re chuot
     m_sizeBadge = new PageSizeBadge(this);
@@ -2556,9 +2561,8 @@ void ContinuousView::setTool(PdfGpuView::ViewTool tool) {
         m_selPage = -1;
         clearDragTarget();
     }
-    viewport()->setCursor(tool == PdfGpuView::ViewTool::SelectText
-                              ? Qt::IBeamCursor : tool == PdfGpuView::ViewTool::Pan
-                              ? Qt::ArrowCursor : Qt::CrossCursor);
+    m_panning = false;
+    updateViewCursor(m_lastHoverPos);
     viewport()->update();
 }
 
@@ -3738,6 +3742,7 @@ QPointF ContinuousView::drawingPoint(const QPointF& position) const {
 
 void ContinuousView::mousePressEvent(QMouseEvent* event)
 {
+    const auto cursorGuard = qScopeGuard([this, event] { updateViewCursor(event->pos()); });
     if (event->button() == Qt::LeftButton && m_tool != PdfGpuView::ViewTool::Pan
         && m_tool != PdfGpuView::ViewTool::SelectText && !(event->modifiers() & Qt::ControlModifier)) {
         int page = -1; QPointF point;
@@ -3757,7 +3762,6 @@ void ContinuousView::mousePressEvent(QMouseEvent* event)
         m_selecting = true;
         m_selStart  = event->pos();
         m_selEnd    = event->pos();
-        viewport()->setCursor(Qt::IBeamCursor);
         viewport()->update();
         event->accept();
         return;
@@ -3820,14 +3824,12 @@ void ContinuousView::mousePressEvent(QMouseEvent* event)
         m_panning      = true;
         m_panPressPos = event->pos();
         m_lastMousePos = event->pos();
-        viewport()->setCursor(Qt::ClosedHandCursor);
         event->accept();
         return;
     }
     if (event->button() == Qt::MiddleButton) {
         m_panning      = true;
         m_lastMousePos = event->pos();
-        viewport()->setCursor(Qt::ClosedHandCursor);
         event->accept();
         return;
     }
@@ -3836,6 +3838,7 @@ void ContinuousView::mousePressEvent(QMouseEvent* event)
 
 void ContinuousView::mouseMoveEvent(QMouseEvent* event)
 {
+    const auto cursorGuard = qScopeGuard([this, event] { updateViewCursor(event->pos()); });
     if (m_drawPage >= 0) {
         QPointF point = drawingPoint(event->position());
         if (m_tool == PdfGpuView::ViewTool::Freehand) {
@@ -3921,15 +3924,13 @@ void ContinuousView::mouseMoveEvent(QMouseEvent* event)
     } else {
         m_lastHoverPos = event->pos();
         updateLinkHover(event->pos());
-        // Select: con tro I-beam chi khi roi tren chu; vung trong → mui ten.
-        if (m_tool == PdfGpuView::ViewTool::SelectText && !m_hoveringLink)
-            updateSelectCursor(event->pos());
         QAbstractScrollArea::mouseMoveEvent(event);
     }
 }
 
 void ContinuousView::mouseReleaseEvent(QMouseEvent* event)
 {
+    const auto cursorGuard = qScopeGuard([this, event] { updateViewCursor(event->pos()); });
     if (m_drawPage >= 0) {
         const int page = m_drawPage;
         const auto points = m_drawPoints;
@@ -4012,8 +4013,6 @@ void ContinuousView::mouseReleaseEvent(QMouseEvent* event)
     }
     if (m_selecting && event->button() == Qt::LeftButton) {
         m_selecting = false;
-        viewport()->setCursor(m_tool == PdfGpuView::ViewTool::SelectText
-                                  ? Qt::IBeamCursor : Qt::ArrowCursor);
 
         int scrollX = horizontalScrollBar()->value();
         int scrollY = verticalScrollBar()->value();
@@ -4089,7 +4088,6 @@ void ContinuousView::mouseReleaseEvent(QMouseEvent* event)
             emit annotationPickRequested(m_pickPage, m_pickPt);
         m_pickCandidate = false;
         m_panning = false;
-        viewport()->setCursor(Qt::ArrowCursor);
         event->accept();
     } else {
         QAbstractScrollArea::mouseReleaseEvent(event);
@@ -4235,8 +4233,6 @@ void ContinuousView::updateTextSelectionFocus(const QPoint& widgetPos) {
 void ContinuousView::finishTextSelection() {
     m_selDragging = false;
     stopAutoScroll();
-    viewport()->setCursor(m_tool == PdfGpuView::ViewTool::SelectText
-                              ? Qt::IBeamCursor : Qt::ArrowCursor);
 }
 
 void ContinuousView::emitSelectionState() {
@@ -4252,7 +4248,7 @@ void ContinuousView::clearTextSelectionInternal() {
     emit textSelectionCleared();
 }
 
-void ContinuousView::updateSelectCursor(const QPoint& widgetPos) {
+bool ContinuousView::hasSelectableTextAt(const QPoint& widgetPos) {
     int page = -1;
     QPointF pagePt;
     bool overText = false;
@@ -4263,7 +4259,31 @@ void ContinuousView::updateSelectCursor(const QPoint& widgetPos) {
         const int idx = TextSelection::charIndexAt(info.tp, pagePt.x(), pagePt.y(), tolX, tolY);
         overText = idx >= 0;
     }
-    viewport()->setCursor(overText ? Qt::IBeamCursor : Qt::ArrowCursor);
+    return overText;
+}
+
+bool ContinuousView::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == viewport() && event->type() == QEvent::DynamicPropertyChange
+        && static_cast<QDynamicPropertyChangeEvent*>(event)->propertyName() == "contentEditActive")
+        updateViewCursor(m_lastHoverPos);
+    return QAbstractScrollArea::eventFilter(watched, event);
+}
+
+void ContinuousView::updateViewCursor(const QPoint& widgetPos) {
+    const bool editing = viewport()->property("contentEditActive").toBool();
+    int page = -1; QPointF point;
+    const bool overMarkup = !editing && m_markupHit
+        && resolvePageDisplayPos(widgetPos, &page, &point) && m_markupHit(page, point);
+    auto shape = ViewCursorPolicy::shapeFor(editing, overMarkup || m_hoveringLink,
+                                           m_panning || m_draggingAnnot || m_resizingCorner >= 0);
+    if (!editing && !m_panning && !m_draggingAnnot && m_resizingCorner < 0) {
+        if (m_tool != PdfGpuView::ViewTool::Pan && m_tool != PdfGpuView::ViewTool::SelectText)
+            shape = Qt::CrossCursor;
+        else if (m_selecting || (m_tool == PdfGpuView::ViewTool::SelectText && !overMarkup
+                 && !m_hoveringLink && hasSelectableTextAt(widgetPos)))
+            shape = Qt::IBeamCursor;
+    }
+    viewport()->setCursor(shape);
 }
 
 void ContinuousView::startAutoScrollIfNeeded(const QPoint& widgetPos) {
@@ -4327,14 +4347,11 @@ void ContinuousView::updateLinkHover(const QPoint& widgetPos)
     if (hoverTxt.isEmpty()) {
         if (m_hoveringLink) {
             m_hoveringLink = false;
-            if (m_tool != PdfGpuView::ViewTool::SelectText)
-                viewport()->setCursor(Qt::ArrowCursor);
             emit linkHovered(QString());
         }
     } else {
         if (!m_hoveringLink) {
             m_hoveringLink = true;
-            viewport()->setCursor(Qt::PointingHandCursor);
         }
         emit linkHovered(hoverTxt);
     }
@@ -4347,6 +4364,7 @@ void ContinuousView::onLinksReady(quintptr /*doc*/, int pageIndex)
     if (!viewport()->underMouse()) return;
     if (pageIndex < 0 || pageIndex >= m_pageCount) return;
     updateLinkHover(m_lastHoverPos);
+    updateViewCursor(m_lastHoverPos);
 }
 
 bool ContinuousView::tryActivateLink(QMouseEvent* event)

@@ -2,6 +2,7 @@
 #include "BrandTheme.h"
 #include "ContinuousView.h"
 #include "edit/EditGate.h"
+#include "edit/EditLicenseUi.h"
 #include "edit/EditModuleHost.h"
 #include "core/EditPhaseAudit.h"
 #include <QFileInfo>
@@ -17,6 +18,8 @@
 
 void MainWindow::setupContentEditing() {
     using namespace tr::edit;
+    installProLicenseAction(*this,[this]{setupContentEditing();});
+    if(findChild<QObject*>("contentEditController"))return;
     if(!EditGate::enabled()) return;
     SelectionUiBindings bindings;
     bindings.mainToolbar=findChild<QToolBar*>(QStringLiteral("mainActionToolbar"));

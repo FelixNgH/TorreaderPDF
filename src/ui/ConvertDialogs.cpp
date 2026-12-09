@@ -11,6 +11,7 @@
 #include "core/PdfInspect.h"
 #include "core/PdfRedact.h"
 #include "core/PdfCompare.h"
+#include "RedactGeometry.h"
 
 #include <QApplication>
 #include <QCheckBox>
@@ -538,6 +539,7 @@ void ConvertFromPdfDialog::run() {
 // ══════════════════════════════════════════════════════════════════════════════
 RedactDialog::RedactDialog(const QString& srcPath, QWidget* parent)
     : QDialog(parent), m_src(srcPath) {
+    setObjectName(QStringLiteral("redactDialog"));
     setWindowTitle(QStringLiteral("Redact"));
     setModal(true);
     resize(900, 720);
@@ -549,9 +551,9 @@ RedactDialog::RedactDialog(const QString& srcPath, QWidget* parent)
 
     auto* warn = new QLabel(
         QStringLiteral("Drag on the page to mark an area. The text and vector objects under every "
-                       "marked area are REMOVED from the file, then a black box is drawn. A page "
-                       "that has an image under the mark is flattened, so nothing survives "
-                       "underneath."),
+                       "marked area are REMOVED from the file, then a black box is drawn. Image "
+                       "pixels are changed only where they intersect the marked area; content "
+                       "outside the area stays intact. The original file is never overwritten."),
         this);
     warn->setWordWrap(true);
     warn->setStyleSheet(dimStyle());
@@ -560,6 +562,7 @@ RedactDialog::RedactDialog(const QString& srcPath, QWidget* parent)
     auto* top = new QHBoxLayout;
     top->addWidget(new QLabel(QStringLiteral("Page"), this));
     m_pageSpin = new QSpinBox(this);
+    m_pageSpin->setObjectName(QStringLiteral("redactPageSpin"));
     m_pageSpin->setRange(1, 1);
     m_pageSpin->setMinimumWidth(70);
     top->addWidget(m_pageSpin);
@@ -574,6 +577,7 @@ RedactDialog::RedactDialog(const QString& srcPath, QWidget* parent)
     auto* body = new QHBoxLayout;
     auto* scroll = new QScrollArea(this);
     m_canvas = new QLabel(scroll);
+    m_canvas->setObjectName(QStringLiteral("redactCanvas"));
     m_canvas->setAlignment(Qt::AlignTop | Qt::AlignLeft);
     m_canvas->setCursor(Qt::CrossCursor);
     m_canvas->installEventFilter(this);
@@ -584,6 +588,7 @@ RedactDialog::RedactDialog(const QString& srcPath, QWidget* parent)
     auto* side = new QVBoxLayout;
     side->addWidget(new QLabel(QStringLiteral("Marked areas"), this));
     m_list = new QListWidget(this);
+    m_list->setObjectName(QStringLiteral("redactMarkedAreas"));
     side->addWidget(m_list, 1);
     auto* undoBtn = new QPushButton(QStringLiteral("Undo last"), this);
     auto* clearBtn = new QPushButton(QStringLiteral("Clear all"), this);
@@ -600,10 +605,12 @@ RedactDialog::RedactDialog(const QString& srcPath, QWidget* parent)
     m_drawBlack->setChecked(true);
     bottom->addWidget(m_drawBlack);
     m_status = new QLabel(this);
+    m_status->setObjectName(QStringLiteral("redactStatus"));
     m_status->setStyleSheet(dimStyle());
     bottom->addWidget(m_status, 1);
     auto* closeBtn = new QPushButton(QStringLiteral("Close"), this);
     auto* applyBtn = new QPushButton(QStringLiteral("Apply redaction…"), this);
+    applyBtn->setObjectName(QStringLiteral("redactApply"));
     applyBtn->setDefault(true);
     bottom->addWidget(closeBtn);
     bottom->addWidget(applyBtn);
@@ -690,12 +697,7 @@ bool RedactDialog::eventFilter(QObject* o, QEvent* e) {
         m_dragging = false;
         const QRect px = m_dragNow;
         if (px.width() < 4 || px.height() < 4) { showPage(m_pageSpin->value() - 1); break; }
-        const double k = m_scalePxPerPt;
-        const double x0 = px.left() * k;
-        const double w = px.width() * k;
-        const double topPt = m_pageHpt - px.top() * k;
-        const double h = px.height() * k;
-        QRectF r(x0, topPt - h, w, h);
+        const QRectF r = redactui::canvasRectToPage(px, m_scalePxPerPt, m_pageHpt);
         addBox(m_pageSpin->value() - 1, r);
         showPage(m_pageSpin->value() - 1);
         return true;
@@ -782,6 +784,7 @@ void RedactDialog::apply() {
         return;
     }
     m_status->setText(QStringLiteral("Written %1").arg(QDir::toNativeSeparators(out)));
+    m_outputPath = out;
     QMessageBox::information(
         this, QStringLiteral("Redact"),
         QStringLiteral("Redaction applied.\n\nPages changed: %1\nText objects removed: %2\n"
@@ -791,7 +794,7 @@ void RedactDialog::apply() {
             .arg(rep.pathsRemoved)
             .arg(rep.pagesFlattened)
             .arg(QDir::toNativeSeparators(out)));
-    showPage(m_pageSpin->value() - 1);
+    accept();
 }
 
 // ══════════════════════════════════════════════════════════════════════════════

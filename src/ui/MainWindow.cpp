@@ -1,6 +1,7 @@
 #include <QPainter>
 #include <QRadialGradient>
 #include "MainWindow.h"
+#include "core/AtomicFileReplace.h"
 #include "core/BonUiTiming.h"
 #include "core/StartupTiming.h"
 #include "core/EditPhaseAudit.h"
@@ -312,57 +313,6 @@ bool removeWorkingCopy(const QString& path) {
         return false;
     }
     return QFile::remove(path);
-}
-
-// Thay thế dest bằng nội dung của srcTmp sao cho: hoặc thành công hoàn toàn,
-// hoặc dest GIỮ NGUYÊN như cũ. Không bao giờ để dest ở trạng thái mất/hỏng.
-bool replaceFileAtomically(const QString& srcTmp, const QString& dest, QString* errOut) {
-    // 1. srcTmp không tồn tại hoặc kích thước 0 → trả false ngay
-    if (!QFileInfo::exists(srcTmp)) {
-        if (errOut) *errOut = QStringLiteral("source does not exist: ") + srcTmp;
-        return false;
-    }
-    if (QFileInfo(srcTmp).size() == 0) {
-        if (errOut) *errOut = QStringLiteral("source is empty: ") + srcTmp;
-        return false;
-    }
-    // 2. staged = dest + ".savetmp" — cùng thư mục với dest
-    const QString staged = dest + QStringLiteral(".savetmp");
-    QFile::remove(staged);
-    // 3. QFile::copy(srcTmp, staged)
-    if (!QFile::copy(srcTmp, staged)) {
-        if (errOut) *errOut = QStringLiteral("copy to staged failed: ") + staged;
-        QFile::remove(staged);
-        return false;
-    }
-    // 4. Kiểm kích thước (bắt copy đứt giữa chừng)
-    if (QFileInfo(staged).size() != QFileInfo(srcTmp).size()) {
-        if (errOut) *errOut = QStringLiteral("staged size mismatch");
-        QFile::remove(staged);
-        return false;
-    }
-    // 5. Backup dest cũ nếu tồn tại
-    bool haveBackup = false;
-    const QString backup = dest + QStringLiteral(".savebak");
-    if (QFileInfo::exists(dest)) {
-        QFile::remove(backup);
-        if (!QFile::rename(dest, backup)) {
-            if (errOut) *errOut = QStringLiteral("backup rename failed: ") + dest;
-            QFile::remove(staged);
-            return false;
-        }
-        haveBackup = true;
-    }
-    // 6. Rename staged → dest
-    if (!QFile::rename(staged, dest)) {
-        if (haveBackup) QFile::rename(backup, dest);
-        QFile::remove(staged);
-        if (errOut) *errOut = QStringLiteral("final rename failed: ") + staged + QStringLiteral(" -> ") + dest;
-        return false;
-    }
-    // 7. Thành công → xoá backup
-    if (haveBackup) QFile::remove(backup);
-    return true;
 }
 
 // ── Constructor / Destructor ─────────────────────────────────────────────────
@@ -3079,7 +3029,7 @@ void MainWindow::setupCommentBar() {
     m_commentBar->setToolButtonStyle(Qt::ToolButtonIconOnly);
 
     m_commentGroup = new QActionGroup(this);
-    m_commentGroup->setExclusive(true);
+    m_commentGroup->setExclusionPolicy(QActionGroup::ExclusionPolicy::ExclusiveOptional);
 
     struct CmdDef { int id; const char* cmdId; const char* text; const char* tooltip; const char* key; };
     static const CmdDef kCmds[] = {
@@ -3103,8 +3053,8 @@ void MainWindow::setupCommentBar() {
         m_commentGroup->addAction(a);
         m_commentActs.insert(d.id, a);
         TrCmd::bindAction(a, QString::fromLatin1(d.cmdId), "commentbar");
-        connect(a, &QAction::triggered, this, [this, d] {
-            if (m_thumbPanel) m_thumbPanel->activateToolFromGrid(d.id);
+        connect(a, &QAction::triggered, this, [this, d, a] {
+            if (m_thumbPanel) m_thumbPanel->activateToolFromGrid(a->isChecked() ? d.id : 0);
         });
     }
     m_commentBar->addSeparator();
@@ -11854,7 +11804,8 @@ void MainWindow::runToolEntry(const QString& id) {
         }
         if (id == QLatin1String("redact.area")) {
             RedactDialog dlg(cur, this);
-            dlg.exec();
+            if (dlg.exec() == QDialog::Accepted && !dlg.outputPath().isEmpty())
+                openFile(dlg.outputPath());
             return;
         }
         if (id == QLatin1String("form.fill")) {

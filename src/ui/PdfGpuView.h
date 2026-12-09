@@ -205,6 +205,7 @@ signals:
     void linkActivated(int pageIndex, const PdfLink& link);
 
 protected:
+    bool event(QEvent* event) override;
     void initializeGL() override;
     void resizeGL(int w, int h) override;
     void paintGL() override;
@@ -410,7 +411,8 @@ private:
     void updateTextSelectionFocus(const QPointF& widgetPos);
     void emitSelectionState();
     void clearTextSelectionInternal();
-    void updateSelectCursor(const QPointF& widgetPos);
+    bool hasSelectableTextAt(const QPointF& widgetPos);
+    void updateViewCursor(const QPointF& widgetPos);
 
     // Signature pick mode
     bool    m_sigPickMode = false;

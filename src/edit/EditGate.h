@@ -1,15 +1,15 @@
 #pragma once
-#include "core/ExtFeatures.h"
+#include "EditLicense.h"
 
 namespace tr::edit {
-// Header-only boundary: checking a disabled gate does not link the engine.
+// Checking a disabled gate never links or loads the editing engine.
 class EditGate {
 public:
     static bool enabled() {
 #if defined(TR_EDIT_BETA) && TR_EDIT_BETA
         return true;
 #else
-        return extfeat::flag(extfeat::kEditDev);
+        return EditLicense::installed().valid;
 #endif
     }
     template<class Factory> static auto openIfEnabled(Factory&& factory)

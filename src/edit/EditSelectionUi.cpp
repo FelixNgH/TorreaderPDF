@@ -1,4 +1,5 @@
 #include "EditSelectionUi.h"
+#include "EditPageEffectsUi.h"
 #include "core/EditPhaseAudit.h"
 #include <QApplication>
 #include <QMainWindow>
@@ -21,6 +22,8 @@
 #include <QDialogButtonBox>
 #include <QCloseEvent>
 #include <QProgressBar>
+#include <QProgressDialog>
+#include <QScopedValueRollback>
 #include <QToolButton>
 #include <QStatusBar>
 #include <QFrame>
@@ -146,6 +149,8 @@ struct SelectionUi::Impl {
     struct EditJob {
         std::atomic_bool cancel{false};std::atomic_int progress{0};QFuture<VectorEditResult> future;
         quint64 documentId=0;
+        VectorEditRequest::Kind kind=VectorEditRequest::Kind::PrepareDrag;
+        QString error;
     };
     SelectionUi* owner;
     QMainWindow& host;
@@ -179,10 +184,12 @@ struct SelectionUi::Impl {
     QPointer<QProgressBar> progress;
     QTimer timer;
     QPointer<SelectionOverlay> overlay;
+    QPointer<QWidget> cursorViewport;
     SelectionViewState state;
     std::shared_ptr<Job> job;
     std::shared_ptr<PickJob> pickJob;
     std::shared_ptr<EditJob> editJob;
+    std::optional<std::pair<VectorEditRequest,SelectionViewState>> pendingEdit;
     std::shared_ptr<SelectionIndex> index;
     SelectionSet selection;
     QVector<QRectF> selectedBoxes;
@@ -200,6 +207,7 @@ struct SelectionUi::Impl {
     QSet<quint64> signatureAcknowledged;
     QHash<quint64,QMetaObject::Connection> documentLifetimes;
     QSet<quint64> closedDocuments;
+    bool closeInProgress=false;
     Impl(SelectionUi* o,QMainWindow& h,SelectionUiBindings b):owner(o),host(h),bindings(std::move(b)) {}
     tr::editphase::Scope audit(const char* name) const {
         return tr::editphase::Scope(name,state.documentId,state.revision,state.page,generation);
@@ -281,6 +289,13 @@ struct SelectionUi::Impl {
         return f;
     }
     bool active() const {return toggle->isChecked();}
+    void syncCursorViewport(QWidget* viewport) {
+        if(cursorViewport!=viewport) {
+            if(cursorViewport)cursorViewport->setProperty("contentEditActive",false);
+            cursorViewport=viewport;
+        }
+        if(cursorViewport)cursorViewport->setProperty("contentEditActive",active());
+    }
     bool busy() const{return job || pickJob || editJob;}
     bool dragReady() const{return !busy() && !dragBackground.isNull() && !dragForeground.isNull() && !selection.ids().isEmpty();}
     void styleAction(QAction* action) {
@@ -417,6 +432,7 @@ struct SelectionUi::Impl {
     }
     void reset() {
         ++generation; if(job) job->cancel=true;cancelPick();if(editJob)editJob->cancel=true;
+        pendingEdit.reset();
         replaceIndex();selection.clear();selectedBoxes.clear();selectedBounds={};pressed=false;failed=false;gesturePending=false;
         drag=Drag::None;dragDelta={};dragBackground={};dragForeground={};dragDisplayBounds={};
         if(overlay) {delete overlay;overlay=nullptr;}
@@ -446,6 +462,7 @@ struct SelectionUi::Impl {
         currentPhase.finish();
         auto accessPhase=audit("refresh-access");
         refreshAccess(next);
+        syncCursorViewport(next.viewport);
         accessPhase.finish();
         if(!next.editingAllowed && active()){owner->setActive(false);return;}
         if(!active() && editedDocuments.isEmpty())return;
@@ -575,8 +592,17 @@ struct SelectionUi::Impl {
         const auto source=target.value_or(state);
         const bool save=request.kind==VectorEditRequest::Kind::Save;
         const bool discard=request.kind==VectorEditRequest::Kind::Discard;
-        if(!bindings.edit || editJob || source.path.isEmpty() || source.page<0 || closedDocuments.contains(source.documentId))return false;
+        if(!bindings.edit || source.path.isEmpty() || source.page<0 || closedDocuments.contains(source.documentId))return false;
         if(!source.editingAllowed && !discard)return false;
+        if(editJob){
+            // Selecting content starts an optional drag preview. A command the
+            // user issues immediately afterwards must survive that background job.
+            if(editJob->kind!=VectorEditRequest::Kind::PrepareDrag || pendingEdit
+                || request.kind==VectorEditRequest::Kind::PrepareDrag)return false;
+            editJob->cancel=true;
+            pendingEdit=std::make_pair(std::move(request),source);
+            return true;
+        }
         if(!save && !discard && (!index || job || pickJob))return false;
         if(!active() && !save && !discard)return false;
         if(request.fallbackFont.isEmpty())request.fallbackFont=bindings.textFallbackFont;
@@ -592,15 +618,21 @@ struct SelectionUi::Impl {
         if(selectionRequired && request.ids.isEmpty())return false;
         const bool mutation=request.kind==VectorEditRequest::Kind::Properties || request.kind==VectorEditRequest::Kind::Transform ||
             request.kind==VectorEditRequest::Kind::Delete || request.kind==VectorEditRequest::Kind::Cut || request.kind==VectorEditRequest::Kind::Paste || request.kind==VectorEditRequest::Kind::Undo || request.kind==VectorEditRequest::Kind::Redo ||
-            request.kind==VectorEditRequest::Kind::ReplaceText || request.kind==VectorEditRequest::Kind::AddText;
+            request.kind==VectorEditRequest::Kind::ReplaceText || request.kind==VectorEditRequest::Kind::AddText ||
+            request.kind==VectorEditRequest::Kind::Watermark || request.kind==VectorEditRequest::Kind::RemoveWatermark;
         const bool wasDirty=dirtyDocuments.contains(source.documentId);
         if(mutation){dirtyDocuments.insert(source.documentId,source);editedDocuments.insert(source.documentId);}
-        editJob=std::make_shared<EditJob>();editJob->documentId=source.documentId;const auto work=editJob;const auto edit=bindings.edit;const auto serial=generation;
+        editJob=std::make_shared<EditJob>();editJob->documentId=source.documentId;editJob->kind=request.kind;const auto work=editJob;const auto edit=bindings.edit;const auto serial=generation;
         host.setProperty("contentEditError",QString());status->setText(request.kind==VectorEditRequest::Kind::PrepareDrag?"Preparing drag preview…":save?"Saving edited copy…":request.kind==VectorEditRequest::Kind::ReadText?"Reading text line…":"Editing content…");
         updateBusy();
         auto* watcher=new QFutureWatcher<VectorEditResult>(owner);
         QObject::connect(watcher,&QFutureWatcher<VectorEditResult>::finished,owner,[this,watcher,work,request,source,serial,mutation,wasDirty] {
-            auto result=watcher->result();watcher->deleteLater();if(editJob==work)editJob.reset();
+            auto result=watcher->result();work->error=result.error;watcher->deleteLater();if(editJob==work)editJob.reset();
+            if(request.kind==VectorEditRequest::Kind::PrepareDrag && pendingEdit){
+                auto pending=std::move(*pendingEdit);pendingEdit.reset();
+                if(generation==serial && samePage(source,state) && queueEdit(std::move(pending.first),pending.second))return;
+                updateBusy();refresh();return;
+            }
             if(closedDocuments.contains(source.documentId)){updateBusy();refresh();return;}
             if(result.error.isEmpty() && !result.requiresSignatureWarning){
                 if(result.dirty)dirtyDocuments.insert(source.documentId,source);else dirtyDocuments.remove(source.documentId);
@@ -657,17 +689,40 @@ struct SelectionUi::Impl {
         request.dragDisplayBounds=index->pdfToDisplay().mapRect(selectedBounds).adjusted(-3/scale,-3/scale,3/scale,3/scale);
         queueEdit(request);
     }
-    void chooseSave(std::optional<SelectionViewState> target={},SaveMode mode=SaveMode::NewFile){
+    bool chooseSave(std::optional<SelectionViewState> target={},SaveMode mode=SaveMode::NewFile){
         const auto source=target.value_or(state);const QFileInfo info(source.path);
         const auto path=QFileDialog::getSaveFileName(&host,"Save edited PDF copy",info.absolutePath()+"/"+info.completeBaseName()+" (edited).pdf","PDF files (*.pdf)");
-        if(path.isEmpty())return;VectorEditRequest request;request.kind=VectorEditRequest::Kind::Save;request.output=path;request.saveMode=mode;queueEdit(request,source);
+        if(path.isEmpty())return false;VectorEditRequest request;request.kind=VectorEditRequest::Kind::Save;request.output=path;request.saveMode=mode;return queueEdit(request,source);
     }
     bool requestClose(quint64 id){
+        if(closeInProgress)return false;
         if(!dirtyDocuments.contains(id))return true;
         if(editJob){status->setText("Finishing a content edit; save or discard it before closing");return false;}
+        QScopedValueRollback<bool> closing(closeInProgress,true);
         const auto source=dirtyDocuments.value(id);
         const auto choice=QMessageBox::question(&host,"Unsaved PDF content",QStringLiteral("Save an edited copy of “%1” before closing?").arg(QFileInfo(source.path).fileName()),QMessageBox::Save|QMessageBox::Discard|QMessageBox::Cancel,QMessageBox::Save);
-        if(choice==QMessageBox::Save){chooseSave(source);return false;}
+        if(choice==QMessageBox::Save){
+            if(!chooseSave(source))return false;
+            const auto saving=editJob;
+            // The host's close guard is synchronous. Keep workers and event
+            // delivery running while a modal progress dialog prevents new edits.
+            QProgressDialog progressDialog("Saving edited PDF copy…",QString(),0,100,&host);
+            progressDialog.setObjectName("contentEditCloseSaveProgress");
+            progressDialog.setWindowModality(Qt::ApplicationModal);
+            progressDialog.setWindowFlag(Qt::WindowCloseButtonHint,false);
+            QTimer completion;
+            QObject::connect(&completion,&QTimer::timeout,&progressDialog,[&]{
+                if(editJob!=saving)progressDialog.accept();
+                else progressDialog.setValue(std::min(99,saving->progress.load()));
+            });
+            completion.start(20);progressDialog.exec();
+            if(!saving->error.isEmpty()){
+                host.setProperty("contentEditError",saving->error);
+                if(statusBar){statusBar->show();statusBar->showMessage(saving->error,10000);}
+                return false;
+            }
+            return editJob!=saving && !dirtyDocuments.contains(id);
+        }
         if(choice!=QMessageBox::Discard)return false;
         VectorEditRequest request;request.kind=VectorEditRequest::Kind::Discard;return queueEdit(request,source);
     }
@@ -726,6 +781,13 @@ struct SelectionUi::Impl {
         }
         VectorEditRequest request;request.kind=VectorEditRequest::Kind::AddText;request.text=text->text();
         request.textSize=float(size->value());request.textPosition={x->value(),y->value()};request.textColor=parsed.rgba();queueEdit(request);
+    }
+    void showWatermarkDialog(){
+        if(!active() || busy() || !index)return;
+        const auto source=state;QStringList ids;
+        for(const auto& layer:index->layers())if(layer.startsWith("TorReaderWatermark:"))ids.append(layer.mid(19));
+        const auto request=watermarkDialog(host,ids);
+        if(request && active() && samePage(source,state))queueEdit(*request);
     }
     void applyProperties(){
         VectorEditRequest request;request.kind=VectorEditRequest::Kind::Properties;
@@ -866,7 +928,7 @@ SelectionUi::SelectionUi(QMainWindow& host,SelectionUiBindings bindings)
     auto* clear=buttonAction("Clear","contentEditClear","x");d->selectionActions.append(clear);
     QObject::connect(clear,&QAction::triggered,this,[this]{d->cancelPick();d->selection.clear();d->changed();});
     d->bar->addSeparator();
-    QAction *changeProperties=nullptr,*transformAction=nullptr,*save=nullptr;
+    QAction *changeProperties=nullptr,*transformAction=nullptr,*save=nullptr,*watermark=nullptr;
     if(d->bindings.edit){
         auto addCommand=[this,&buttonAction](const char* text,const char* name,const char* icon,VectorEditRequest::Kind kind,bool needsSelection=false,bool insert=true){
             auto* action=buttonAction(text,name,icon,nullptr,insert);d->editActions.append(action);
@@ -906,6 +968,8 @@ SelectionUi::SelectionUi(QMainWindow& host,SelectionUiBindings bindings)
         for(int i=0;i<3;++i){auto* action=transformMenu->addAction(transformLabels[i]);action->setObjectName(transformNames[i]);d->editActions.append(action);action->setProperty("editRequiresSelection",true);QObject::connect(action,&QAction::triggered,this,[this,i]{d->numericTransform(i);});}
         transformAction=buttonAction("Transform","contentEditTransform","maximize-2",transformMenu,false);
         transformAction->setProperty("editRequiresSelection",true);d->editActions.append(transformAction);
+        watermark=buttonAction("Watermark…","contentEditWatermark","stamp",nullptr,false);d->editActions.append(watermark);
+        QObject::connect(watermark,&QAction::triggered,this,[this]{d->showWatermarkDialog();});
         save=buttonAction("Save copy…","contentEditSaveCopy","save-all",nullptr,false);d->editActions.append(save);QObject::connect(save,&QAction::triggered,this,[this]{d->chooseSave();});
         auto* incremental=new QAction("Save incremental copy…",d->bar);incremental->setObjectName("contentEditSaveIncrementalCopy");d->editActions.append(incremental);
         QObject::connect(incremental,&QAction::triggered,this,[this]{d->chooseSave({},SaveMode::Incremental);});
@@ -931,6 +995,11 @@ SelectionUi::SelectionUi(QMainWindow& host,SelectionUiBindings bindings)
     if(transformAction){d->tailActions.append(transformAction);d->bar->addAction(transformAction);}
     if(save){d->tailActions.append(d->bar->addSeparator());d->tailActions.append(save);d->bar->addAction(save);}
     d->overflowMenu=new QMenu(d->bar);d->overflowMenu->addActions(d->tailActions);
+    if(watermark){
+        // Page effects remain available without expanding the established row.
+        d->overflowMenu->addAction(watermark);
+        if(d->bindings.editMenu)d->bindings.editMenu->addAction(watermark);
+    }
     d->overflowAction=buttonAction("More edit tools","contentEditOverflow","chevrons-right",d->overflowMenu);
     d->overflowAction->setVisible(false);
     d->status=new QLabel("Select PDF content");d->status->setObjectName("contentEditStatusLabel");
@@ -999,6 +1068,7 @@ SelectionUi::SelectionUi(QMainWindow& host,SelectionUiBindings bindings)
     d->timer.start();d->refresh();d->publish();
 }
 SelectionUi::~SelectionUi() {
+    d->syncCursorViewport(nullptr);
     auto phase=d->audit("selection-ui-destroy");
     qApp->removeEventFilter(this);d->timer.stop();
     for(const auto& connection:d->documentLifetimes)QObject::disconnect(connection);

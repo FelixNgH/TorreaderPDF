@@ -330,6 +330,7 @@ signals:
     void foreignAnnotRegionNeeded(int page, double scale, QRect regionPx);
 
 protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
     void paintEvent(QPaintEvent* event) override;
     void wheelEvent(QWheelEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
@@ -556,7 +557,8 @@ private:
     void finishTextSelection();
     void emitSelectionState();
     void clearTextSelectionInternal();
-    void updateSelectCursor(const QPoint& widgetPos);
+    bool hasSelectableTextAt(const QPoint& widgetPos);
+    void updateViewCursor(const QPoint& widgetPos);
     void startAutoScrollIfNeeded(const QPoint& widgetPos);
     void stopAutoScroll();
 
