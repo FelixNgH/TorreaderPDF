@@ -1,6 +1,7 @@
 #include "MainWindow.h"
 #include "BrandTheme.h"
 #include "ContinuousView.h"
+#include "ConvertDialogs.h"
 #include "edit/EditGate.h"
 #include "edit/EditLicenseUi.h"
 #include "edit/EditModuleHost.h"
@@ -56,9 +57,10 @@ void MainWindow::setupContentEditing() {
         state.documentId=tab->serial;
         state.documentLifetime=tab->view;
         state.path=tab->doc->filePath();
+        state.savePath=tab->originalPath;
         state.password=QByteArray(tab->doc->password());
         state.editingAllowed=tab->doc->contentEditingAllowed();
-        state.revision=quint64(QFileInfo(state.path).lastModified().toMSecsSinceEpoch());
+        state.revision=quint64(reinterpret_cast<quintptr>(tab->doc->raw()));
         if(m_fastMode && m_continuousView && m_continuousView->isVisible()) {
             state.viewport=m_continuousView->viewport();state.page=m_continuousView->currentPage();
             if(m_continuousView->contentEditPageVisible(preferredPage)) state.page=preferredPage;
@@ -111,7 +113,18 @@ void MainWindow::setupContentEditing() {
                 tab->renderer->requestPage(page,tab->view->zoom()*tab->view->devicePixelRatioF());
         }
     };
+    bindings.saved=[this](const SelectionViewState& source,const QString& path){
+        for(auto* tab:m_openDocs)if(tab && tab->serial==source.documentId){
+            tab->originalPath=path;tab->dirty=false;updateTabDirty(tab);break;
+        }
+    };
     bindings.registerCloseGuard=[this](std::function<bool(quint64)> guard){m_contentEditCloseGuard=std::move(guard);};
+    bindings.registerSaveHandler=[this](std::function<bool(quint64,bool)> handler){m_contentEditSaveHandler=std::move(handler);};
+    bindings.registerRedactHandler=[this](std::function<bool(quint64)> handler){m_contentEditRedactHandler=std::move(handler);};
+    bindings.redactDialog=[this](const RedactUiSession& session){
+        RedactDialog dialog(session.previewPath,this,session.savePath,session.applyAndSave);
+        dialog.exec();
+    };
     bindings.activateDocument=[this](quint64 id){for(auto* tab:m_openDocs)if(tab && tab->serial==id){m_docTabs->setCurrentWidget(tab->view);break;}};
     QString error;
     const SelectionLibraryHooks library{&PdfDocument::libAddRef,&PdfDocument::libRelease,

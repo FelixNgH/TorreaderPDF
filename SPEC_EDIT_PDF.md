@@ -1,18 +1,18 @@
-# SPEC — EDIT PDF cho TorReader PDF (desktop trước) — 2026-12-02
+# SPEC — EDIT PDF PRO cho TorReader PDF (desktop trước) — 2026-12-02
 
-> Owner chốt 02/12: bản offline 2.5.0 đã ổn định ⇒ bắt đầu Edit PDF. "Không cần lo thời gian" — làm ĐÚNG, theo lớp.
+> Owner chốt 02/12: bản offline 2.5.0 đã ổn định ⇒ bắt đầu Edit PDF Pro. "Không cần lo thời gian" — làm ĐÚNG, theo lớp.
 > Nghiên cứu nền: `D:\_nghien_cuu\edit_pdf\BAO_CAO.md` (Antigravity Gemini 4 Neon, 02/12) — mục 1, 4, 5, 6, 8, 9.
 > Nhánh: `lat/TR-EDIT` (Forgejo work/torreader-pdf), nền `1a50cffa0` = bản phát hành 2.5.0 (tag v2.5.0 + sửa logo MSIX).
 > Thước đo: 🔒 `CHECKLIST_EDIT_PDF.md` (CẤM nới). Phân lát: `BAN_DO_LAT_EDIT.md`.
 
 ## §0 Luật bất biến (không lát nào được vi phạm)
-1. **KHÔNG BAO GIỜ ghi đè tệp gốc.** Mọi lưu = tệp mới (`<tên> (edited).pdf` hoặc người dùng chọn) hoặc incremental update vào BẢN SAO. SHA-256 tệp gốc trước = sau.
+1. **Không autosave; làm trên bản sao làm việc + op-log** (OWNER 10/12 15h25, đè luật cũ). Tệp gốc không đổi cho tới khi người dùng bấm **Save (Ctrl+S)**: ghi tệp tạm cạnh gốc rồi thay thế nguyên tử; lỗi không hỏng gốc. **Save As (Ctrl+Shift+S)** chỉ tạo tệp mới do người dùng chọn khi được bấm. Save không xoá hoặc giới hạn lịch sử Undo/Redo trong phiên; Undo + Save lại phải đưa SHA về đúng bản trước. Đóng tệp còn thay đổi chưa lưu ⇒ Save / Don't save / Cancel; lịch sử mất khi đóng. Web có File System Access handle thì Save ghi đè đúng tệp đó; không hỗ trợ/không có handle thì tải xuống cùng tên.
 2. **Giấy phép chỉ BSD / MIT / Apache-2.0 / BSL-1.0 / Zlib.** CẤM GPL/LGPL-tĩnh/AGPL: MuPDF, PyMuPDF, Ghostscript, Poppler, iText AGPL, pdftk. Phông nhúng phải cho phép nhúng (`fsType` không cấm) — dùng phông đóng gói sẵn (Be Vietnam Pro OFL, DejaVu) khi phông gốc thiếu glyph.
 3. **Chạy offline hoàn toàn.** Không gửi PDF/chữ đi đâu, không cần tài khoản để sửa (chỉ cần giấy phép đã kích hoạt).
 4. **Tính năng TRẢ PHÍ.** Cổng `EditGate`: mặc định TẮT ở bản free — không hiện nút sửa, không nạp module. Bật khi có giấy phép hợp lệ (L6). Trong lúc phát triển: công tắc `ext/edit_dev=1` trong `torreader-ext.ini` (cơ chế `ExtFeatures.h`, không registry).
 5. **Không phá 2.5.0.** Khi cổng tắt, app chạy y như 2.5.0 (RAM, tốc độ mở, mọi test cũ giữ nguyên). Toàn bộ mã sửa ở `src/edit/` + điểm nối UI tối thiểu.
 6. **Không raster hoá** để "giả sửa" (kể cả redact). Vector vào ⇒ vector ra.
-7. **Chữ ký số:** tệp có chữ ký ⇒ cảnh báo rõ trước khi vào chế độ sửa; luôn lưu bản sao.
+7. **Chữ ký số:** tệp có chữ ký ⇒ cảnh báo rõ trước khi vào chế độ sửa rằng thay đổi làm chữ ký mất hiệu lực; lưu theo §0.1 (OWNER 10/12 15h25).
 
 ## §1 Phạm vi Mốc 1 (M1) — người dùng làm được gì
 ### A. Sửa ĐỐI TƯỢNG (owner ưu tiên cao)
@@ -31,7 +31,7 @@
 ### E. Hoàn thiện
 - Watermark, header/footer, số trang, Bates — có thẻ nhận diện để sửa/gỡ lại được.
 - **Undo/Redo** không giới hạn trong phiên cho mọi thao tác A–E.
-- Lưu: bản mới / incremental vào bản sao; cảnh báo khi đóng còn thay đổi chưa lưu.
+- Lưu theo §0.1: Save ghi đè nguyên tử khi được bấm, Save As tạo tệp mới; giữ Undo/Redo qua Save; đóng còn thay đổi ⇒ Save / Don't save / Cancel.
 
 ### Ngoài M1 (KHÔNG làm trong các lát dưới)
 M2: reflow đoạn, OCR → chữ sửa được, chữ SHX (chữ vẽ bằng nét) nhận diện thành chữ. M3: form nâng cao, so sánh, công cụ AEC riêng. Online (trình duyệt/Cloud Run) làm SAU khi desktop đạt checklist.
@@ -39,7 +39,7 @@ M2: reflow đoạn, OCR → chữ sửa được, chữ SHX (chữ vẽ bằng n
 ## §2 Kiến trúc
 - **Module `src/edit/`** (thư viện tĩnh `tr_edit`, chỉ phụ thuộc Qt Core/Gui + PDFium + QPDF + HarfBuzz + Clipper2), **không** phụ thuộc `main.cpp` — test được độc lập bằng ctest, không cần mở app.
 - **Engine:** PDFium 151.0.7906.0 (đã có) cho mô hình đối tượng / render / `FPDFPage_GenerateContent` / lưu `FPDF_INCREMENTAL | FPDF_SUBSET_NEW_FONTS`; **QPDF** (đã có, Apache-2.0) TokenFilter cho trang nặng (≥ 20k object) để sửa không tuần tự hoá lại cả trang + chép–dán xuyên tệp; **HarfBuzz + hb-subset** (MIT, vcpkg) shaping/subset tiếng Việt + ToUnicode; **Clipper2** (BSL-1.0, vcpkg) cắt hình học cho redact.
-- **Mô hình:** `EditDocument` (bản sao làm việc, không bao giờ trỏ ghi vào gốc) → `EditPage` → `EditObject` (id bền trong phiên, loại, bbox, thuộc tính, OCG, đường dẫn tới object PDFium hoặc token range QPDF).
+- **Mô hình:** `EditDocument` (bản sao làm việc + op-log; chỉ Save mới thay thế nguyên tử tệp đích) → `EditPage` → `EditObject` (id bền trong phiên, loại, bbox, thuộc tính, OCG, đường dẫn tới object PDFium hoặc token range QPDF). Các mốc đã lưu giữ nguyên byte trong thư mục tạm của phiên để Undo + Save khôi phục đúng SHA; xoá cùng phiên khi đóng tài liệu.
 - **Op-log:** mọi thay đổi = `EditOp` (có `apply` / `revert`), là nguồn duy nhất cho undo/redo và cho lưu. Không thao tác nào được sửa PDF ngoài op-log.
 - **Chỉ mục không gian:** lưới/R-tree trên trang đang mở + chỉ mục thuộc tính (OCG, màu, độ dày, kiểu nét) dựng lười khi vào chế độ sửa trang.
 - **UI:** chế độ "Edit" riêng (thanh công cụ + bảng thuộc tính), lớp tương tác vẽ chọn/tay nắm trên overlay hiện có; render lại chỉ vùng bẩn.
@@ -51,15 +51,15 @@ M2: reflow đoạn, OCR → chữ sửa được, chữ SHX (chữ vẽ bằng n
 - Tệp test: (a) tệp tổng hợp sinh bằng mã trong `tests/edit_fixtures/` (commit được); (b) **bản vẽ A1 nặng thật** `D:\NGHIEM_THU_TAY\TorReader_RC5\ban_ve\Kiến trúc tháp A - Ể ề ộ.pdf` (270 MB) đọc qua biến môi trường `TR_EDIT_HEAVY_PDF` — CHỈ dùng nội bộ để đo, CẤM chép vào repo, video, ảnh quảng bá hay sản phẩm.
 
 ## §4 Giao diện bật/tắt sửa (owner chốt 04/12)
-1. **Một nút duy nhất "Edit PDF"** (icon bút + chữ) trên thanh công cụ chính, **ngay bên phải nút tia sét (Continuous / View Fast)**. Không có nút thứ hai cùng việc (bỏ nút mũi tên `mouse-pointer-2` cũ, không đặt nút ở đầu hàng Edit). Bấm ⇒ bật chế độ sửa (nút sáng), bấm lại ⇒ tắt. Phím tắt **Ctrl+E**.
+1. **Một nút duy nhất "Edit PDF Pro"** (icon bút + chữ) trên thanh công cụ chính, **ngay bên phải nút tia sét (Continuous / View Fast)**. Không có nút thứ hai cùng việc (bỏ nút mũi tên `mouse-pointer-2` cũ, không đặt nút ở đầu hàng Edit). Bấm ⇒ bật chế độ sửa (nút sáng), bấm lại ⇒ tắt. Phím tắt **Ctrl+E**.
 2. **Đầu hàng Edit** chỉ là nhãn chữ không bấm được: `Edit mode: ON` / `Edit mode: OFF`, cập nhật theo nút.
-3. **Tooltip** (lời của mình, không nhắc tên hãng khác): "Edit PDF — Edit text and images directly in your PDF: fix typos, change font, size and colour, move, resize or delete text blocks, images and drawing objects, add new text. Ctrl+E".
-4. **Gợi ý lần đầu bật** (1 dòng, tắt được): "Click any text or object to edit it · drag to move · double-click text to change it · Save copy keeps your original" + dòng miễn trừ ở §5.3.
+3. **Tooltip** (lời của mình, không nhắc tên hãng khác): "Edit PDF Pro — Edit text and images directly in your PDF: fix typos, change font, size and colour, move, resize or delete text blocks, images and drawing objects, add new text. Ctrl+E".
+4. **Gợi ý lần đầu bật** (1 dòng, tắt được): "Click any text or object to edit it · drag to move · double-click text to change it · Ctrl+S saves · Ctrl+Z undoes, even after saving" + dòng miễn trừ ở §5.3.
 5. **Delete / Backspace** khi đang chọn đối tượng (chữ, ảnh, nét, nhiều đối tượng) và không gõ trong ô chữ ⇒ xoá đối tượng qua op-log (1 bước Undo, Ctrl+Z khôi phục). Đang gõ chữ ⇒ xoá ký tự như thường. Chỉ có hiệu lực khi Edit mode ON.
 6. **Bản thử beta** (`2.6.0-edit-beta`, portable offline): Edit luôn bật sẵn (`TR_EDIT_BETA=1`), không cần ini/cmd. Bản free chính thức giữ §0.4 (cổng tắt). Bản thử chỉ phát qua `/upload/THU_TORREADER_EDIT_1204/`, mỗi lúc **1 bản mới nhất** + `HUONG_DAN_EDIT.txt` + `.sha256`; không Store/GitHub/web, không rs01/production.
 
 ## §5 An toàn pháp lý (kiểm 04/12, CEO — đánh giá kỹ thuật, không thay luật sư)
-1. **Tôn trọng quyền của PDF mã hoá:** tệp có cờ cấm sửa (permission bit 4 modify / bit 6 annotations) ⇒ nút "Edit PDF" xám, tooltip "This PDF's owner does not allow editing"; chỉ bật khi nhập đúng **mật khẩu chủ**. CẤM mọi chức năng gỡ mật khẩu / gỡ hạn chế (tránh vi phạm điều cấm vô hiệu hoá biện pháp bảo vệ kỹ thuật — Luật SHTT VN, DMCA §1201). Trạng thái 04/12: CHƯA làm (chưa có `FPDF_GetDocPermissions`) — giao lát TR-EDIT.
+1. **Tôn trọng quyền của PDF mã hoá:** tệp có cờ cấm sửa (permission bit 4 modify / bit 6 annotations) ⇒ nút "Edit PDF Pro" xám, tooltip "This PDF's owner does not allow editing"; chỉ bật khi nhập đúng **mật khẩu chủ**. CẤM mọi chức năng gỡ mật khẩu / gỡ hạn chế (tránh vi phạm điều cấm vô hiệu hoá biện pháp bảo vệ kỹ thuật — Luật SHTT VN, DMCA §1201). Trạng thái 04/12: CHƯA làm (chưa có `FPDF_GetDocPermissions`) — giao lát TR-EDIT.
 2. **Tên thương hiệu:** không chữ "Adobe"/"Acrobat" ở bất kỳ chữ nào người dùng thấy (giao diện, tooltip, README, hướng dẫn, trang web). Ngoại lệ: tên kỹ thuật bắt buộc trong cấu trúc PDF (`/Registry (Adobe)`, `/Adobe.PPKlite`). Kiểm 04/12: giao diện + gói đạt.
 3. **Miễn trừ người dùng:** gợi ý lần đầu + README/HUONG_DAN ghi: "Edit only documents you own or are allowed to change. Edited copies are not the original document."
 4. **Chữ ký số:** giữ §0.7 — cảnh báo "Editing this PDF will invalidate its digital signatures…" (đã có).

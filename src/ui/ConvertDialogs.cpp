@@ -537,8 +537,10 @@ void ConvertFromPdfDialog::run() {
 // ══════════════════════════════════════════════════════════════════════════════
 // 3. Redact
 // ══════════════════════════════════════════════════════════════════════════════
-RedactDialog::RedactDialog(const QString& srcPath, QWidget* parent)
-    : QDialog(parent), m_src(srcPath) {
+RedactDialog::RedactDialog(const QString& srcPath, QWidget* parent,
+    const QString& savePath, ApplyAndSave applyAndSave)
+    : QDialog(parent), m_src(srcPath), m_savePath(savePath.isEmpty()?srcPath:savePath),
+      m_applyAndSave(std::move(applyAndSave)) {
     setObjectName(QStringLiteral("redactDialog"));
     setWindowTitle(QStringLiteral("Redact"));
     setModal(true);
@@ -553,7 +555,8 @@ RedactDialog::RedactDialog(const QString& srcPath, QWidget* parent)
         QStringLiteral("Drag on the page to mark an area. The text and vector objects under every "
                        "marked area are REMOVED from the file, then a black box is drawn. Image "
                        "pixels are changed only where they intersect the marked area; content "
-                       "outside the area stays intact. The original file is never overwritten."),
+                       "outside the area stays intact. Save As writes a new file.")
+            + (m_applyAndSave ? QStringLiteral(" You can Undo and Redo during this session, even after saving.") : QString()),
         this);
     warn->setWordWrap(true);
     warn->setStyleSheet(dimStyle());
@@ -633,20 +636,19 @@ RedactDialog::RedactDialog(const QString& srcPath, QWidget* parent)
 
 void RedactDialog::showPage(int page) {
     const QImage img = pdfcmp::renderPage(m_src, page, 110);
-    if (img.isNull()) {
+    m_geometry = redactui::pageGeometry(m_src, page);
+    if (img.isNull() || !m_geometry.isValid()) {
+        m_base = {};
+        m_canvas->clear();
         m_canvas->setText(QStringLiteral("Cannot render this page."));
         return;
     }
-    const double renderPxPerPt = 110.0 / 72.0;
-    m_pageHpt = img.height() / renderPxPerPt;
-    const double pageWpt = img.width() / renderPxPerPt;
 
-    // Bản vẽ khổ lớn: thu nhỏ cho vừa khung nhìn, và ghi lại tỉ lệ ĐANG HIỂN THỊ
-    // để toạ độ kéo chuột vẫn quy đổi đúng ra point.
+    // Bản vẽ khổ lớn: thu nhỏ cho vừa khung nhìn. Quy đổi bằng kích thước
+    // ảnh thực và hình học PDFium, kể cả trang xoay hoặc CropBox lệch gốc.
     QImage shown = img;
     const int maxW = 900;
     if (img.width() > maxW) shown = img.scaledToWidth(maxW, Qt::SmoothTransformation);
-    m_scalePxPerPt = (pageWpt > 0.0) ? (shown.width() / pageWpt) : 1.0;
 
     // Vẽ đè các vùng đã đánh dấu của trang này để thấy ngay mình đã khoanh đâu.
     QPixmap pm = QPixmap::fromImage(shown);
@@ -654,10 +656,7 @@ void RedactDialog::showPage(int page) {
     p.setRenderHint(QPainter::Antialiasing, true);
     for (const pdfredact::Box& b : m_boxes) {
         if (b.page != page) continue;
-        const QRectF px(b.rectPt.left() * m_scalePxPerPt,
-                        (m_pageHpt - b.rectPt.bottom()) * m_scalePxPerPt,
-                        b.rectPt.width() * m_scalePxPerPt,
-                        b.rectPt.height() * m_scalePxPerPt);
+        const QRectF px = redactui::pageRectToCanvas(b.rectPt, shown.size(), m_geometry);
         p.fillRect(px, QColor(220, 30, 30, 70));
         p.setPen(QPen(QColor(200, 0, 0), 1.5));
         p.drawRect(px);
@@ -674,6 +673,7 @@ bool RedactDialog::eventFilter(QObject* o, QEvent* e) {
     case QEvent::MouseButtonPress: {
         auto* me = static_cast<QMouseEvent*>(e);
         if (me->button() != Qt::LeftButton) break;
+        if (!m_geometry.isValid() || !m_base.rect().contains(me->pos())) return true;
         m_dragging = true;
         m_dragFrom = me->pos();
         m_dragNow = QRect(m_dragFrom, m_dragFrom);
@@ -695,9 +695,11 @@ bool RedactDialog::eventFilter(QObject* o, QEvent* e) {
     case QEvent::MouseButtonRelease: {
         if (!m_dragging) break;
         m_dragging = false;
-        const QRect px = m_dragNow;
+        const auto* me = static_cast<QMouseEvent*>(e);
+        const QRect px = QRect(m_dragFrom, me->pos()).normalized().intersected(m_base.rect());
         if (px.width() < 4 || px.height() < 4) { showPage(m_pageSpin->value() - 1); break; }
-        const QRectF r = redactui::canvasRectToPage(px, m_scalePxPerPt, m_pageHpt);
+        const QRectF r = redactui::canvasRectToPage(px, m_base.size(), m_geometry);
+        if (r.isEmpty()) return true;
         addBox(m_pageSpin->value() - 1, r);
         showPage(m_pageSpin->value() - 1);
         return true;
@@ -729,11 +731,13 @@ void RedactDialog::refreshList() {
 void RedactDialog::undoLast() {
     if (!m_boxes.isEmpty()) m_boxes.removeLast();
     refreshList();
+    showPage(m_pageSpin->value() - 1);
 }
 
 void RedactDialog::clearAll() {
     m_boxes.clear();
     refreshList();
+    showPage(m_pageSpin->value() - 1);
 }
 
 void RedactDialog::findText() {
@@ -757,30 +761,52 @@ void RedactDialog::apply() {
     }
     const auto answer = QMessageBox::warning(
         this, QStringLiteral("Apply redaction"),
-        QStringLiteral("This PERMANENTLY deletes the text and graphics under the %1 marked "
-                       "area(s).\n\nThe original file is not touched — a new copy is written.\n\n"
+        QStringLiteral("This deletes the text and graphics under the %1 marked "
+                       "area(s) in the saved PDF.\n\nSave As writes a new copy.\n\n"
                        "Continue?")
             .arg(m_boxes.size()),
         QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
     if (answer != QMessageBox::Yes) return;
 
-    const QString suggest =
-        QDir(QFileInfo(m_src).absolutePath())
-            .filePath(QFileInfo(m_src).completeBaseName() + QStringLiteral("_redacted.pdf"));
-    const QString out = QFileDialog::getSaveFileName(this, QStringLiteral("Save redacted copy as"),
-                                                     suggest, QStringLiteral("PDF (*.pdf)"));
+    QString suggest =
+        QDir(QFileInfo(m_savePath).absolutePath())
+            .filePath(QFileInfo(m_savePath).completeBaseName() + QStringLiteral("_redacted.pdf"));
+    const QString automationPath = qEnvironmentVariable("TR_REDACT_SAVE_PATH");
+    if (!automationPath.isEmpty()) suggest = automationPath;
+    QFileDialog saveDialog(this, QStringLiteral("Save redacted copy as"),
+                           QFileInfo(suggest).absolutePath(), QStringLiteral("PDF (*.pdf)"));
+    saveDialog.setObjectName(QStringLiteral("redactSaveDialog"));
+    saveDialog.setAcceptMode(QFileDialog::AcceptSave);
+    saveDialog.setFileMode(QFileDialog::AnyFile);
+    saveDialog.setOption(QFileDialog::DontUseNativeDialog, true);
+    saveDialog.selectFile(QFileInfo(suggest).fileName());
+    const QString out = saveDialog.exec() == QDialog::Accepted
+        ? saveDialog.selectedFiles().value(0) : QString();
     if (out.isEmpty()) return;
 
     QApplication::setOverrideCursor(Qt::WaitCursor);
     pdfredact::Report rep;
     QString err;
-    const bool ok = pdfredact::apply(m_src, m_boxes, m_drawBlack->isChecked(), out, &rep, &err);
+    const auto canonical=[](const QString& path){
+        const QFileInfo info(path);
+        return QDir::cleanPath(info.exists()?info.canonicalFilePath():info.absoluteFilePath());
+    };
+#ifdef Q_OS_WIN
+    const bool sameTarget=canonical(out).compare(canonical(m_savePath),Qt::CaseInsensitive)==0;
+#else
+    const bool sameTarget=canonical(out)==canonical(m_savePath);
+#endif
+    bool ok=false;
+    if(sameTarget)err=QStringLiteral("Refusing to overwrite the original PDF");
+    else ok=m_applyAndSave?m_applyAndSave(m_boxes,m_drawBlack->isChecked(),out,&rep,&err)
+        :pdfredact::apply(m_src,m_boxes,m_drawBlack->isChecked(),out,&rep,&err);
     QApplication::restoreOverrideCursor();
 
     if (!ok) {
         m_status->setText(QStringLiteral("Failed: %1").arg(err));
         QMessageBox::warning(this, QStringLiteral("Redact"),
-                             QStringLiteral("Nothing was written.\n\n%1").arg(err));
+                             (m_applyAndSave?QStringLiteral("The PDF was not saved. Applied changes remain available in this Edit PDF Pro session.\n\n%1")
+                                            :QStringLiteral("Nothing was written.\n\n%1")).arg(err));
         return;
     }
     m_status->setText(QStringLiteral("Written %1").arg(QDir::toNativeSeparators(out)));

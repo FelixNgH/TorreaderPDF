@@ -10,9 +10,16 @@ class QMainWindow;
 class QToolBar;
 class QMenu;
 namespace tr::edit {
+struct RedactUiSession {
+    QString previewPath,savePath;
+    std::function<bool(const QVector<pdfredact::Box>&,bool,const QString&,
+        pdfredact::Report*,QString*)> applyAndSave;
+};
 struct SelectionViewState {
     QPointer<QWidget> viewport;
     QString path;
+    // User-visible Save target when the viewer itself reads a working file.
+    QString savePath;
     quint64 documentId=0, revision=0;
     int page=-1;
     QTransform displayToWidget;
@@ -35,6 +42,8 @@ struct SelectionUiBindings {
     std::function<VectorEditResult(const SelectionViewState&,const VectorEditRequest&,
         std::atomic_bool&,std::atomic_int&)> edit;
     std::function<void(std::function<bool(quint64)>)> registerCloseGuard;
+    // Return true when the live edit session handles the host's Save / Save As.
+    std::function<void(std::function<bool(quint64,bool)>)> registerSaveHandler;
     std::function<void(quint64)> activateDocument;
     std::function<std::shared_ptr<SelectionIndex>(const SelectionViewState&,
         std::atomic_bool&,std::atomic_int&)> loadDocument;
@@ -43,6 +52,7 @@ struct SelectionUiBindings {
     // Delivered on the UI thread, including edits completed after a tab switch.
     // Empty updates with discard=true restore the document's original pages.
     std::function<void(const SelectionViewState&,const QHash<int,QByteArray>&,bool discard)> contentChanged;
+    std::function<void(const SelectionViewState&,const QString&)> saved;
     QByteArray textFallbackFont;
     // The Qt-only host supplies the same theme-aware icons as its main toolbar.
     std::function<QIcon(const QString&)> toolbarIcon;
@@ -51,6 +61,8 @@ struct SelectionUiBindings {
     QPointer<QMenu> editMenu;
     // Worker-owned owner-password verification; never capture the host/viewer.
     std::function<bool(const SelectionViewState&,const QByteArray&,QString*)> authorizeOwner;
+    std::function<void(std::function<bool(quint64)>)> registerRedactHandler;
+    std::function<void(const RedactUiSession&)> redactDialog;
 };
 // Instantiated only behind EditGate. No worker, timer or widget exists when off.
 class SelectionUi final : public QObject {
@@ -64,6 +76,10 @@ public:
     bool dragReady() const;
     bool isDirty() const;
     bool saveCopyTo(const QString&,SaveMode mode=SaveMode::NewFile);
+    bool handlesDocument(quint64 documentId) const;
+    bool saveCurrent();
+    bool saveAs();
+    bool saveAsTo(const QString&,SaveMode mode=SaveMode::NewFile);
     bool discardChanges();
     bool runAutomationWorkflow(const QJsonArray& steps,int timeoutMs,QJsonArray* results,
                                QString* error=nullptr);

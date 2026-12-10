@@ -2,11 +2,12 @@
 #include "EditVectorOps.h"
 #include "EditSelection.h"
 #include "EditPageEffects.h"
+#include "core/PdfRedact.h"
 #include <optional>
 
 namespace tr::edit {
 struct VectorEditRequest {
-    enum class Kind {Properties,Transform,Delete,Copy,Paste,Undo,Redo,Save,PrepareDrag,Discard,ReadText,ReplaceText,AddText,Cut,Watermark,RemoveWatermark};
+    enum class Kind {Properties,Transform,Delete,Copy,Paste,Undo,Redo,Save,PrepareDrag,Discard,ReadText,ReplaceText,AddText,Cut,Watermark,RemoveWatermark,Snapshot,Redact};
     Kind kind=Kind::PrepareDrag;
     QVector<ObjectId> ids;
     StrokeProperties properties;
@@ -19,11 +20,15 @@ struct VectorEditRequest {
     QPointF textPosition;
     QString output;
     SaveMode saveMode=SaveMode::NewFile;
+    bool saveAs=false;
+    bool saveCurrent=false;
     double pixelsPerPoint=1;
     QRectF dragDisplayBounds;
     bool acknowledgeSignature=false;
     WatermarkSpec watermark;
     QString watermarkImagePath;
+    QVector<pdfredact::Box> redactBoxes;
+    bool redactDrawBlack=true;
 };
 struct VectorEditResult {
     QString error;
@@ -45,5 +50,6 @@ struct VectorEditResult {
     size_t undoCount=0,redoCount=0;
     bool dirty=false,changed=false;
     bool requiresSignatureWarning=false;
+    pdfredact::Report redactReport;
 };
 } // namespace tr::edit

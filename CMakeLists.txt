@@ -278,6 +278,7 @@ set(SOURCES
     src/ui/InfoDialog.cpp
     src/ui/AttachDialog.cpp
     src/ui/ConvertDialogs.cpp
+    src/ui/RedactGeometry.cpp
     src/ui/SignDialog.cpp
     src/ui/PrintDialog.cpp
     src/ui/AboutDialog.cpp
@@ -555,8 +556,7 @@ if(BUILD_TESTS)
     find_package(Qt6 REQUIRED COMPONENTS Test)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     add_test(NAME tr_license COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_license.py"
-        --root "${CMAKE_CURRENT_SOURCE_DIR}" --check)
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/TestLicenseAudit.py")
     set_tests_properties(tr_license PROPERTIES TIMEOUT 30)
 
     # Core tests stay independent of TorReader/main; L1 UI uses an offscreen host.
@@ -572,7 +572,10 @@ if(BUILD_TESTS)
         target_link_libraries(TestEditRedact PRIVATE tr_edit Qt6::Test pdfium ${QPDF_TARGET})
         add_executable(TestRedactUi tests/edit/TestRedactUi.cpp)
         target_include_directories(TestRedactUi PRIVATE src)
-        target_link_libraries(TestRedactUi PRIVATE Qt6::Core Qt6::Test)
+        target_link_libraries(TestRedactUi PRIVATE Qt6::Core Qt6::Gui Qt6::Test)
+        if(WIN32)
+            target_link_libraries(TestRedactUi PRIVATE ole32)
+        endif()
         add_test(NAME tr_edit_redact_ui COMMAND ${CMAKE_COMMAND}
             "-DTEST_EXECUTABLE=$<TARGET_FILE:TestRedactUi>"
             "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_redact_ui.txt"
@@ -580,6 +583,13 @@ if(BUILD_TESTS)
         set_tests_properties(tr_edit_redact_ui PROPERTIES TIMEOUT 30
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+        if(TR_EDIT_BETA)
+            add_dependencies(TestRedactUi TorReader)
+            # Allow the expanded fixture matrix, 240-operation history and
+            # optional real scan104 row; each child keeps its own deadline.
+            set_tests_properties(tr_edit_redact_ui PROPERTIES TIMEOUT 600
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen;TR_REDACT_APP_EXE=$<TARGET_FILE:TorReader>")
+        endif()
         add_test(NAME tr_redact COMMAND ${CMAKE_COMMAND}
             "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditRedact>"
             "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_redact.txt"
@@ -910,7 +920,7 @@ if(BUILD_TESTS)
                 ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
                 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
         endforeach()
-        foreach(case commands dragFrames documentSessions documentClose)
+        foreach(case commands dragFrames documentSessions documentClose saveOriginalHistory signaturePromptDoesNotReenter)
             add_test(NAME tr_edit_l2_ui_${case} COMMAND ${CMAKE_COMMAND}
                 "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditL2Ui>"
                 "-DTEST_CASE=${case}"
@@ -1212,6 +1222,15 @@ if(BUILD_TESTS)
             set_tests_properties(tr_edit_cli_workflow PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE
                 ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
                 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;PATH=path_list_prepend:${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/bin")
+            if(WIN32)
+                add_test(NAME tr_edit_save_app COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunEditSaveWorkflow.py"
+                    --app "$<TARGET_FILE:TorReader>"
+                    --scratch-root "${CMAKE_BINARY_DIR}/edit-save-workflow")
+                set_tests_properties(tr_edit_save_app PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE
+                    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+                    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;PATH=path_list_prepend:${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/bin")
+            endif()
             set(TR_EDIT_EXPECTED_VERSION "TorReader PDF ${PROJECT_VERSION}")
             if(TR_EDIT_BETA)
                 string(APPEND TR_EDIT_EXPECTED_VERSION "-edit-beta")
@@ -1296,7 +1315,7 @@ if(BUILD_TESTS)
             SKIP_RETURN_CODE 77 SKIP_REGULAR_EXPRESSION "SKIP"
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
-        foreach(case copy temporarySessions objects save undoRedo opLog s100k heavy)
+        foreach(case copy temporarySessions objects save saveOriginal saveOriginalMappedReader failedOriginalSave undoRedo opLog s100k heavy)
             add_test(NAME tr_edit_${case} COMMAND ${CMAKE_COMMAND}
                 "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditL0>"
                 "-DTEST_CASE=${case}"
@@ -1304,6 +1323,8 @@ if(BUILD_TESTS)
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
             set_tests_properties(tr_edit_${case} PROPERTIES TIMEOUT 300)
         endforeach()
+        set_tests_properties(tr_edit_saveOriginalMappedReader tr_edit_failedOriginalSave
+            PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
         set_tests_properties(tr_edit_heavy PROPERTIES
             TIMEOUT 1800 SKIP_RETURN_CODE 77 SKIP_REGULAR_EXPRESSION "SKIP")
         add_test(NAME tr_edit_gate COMMAND ${CMAKE_COMMAND}
@@ -1321,7 +1342,7 @@ if(BUILD_TESTS)
                 "$<TARGET_FILE:TestEditL0>" "$<TARGET_FILE:TestEditGate>"
                 "${CMAKE_CTEST_COMMAND}" "${CMAKE_BINARY_DIR}")
             set_tests_properties(tr_edit_offline_blocked PROPERTIES TIMEOUT 1800 SKIP_RETURN_CODE 77)
-            foreach(case copy temporarySessions objects save undoRedo opLog s100k heavy gate offline_blocked)
+            foreach(case copy temporarySessions objects save saveOriginal saveOriginalMappedReader failedOriginalSave undoRedo opLog s100k heavy gate offline_blocked)
                 set_tests_properties(tr_edit_${case} PROPERTIES
                     ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
             endforeach()

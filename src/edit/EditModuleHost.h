@@ -29,9 +29,9 @@ inline QObject* installSelectionModule(QMainWindow& host, SelectionUiBindings bi
     // A cancelled PDFium worker may finish after its window has been destroyed.
     module.setLoadHints(QLibrary::ResolveAllSymbolsHint | QLibrary::PreventUnloadHint);
     using Install = QObject* (*)(QMainWindow*, SelectionUiBindings*, const SelectionLibraryHooks*);
-    // v3 adds document access/password state and owner authentication. Reject a mixed package
+    // v5 adds live-session Redact callbacks and request/result fields. Reject a mixed package
     // instead of interpreting a shorter bindings struct from an older host.
-    const auto install = reinterpret_cast<Install>(module.resolve("tr_edit_install_v3"));
+    const auto install = reinterpret_cast<Install>(module.resolve("tr_edit_install_v5"));
     if (!install) {
         if (error) *error = module.errorString();
         return nullptr;

@@ -640,6 +640,8 @@ signals:
      void setupActionBar();
      void setupContentEditing();
      std::function<bool(quint64)> m_contentEditCloseGuard;
+     std::function<bool(quint64,bool)> m_contentEditSaveHandler;
+     std::function<bool(quint64)> m_contentEditRedactHandler;
      void setupCommentBar();
      void syncCommentBar(int toolId);
      void placeCommentBar();

@@ -14,9 +14,11 @@
 #include <QStringList>
 #include <QVector>
 #include <QRectF>
+#include <functional>
 
 #include "core/PdfForm.h"
 #include "core/PdfRedact.h"
+#include "RedactGeometry.h"
 
 class QLabel;
 class QLineEdit;
@@ -88,7 +90,10 @@ private:
 class RedactDialog : public QDialog {
     Q_OBJECT
 public:
-    explicit RedactDialog(const QString& srcPath, QWidget* parent = nullptr);
+    using ApplyAndSave=std::function<bool(const QVector<pdfredact::Box>&,bool,const QString&,
+        pdfredact::Report*,QString*)>;
+    explicit RedactDialog(const QString& srcPath, QWidget* parent = nullptr,
+        const QString& savePath = {}, ApplyAndSave applyAndSave = {});
 
     void addBox(int page, const QRectF& rectPt);
     QString outputPath() const { return m_outputPath; }
@@ -106,6 +111,8 @@ private:
 
     QString       m_src;
     QString       m_outputPath;
+    QString       m_savePath;
+    ApplyAndSave  m_applyAndSave;
     int           m_pages = 0;
     QVector<pdfredact::Box> m_boxes;
     QSpinBox*     m_pageSpin = nullptr;
@@ -114,8 +121,7 @@ private:
     QLineEdit*    m_query    = nullptr;
     QCheckBox*    m_drawBlack = nullptr;
     QLabel*       m_status   = nullptr;
-    double        m_scalePxPerPt = 1.0;   // ảnh đang hiển thị: pixel / point
-    double        m_pageHpt      = 842.0;
+    redactui::PageGeometry m_geometry;
     QPixmap       m_base;                 // ảnh trang + các vùng đã đánh dấu
     QPoint        m_dragFrom;
     QRect         m_dragNow;

@@ -29,7 +29,7 @@ QVector<Hit> findText(const QString& path, const QString& query, bool matchCase,
         return hits;
     }
     QMutexLocker lk(&s_pdfiumMutex);
-    for (int p = 0; p < doc.pageCount(); ++p) {
+    for (int p = 0; p < doc.pageCount() && hits.size() < maxHits; ++p) {
         FPDF_PAGE page = FPDF_LoadPage(doc.raw(), p);
         if (!page) continue;
         FPDF_TEXTPAGE tp = FPDFText_LoadPage(page);
@@ -108,7 +108,7 @@ bool apply(const QString& src, const QVector<Box>& boxes, bool drawBlack, const 
     auto operation = std::make_unique<tr::edit::Redact>(boxes, drawBlack);
     const auto* result = operation.get();
     if (!session->opLog().execute(std::move(operation), err)
-        || !session->save(out, tr::edit::SaveMode::NewFile, err)) return false;
+        || !session->saveAs(out, tr::edit::SaveMode::NewFile, err)) return false;
     if (rep) *rep = result->report();
     return true;
 }

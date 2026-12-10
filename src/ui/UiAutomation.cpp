@@ -2,12 +2,16 @@
 // Copyright (c) 2026 B&B Creations. All rights reserved.
 #include "UiAutomation.h"
 #include "MainWindow.h"
+#include "ConvertDialogs.h"
+#include "RedactGeometry.h"
 #include "ContinuousView.h"
 #include "CommandRegistry.h"
 #include "core/AppVersion.h"    // TR-BETA1 — TR_DISPLAY_VERSION cho tiêu đề ui-dump
 #include "BrandTheme.h"
 #include "AboutDialog.h"
 #include "core/ExtFeatures.h"
+#include "core/PdfCompare.h"
+#include "core/PdfRedact.h"
 
 #include <QtCore/QCoreApplication>
 #include <QtCore/QMap>
@@ -29,6 +33,12 @@
 #include <QtCore/QScopeGuard>
 #include <QtCore/QThreadPool>
 #include <QtCore/QLibrary>
+#include <QtCore/QProcess>
+#include <QtCore/QStandardPaths>
+#include <QtCore/QRandomGenerator>
+#include <QtCore/QMutexLocker>
+#include <QtConcurrent/QtConcurrentRun>
+#include <exception>
 #include <memory>
 #include <QtWidgets/QApplication>
 #include <QtWidgets/QMenuBar>
@@ -41,6 +51,7 @@
 #include <QtWidgets/QStackedWidget>
 #include <QtWidgets/QAbstractButton>
 #include <QtWidgets/QAbstractScrollArea>
+#include <QtWidgets/QScrollArea>
 #include <QtWidgets/QLineEdit>
 #include <QtWidgets/QLabel>
 #include <QtWidgets/QComboBox>
@@ -49,13 +60,20 @@
 #include <QtWidgets/QScrollBar>
 #include <QtWidgets/QToolButton>
 #include <QtWidgets/QDialog>
+#include <QtWidgets/QDialogButtonBox>
+#include <QtWidgets/QFileDialog>
 #include <QtWidgets/QMessageBox>
+#include <QtWidgets/QListWidget>
 #include <QtWidgets/QProgressBar>
 #include <QtWidgets/QPlainTextEdit>
+#include <QtWidgets/QPushButton>
 #include <QtWidgets/QSplitter>
+#include <QtWidgets/QSpinBox>
 #include <QtGui/QAction>
 #include <QtGui/QImage>
+#include <QtGui/QMouseEvent>
 #include <QtGui/QPainter>
+#include <QtGui/QPainterPath>
 #include <QtGui/QPixmap>
 #include <QtGui/QFontDatabase>
 #include <QtGui/QFontInfo>
@@ -69,6 +87,11 @@
 #include <QtOpenGLWidgets/QOpenGLWidget>
 #include <QOpenGLContext>
 #include <QOpenGLFunctions>
+#include <qpdf/QPDF.hh>
+#include <qpdf/QPDFPageDocumentHelper.hh>
+#include <qpdf/QPDFWriter.hh>
+#include <fpdf_edit.h>
+#include <fpdf_text.h>
 #endif
 
 #ifdef Q_OS_WIN
@@ -84,6 +107,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
+#include <cmath>
 
 namespace UiAutomation {
 namespace {
@@ -138,6 +162,688 @@ void emitJson(const QJsonObject& obj, const QString& outPath)
     }
     std::fflush(stdout);
     std::fflush(stderr);
+}
+
+#ifndef TORREADER_NO_PDFIUM
+struct RedactHistorySnapshot {
+    QStringList text;
+    QVector<QImage> pages;
+};
+
+bool readRedactHistorySnapshot(const QString& path, RedactHistorySnapshot* snapshot)
+{
+    QMutexLocker lock(&PdfDocument::pdfiumGlobalMutex());
+    auto document = FPDF_LoadDocument(path.toUtf8().constData(), nullptr);
+    if (!document) return false;
+    const auto closeDocument = qScopeGuard([&] { FPDF_CloseDocument(document); });
+    for (int i = 0; i < FPDF_GetPageCount(document); ++i) {
+        auto page = FPDF_LoadPage(document, i);
+        if (!page) return false;
+        const auto closePage = qScopeGuard([&] { FPDF_ClosePage(page); });
+        auto text = FPDFText_LoadPage(page);
+        if (!text) return false;
+        const auto closeText = qScopeGuard([&] { FPDFText_ClosePage(text); });
+        QVector<char16_t> characters(FPDFText_CountChars(text) + 1);
+        const int length = FPDFText_GetText(text, 0, characters.size() - 1,
+            reinterpret_cast<unsigned short*>(characters.data()));
+        snapshot->text.append(QString::fromUtf16(characters.constData(), std::max(0, length - 1)));
+        QImage image(qRound(FPDF_GetPageWidth(page)), qRound(FPDF_GetPageHeight(page)), QImage::Format_RGB32);
+        if (image.isNull()) return false;
+        image.fill(Qt::white);
+        auto bitmap = FPDFBitmap_CreateEx(image.width(), image.height(), FPDFBitmap_BGRx,
+            image.bits(), image.bytesPerLine());
+        if (!bitmap) return false;
+        FPDF_RenderPageBitmap(bitmap, page, 0, 0, image.width(), image.height(), 0, FPDF_ANNOT);
+        FPDFBitmap_Destroy(bitmap);
+        snapshot->pages.append(image);
+    }
+    return !snapshot->pages.isEmpty();
+}
+
+qint64 changedRedactHistoryPixels(const RedactHistorySnapshot& before, const RedactHistorySnapshot& after)
+{
+    if (before.pages.size() != after.pages.size()) return -1;
+    qint64 changed = 0;
+    for (qsizetype i = 0; i < before.pages.size(); ++i) {
+        const auto& a = before.pages.at(i);
+        const auto& b = after.pages.at(i);
+        if (a.size() != b.size()) return -1;
+        for (int y = 0; y < a.height(); ++y) {
+            const auto* first = reinterpret_cast<const QRgb*>(a.constScanLine(y));
+            const auto* second = reinterpret_cast<const QRgb*>(b.constScanLine(y));
+            for (int x = 0; x < a.width(); ++x) changed += first[x] != second[x];
+        }
+    }
+    return changed;
+}
+
+QJsonObject verifyRedactedImagePixels(const QString& source, const QString& output,
+                                     int pageNumber, const QRectF& selection)
+{
+    QJsonObject result{{"verified", false}};
+    const auto fail = [&](const QString& error) {
+        result["error"] = error;
+        return result;
+    };
+    QMutexLocker lock(&PdfDocument::pdfiumGlobalMutex());
+    const auto beforeDoc = FPDF_LoadDocument(source.toUtf8().constData(), nullptr);
+    if (!beforeDoc) return fail(QStringLiteral("Cannot open source for image-pixel verification"));
+    const auto closeBefore = qScopeGuard([&] { FPDF_CloseDocument(beforeDoc); });
+    const auto afterDoc = FPDF_LoadDocument(output.toUtf8().constData(), nullptr);
+    if (!afterDoc) return fail(QStringLiteral("Cannot open output for image-pixel verification"));
+    const auto closeAfter = qScopeGuard([&] { FPDF_CloseDocument(afterDoc); });
+    const auto beforePage = FPDF_LoadPage(beforeDoc, pageNumber);
+    if (!beforePage) return fail(QStringLiteral("Cannot load the source image page"));
+    const auto closeBeforePage = qScopeGuard([&] { FPDF_ClosePage(beforePage); });
+    const auto afterPage = FPDF_LoadPage(afterDoc, pageNumber);
+    if (!afterPage) return fail(QStringLiteral("Cannot load the output image page"));
+    const auto closeAfterPage = qScopeGuard([&] { FPDF_ClosePage(afterPage); });
+    struct Image { QImage pixels; QTransform toPage; };
+    QVector<Image> before, after;
+    const auto collect = [&](auto&& self, FPDF_PAGEOBJECT object, const QTransform& parent,
+                             QVector<Image>& images, int depth) -> bool {
+        if (depth > 32) return false;
+        const int type = FPDFPageObj_GetType(object);
+        if (type != FPDF_PAGEOBJ_IMAGE && type != FPDF_PAGEOBJ_FORM) return true;
+        FS_MATRIX matrix{};
+        if (!FPDFPageObj_GetMatrix(object, &matrix)) return false;
+        const QTransform global = QTransform(matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f) * parent;
+        if (type == FPDF_PAGEOBJ_FORM) {
+            for (int i = 0; i < FPDFFormObj_CountObjects(object); ++i)
+                if (!self(self, FPDFFormObj_GetObject(object, i), global, images, depth + 1)) return false;
+            return true;
+        }
+        const auto bitmap = FPDFImageObj_GetBitmap(object);
+        if (!bitmap) return false;
+        const auto destroyBitmap = qScopeGuard([&] { FPDFBitmap_Destroy(bitmap); });
+        const int width = FPDFBitmap_GetWidth(bitmap), height = FPDFBitmap_GetHeight(bitmap);
+        const int format = FPDFBitmap_GetFormat(bitmap), stride = FPDFBitmap_GetStride(bitmap);
+        if (width <= 0 || height <= 0 || qint64(width) * height > 32LL * 1024 * 1024) return false;
+        const int channels = format == FPDFBitmap_Gray ? 1 : format == FPDFBitmap_BGR ? 3
+            : format == FPDFBitmap_BGRx || format == FPDFBitmap_BGRA ? 4 : 0;
+        const auto* data = static_cast<const uchar*>(FPDFBitmap_GetBuffer(bitmap));
+        if (!channels || !data) return false;
+        QImage pixels(width, height, QImage::Format_RGB32);
+        if (pixels.isNull()) return false;
+        for (int y = 0; y < height; ++y) {
+            auto* row = reinterpret_cast<QRgb*>(pixels.scanLine(y));
+            for (int x = 0; x < width; ++x) {
+                const auto* pixel = data + qint64(y) * stride + x * channels;
+                row[x] = qRgb(pixel[channels == 1 ? 0 : 2], pixel[channels == 1 ? 0 : 1], pixel[0]);
+            }
+        }
+        images.append({pixels, global});
+        return true;
+    };
+    const auto collectPage = [&](FPDF_PAGE page, QVector<Image>& images) {
+        for (int i = 0; i < FPDFPage_CountObjects(page); ++i)
+            if (!collect(collect, FPDFPage_GetObject(page, i), {}, images, 0)) return false;
+        return true;
+    };
+    if (!collectPage(beforePage, before) || !collectPage(afterPage, after))
+        return fail(QStringLiteral("Cannot decode all source/output image objects"));
+    result["sourceImageCount"] = before.size();
+    result["outputImageCount"] = after.size();
+    if (before.isEmpty() || before.size() != after.size())
+        return fail(QStringLiteral("Saved image object count differs from the source"));
+    qint64 selectedPixels = 0, sourceInkPixels = 0, scrubbedPixels = 0, outside = 0, remaining = 0;
+    for (qsizetype i = 0; i < before.size(); ++i) {
+        const auto& original = before.at(i);
+        const auto& saved = after.at(i);
+        if (original.pixels.size() != saved.pixels.size() || original.toPage != saved.toPage)
+            return fail(QStringLiteral("Saved image dimensions or placement differ from the source"));
+        const int width = original.pixels.width(), height = original.pixels.height();
+        for (int y = 0; y < height; ++y) {
+            const auto* first = reinterpret_cast<const QRgb*>(original.pixels.constScanLine(y));
+            const auto* second = reinterpret_cast<const QRgb*>(saved.pixels.constScanLine(y));
+            for (int x = 0; x < width; ++x) {
+                const QRectF cell(double(x) / width, 1.0 - double(y + 1) / height,
+                                  1.0 / width, 1.0 / height);
+                QPainterPath footprint;
+                footprint.addRect(cell);
+                const bool selected = original.toPage.map(footprint).intersects(selection);
+                if (!selected) { outside += first[x] != second[x]; continue; }
+                ++selectedPixels;
+                sourceInkPixels += qRed(first[x]) < 240 && qGreen(first[x]) < 240 && qBlue(first[x]) < 240;
+                scrubbedPixels += first[x] != second[x];
+                remaining += second[x] != qRgb(0, 0, 0);
+            }
+        }
+    }
+    result["selectedPixels"] = double(selectedPixels);
+    result["sourceInkPixels"] = double(sourceInkPixels);
+    result["scrubbedPixels"] = double(scrubbedPixels);
+    result["changedPixelsOutsideSelection"] = double(outside);
+    result["remainingNonBlackPixels"] = double(remaining);
+    result["verified"] = selectedPixels > 0 && sourceInkPixels > 0 && scrubbedPixels > 0
+        && remaining == 0 && outside == 0;
+    if (!result["verified"].toBool())
+        result["error"] = QStringLiteral("Saved image pixels must be scrubbed beneath the overlay and preserved elsewhere");
+    return result;
+}
+#endif
+
+QJsonObject verifyWithPdftotext(const QString& source, const QString& output,
+                              const QString& removedText, const QString& controlText,
+                              int page, const QRectF& selection, bool imageOnly = false)
+{
+    QString executable = qEnvironmentVariable("TR_PDFTOTEXT").trimmed();
+    if (executable.isEmpty())
+        executable = QStandardPaths::findExecutable(QStringLiteral("pdftotext"));
+#ifdef Q_OS_WIN
+    if (executable.isEmpty()) {
+        const QString gitTool = QStringLiteral("C:/Program Files/Git/mingw64/bin/pdftotext.exe");
+        if (QFileInfo::exists(gitTool)) executable = gitTool;
+    }
+#endif
+    QJsonObject result{{QStringLiteral("executable"), executable},
+                       {QStringLiteral("verified"), false}};
+    if (executable.isEmpty()) {
+        result[QStringLiteral("error")] = QStringLiteral("pdftotext was not found; set TR_PDFTOTEXT");
+        return result;
+    }
+    const auto extract = [&](const QString& path, const QString& label, QString& text,
+                             bool contentOrder = false) {
+        QProcess process;
+        process.start(executable, {QStringLiteral("-enc"), QStringLiteral("UTF-8"),
+                                  contentOrder ? QStringLiteral("-raw") : QStringLiteral("-layout"),
+                                  path, QStringLiteral("-")});
+        if (!process.waitForStarted(5000)) {
+            result[QStringLiteral("error")] = process.errorString();
+            return false;
+        }
+        if (!process.waitForFinished(30000)) {
+            process.kill();
+            process.waitForFinished(5000);
+            result[QStringLiteral("error")] = QStringLiteral("pdftotext timed out on %1").arg(label);
+            return false;
+        }
+        result[label + QStringLiteral("ExitCode")] = process.exitCode();
+        if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
+            result[QStringLiteral("error")] = QStringLiteral("pdftotext failed on %1: %2")
+                .arg(label, QString::fromUtf8(process.readAllStandardError()));
+            return false;
+        }
+        text = QString::fromUtf8(process.readAllStandardOutput()).simplified();
+        result[label + QStringLiteral("TextChars")] = text.size();
+        return true;
+    };
+#ifndef TORREADER_NO_PDFIUM
+    // Xpdf's pdftotext (bundled with Git for Windows) cannot open Unicode
+    // filenames and has no crop switches. Copy the selected source/output page
+    // to ASCII filenames, preserving its content, then change page boxes in
+    // separate vector-preserving copies to verify the selected area.
+    QTemporaryDir crops;
+    if (!crops.isValid()) {
+        result[QStringLiteral("error")] = QStringLiteral("Could not create temporary text-verification crops");
+        return result;
+    }
+    const auto writePage = [&](const QString& path, const QString& target, bool cropArea) {
+        QPDF input;
+        const QByteArray inputPath = path.toUtf8();
+        input.processFile(inputPath.constData());
+        auto pages = QPDFPageDocumentHelper(input).getAllPages();
+        if (page < 0 || page >= int(pages.size())) return false;
+        QPDF cropped;
+        cropped.emptyPDF();
+        QPDFPageDocumentHelper helper(cropped);
+        helper.addPage(pages.at(page), false);
+        if (cropArea) {
+            auto selectedPage = helper.getAllPages().front().getObjectHandle();
+            const auto box = QPDFObjectHandle::newFromRectangle(QPDFObjectHandle::Rectangle(
+                selection.left(), selection.top(), selection.right(), selection.bottom()));
+            selectedPage.replaceKey("/MediaBox", box);
+            selectedPage.replaceKey("/CropBox", box);
+        }
+        const QByteArray targetPath = target.toUtf8();
+        QPDFWriter writer(cropped, targetPath.constData());
+        writer.write();
+        return true;
+    };
+    const QString sourcePage = crops.filePath(QStringLiteral("source-page.pdf"));
+    const QString outputPage = crops.filePath(QStringLiteral("output-page.pdf"));
+    const QString sourceCrop = crops.filePath(QStringLiteral("before.pdf"));
+    const QString outputCrop = crops.filePath(QStringLiteral("after.pdf"));
+    try {
+        if (!writePage(source, sourcePage, false) || !writePage(output, outputPage, false)
+            || !writePage(source, sourceCrop, true) || !writePage(output, outputCrop, true)) {
+            result[QStringLiteral("error")] = QStringLiteral("The selected page is missing from the verification crop");
+            return result;
+        }
+    } catch (const std::exception& error) {
+        result[QStringLiteral("error")] = QStringLiteral("Could not crop the verification page: %1")
+            .arg(QString::fromUtf8(error.what()));
+        return result;
+    }
+    QString sourceText, outputText;
+    // Blueprint labels can overlap text from other columns in layout order.
+    // Read whole-page text in content order; keep the isolated crops in layout
+    // order so the selected source must still contain the exact query.
+    if (!extract(sourcePage, QStringLiteral("source"), sourceText, true)
+        || !extract(outputPage, QStringLiteral("output"), outputText, true)) return result;
+    const QString query = removedText.simplified();
+    const bool sourceContains = !query.isEmpty() && sourceText.contains(query);
+    const bool outputContains = !query.isEmpty() && outputText.contains(query);
+    const bool controlPreserved = controlText.isEmpty()
+        || (sourceText.contains(controlText.simplified()) && outputText.contains(controlText.simplified()));
+    result[QStringLiteral("sourceTextScope")] = QStringLiteral("selected-page");
+    result[QStringLiteral("sourceTextPage")] = page;
+    result[QStringLiteral("outputTextScope")] = QStringLiteral("selected-page");
+    result[QStringLiteral("outputTextPage")] = page;
+    result[QStringLiteral("pageTextOrder")] = QStringLiteral("content-stream");
+    result[QStringLiteral("controlQuery")] = controlText;
+    result[QStringLiteral("sourceContainsRemovedText")] = sourceContains;
+    result[QStringLiteral("outputContainsRemovedText")] = outputContains;
+    result[QStringLiteral("outputContainsControlText")] = controlPreserved;
+    QString regionSourceText, regionText;
+    if (!extract(sourceCrop, QStringLiteral("regionSource"), regionSourceText)
+        || !extract(outputCrop, QStringLiteral("region"), regionText)) return result;
+    const bool regionSourceContains = !query.isEmpty() && regionSourceText.contains(query);
+    result[QStringLiteral("regionSourceContainsRemovedText")] = regionSourceContains;
+    // The same text may legitimately remain outside the selected area.
+    // Its source crop must contain the query and its output crop must be empty.
+    result[QStringLiteral("verificationKind")] = imageOnly
+        ? QStringLiteral("image-region-no-text") : QStringLiteral("removed-text");
+    result[QStringLiteral("verified")] = controlPreserved && regionText.isEmpty()
+        && (imageOnly ? query.isEmpty() && regionSourceText.isEmpty()
+                      : sourceContains && regionSourceContains);
+#else
+    Q_UNUSED(page);
+    Q_UNUSED(selection);
+#endif
+    if (!result.value(QStringLiteral("verified")).toBool())
+        result[QStringLiteral("error")] = QStringLiteral("pdftotext must show an empty redacted region and preserve the control text");
+    return result;
+}
+
+QJsonObject verifyWithQpdf(const QString& path)
+{
+    QString executable = qEnvironmentVariable("TR_QPDF").trimmed();
+    if (executable.isEmpty())
+        executable = QStandardPaths::findExecutable(QStringLiteral("qpdf"));
+
+    QJsonObject result{{QStringLiteral("executable"), executable},
+                       {QStringLiteral("available"), !executable.isEmpty()},
+                       {QStringLiteral("verified"), false}};
+    if (executable.isEmpty()) {
+        result[QStringLiteral("error")] = QStringLiteral("qpdf was not found; set TR_QPDF");
+        return result;
+    }
+
+    QProcess process;
+    process.start(executable, {QStringLiteral("--check"), path});
+    if (!process.waitForStarted(10000)) {
+        result[QStringLiteral("error")] = process.errorString();
+        return result;
+    }
+    if (!process.waitForFinished(180000)) {
+        process.kill();
+        process.waitForFinished(5000);
+        result[QStringLiteral("error")] = QStringLiteral("qpdf --check timed out");
+        return result;
+    }
+
+    const QString standardOutput = QString::fromLocal8Bit(process.readAllStandardOutput()).trimmed();
+    const QString standardError = QString::fromLocal8Bit(process.readAllStandardError()).trimmed();
+    result[QStringLiteral("exitCode")] = process.exitCode();
+    result[QStringLiteral("normalExit")] = process.exitStatus() == QProcess::NormalExit;
+    result[QStringLiteral("standardOutput")] = standardOutput;
+    result[QStringLiteral("standardError")] = standardError;
+    result[QStringLiteral("verified")] = process.exitStatus() == QProcess::NormalExit
+        && process.exitCode() == 0;
+    if (!result.value(QStringLiteral("verified")).toBool())
+        result[QStringLiteral("error")] = standardError.isEmpty()
+            ? QStringLiteral("qpdf --check returned a nonzero exit status") : standardError;
+    return result;
+}
+
+QJsonObject verifyWithPdfJs(const QString& path, int pageNumber, const QString& query,
+                           const QString& control, bool queryExpected)
+{
+    const QString modulePath = qEnvironmentVariable("TR_PDFJS_MJS").trimmed();
+    QString node = qEnvironmentVariable("TR_NODE").trimmed();
+    if (node.isEmpty())
+        node = QStandardPaths::findExecutable(QStringLiteral("node"));
+
+    QJsonObject result{{QStringLiteral("available"), !modulePath.isEmpty()},
+                       {QStringLiteral("module"), modulePath},
+                       {QStringLiteral("node"), node},
+                       {QStringLiteral("verified"), false},
+                       {QStringLiteral("targetPage"), pageNumber + 1}};
+    if (modulePath.isEmpty()) {
+        result[QStringLiteral("error")] = QStringLiteral("pdf.js was not configured; set TR_PDFJS_MJS");
+        return result;
+    }
+    if (node.isEmpty()) {
+        result[QStringLiteral("error")] = QStringLiteral("Node.js was not found; set TR_NODE");
+        return result;
+    }
+
+    static const QString checker = QString::fromUtf8(R"JS(
+import { readFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
+const [file, query, control, rawPage] = process.argv.slice(1);
+const targetPage = Number(rawPage);
+const result = { pageCount: 0, targetPage, targetPageContainsQuery: false,
+  targetPageContainsControl: false, error: "" };
+try {
+  const pdfjs = await import(pathToFileURL(process.env.PDFJS_MJS).href);
+  const data = new Uint8Array(await readFile(file));
+  const doc = await pdfjs.getDocument({ data, verbosity: 0, isEvalSupported: false }).promise;
+  result.pageCount = doc.numPages;
+  for (let i = 1; i <= doc.numPages; i++) {
+    const page = await doc.getPage(i);
+    if (i === targetPage) {
+      const content = await page.getTextContent();
+      const text = content.items.map(item => typeof item.str === "string" ? item.str : "")
+        .join(" ").replace(/\s+/g, " ").trim();
+      result.targetPageContainsQuery = Boolean(query) && text.includes(query);
+      result.targetPageContainsControl = text.includes(control);
+    }
+  }
+  await doc.destroy();
+} catch (error) {
+  result.error = String(error && error.message ? error.message : error).slice(0, 300);
+}
+console.log(JSON.stringify(result));
+if (result.error || !Number.isInteger(result.pageCount) || result.pageCount < 1 ||
+    !Number.isInteger(targetPage) || targetPage < 1 || targetPage > result.pageCount)
+  process.exitCode = 1;
+)JS");
+
+    QProcess process;
+    QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+    environment.insert(QStringLiteral("PDFJS_MJS"), modulePath);
+    process.setProcessEnvironment(environment);
+    process.start(node, {QStringLiteral("--input-type=module"), QStringLiteral("-e"), checker,
+        path, query, control, QString::number(pageNumber + 1)});
+    if (!process.waitForStarted(10000)) {
+        result[QStringLiteral("error")] = process.errorString();
+        return result;
+    }
+    if (!process.waitForFinished(180000)) {
+        process.kill();
+        process.waitForFinished(5000);
+        result[QStringLiteral("error")] = QStringLiteral("pdf.js verification timed out");
+        return result;
+    }
+
+    const QString standardOutput = QString::fromLocal8Bit(process.readAllStandardOutput()).trimmed();
+    const QString standardError = QString::fromLocal8Bit(process.readAllStandardError()).trimmed();
+    result[QStringLiteral("exitCode")] = process.exitCode();
+    result[QStringLiteral("normalExit")] = process.exitStatus() == QProcess::NormalExit;
+    result[QStringLiteral("standardOutput")] = standardOutput;
+    result[QStringLiteral("standardError")] = standardError;
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(standardOutput.toUtf8(), &parseError);
+    if (parseError.error == QJsonParseError::NoError && document.isObject()) {
+        const QJsonObject parsed = document.object();
+        result[QStringLiteral("pageCount")] = parsed.value(QStringLiteral("pageCount"));
+        result[QStringLiteral("targetPageContainsQuery")] = parsed.value(QStringLiteral("targetPageContainsQuery"));
+        result[QStringLiteral("targetPageContainsControl")] = parsed.value(QStringLiteral("targetPageContainsControl"));
+        result[QStringLiteral("readerError")] = parsed.value(QStringLiteral("error"));
+    }
+    const bool contentMatches = result.value(QStringLiteral("targetPageContainsQuery")).toBool()
+            == queryExpected
+        && result.value(QStringLiteral("targetPageContainsControl")).toBool();
+    result[QStringLiteral("contentMatches")] = contentMatches;
+    result[QStringLiteral("verified")] = process.exitStatus() == QProcess::NormalExit
+        && process.exitCode() == 0
+        && parseError.error == QJsonParseError::NoError && document.isObject()
+        && result.value(QStringLiteral("pageCount")).toInt() > 0
+        && contentMatches
+        && result.value(QStringLiteral("readerError")).toString().isEmpty();
+    if (!result.value(QStringLiteral("verified")).toBool()) {
+        const QString readerError = result.value(QStringLiteral("readerError")).toString();
+        result[QStringLiteral("error")] = !readerError.isEmpty() ? readerError
+            : !standardError.isEmpty() ? standardError
+            : parseError.error != QJsonParseError::NoError ? parseError.errorString()
+            : QStringLiteral("pdf.js failed to verify page count or text content");
+    }
+    return result;
+}
+
+QJsonObject verifyWithPdfJsRender(const QString& source, const QString& output, int pageNumber,
+                                  const QString& query, const QString& control,
+                                  const QRectF& selection, bool queryExpected, bool imageOnly = false)
+{
+    const QString canvasModule = qEnvironmentVariable("TR_PDFJS_CANVAS_MJS").trimmed();
+    QString node = qEnvironmentVariable("TR_NODE").trimmed();
+    if (node.isEmpty()) node = QStandardPaths::findExecutable(QStringLiteral("node"));
+    QJsonObject result{{QStringLiteral("available"), !canvasModule.isEmpty()},
+                       {QStringLiteral("canvasModule"), canvasModule},
+                       {QStringLiteral("node"), node},
+                       {QStringLiteral("verified"), false}};
+    if (canvasModule.isEmpty()) {
+        result[QStringLiteral("error")] = QStringLiteral("PDF.js canvas renderer was not configured");
+        return result;
+    }
+    const QString pdfJsModule = qEnvironmentVariable("TR_PDFJS_MJS").trimmed();
+    if (pdfJsModule.isEmpty() || node.isEmpty()) {
+        result[QStringLiteral("error")] = QStringLiteral("PDF.js module and Node.js are required for render comparison");
+        return result;
+    }
+
+    static const QString checker = QString::fromUtf8(R"JS(
+import { readFile } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+const [sourcePath, outputPath, query, control, rawPage, rawSelection, rawQueryExpected, rawImageOnly] = process.argv.slice(1);
+const pageNumber = Number(rawPage);
+const selection = JSON.parse(rawSelection);
+const queryExpected = rawQueryExpected === "true";
+const imageOnly = rawImageOnly === "true";
+const result = { sourcePageCount: 0, outputPageCount: 0, pageWidth: 0, pageHeight: 0,
+  sourceQueryVisible: false, queryMatches: false, controlTextVisible: false,
+  sourceInkPixelsInSelection: 0,
+  comparedPages: 0, changedPixelsOnOtherPages: 0,
+  controlRegionChangedPixels: -1, changedPixels: 0, changedPixelsInsideSelection: 0,
+  changedPixelsOutsideSelection: -1, blackFractionInSelection: 0, blackRegionVerified: false,
+  error: "" };
+let sourceDocument, outputDocument;
+async function loadDocument(pdfjs, path, standardFontDataUrl) {
+  const data = new Uint8Array(await readFile(path));
+  return await pdfjs.getDocument({ data, verbosity: 0, isEvalSupported: false,
+    standardFontDataUrl }).promise;
+}
+async function renderPage(document, canvasModule, number) {
+  const page = await document.getPage(number);
+  const viewport = page.getViewport({ scale: 1 });
+  const canvas = canvasModule.createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
+  const context = canvas.getContext("2d");
+  await page.render({ canvasContext: context, viewport, background: "rgb(255,255,255)" }).promise;
+  const image = context.getImageData(0, 0, canvas.width, canvas.height).data;
+  const textContent = await page.getTextContent();
+  const text = textContent.items.map(item => typeof item.str === "string" ? item.str : "").join(" ");
+  const pageCount = document.numPages;
+  page.cleanup();
+  return { image, width: canvas.width, height: canvas.height, viewport,
+    items: textContent.items, text, pageCount };
+}
+function clippedRect(x1, y1, x2, y2, width, height, margin = 0) {
+  return { left: Math.max(0, Math.floor(Math.min(x1, x2)) - margin),
+    top: Math.max(0, Math.floor(Math.min(y1, y2)) - margin),
+    right: Math.min(width, Math.ceil(Math.max(x1, x2)) + margin),
+    bottom: Math.min(height, Math.ceil(Math.max(y1, y2)) + margin) };
+}
+function textRects(items, viewport, width, height, text) {
+  return items.filter(item => typeof item.str === "string" && item.str.includes(text)).map(item => {
+    const r = viewport.convertToViewportRectangle([item.transform[4], item.transform[5],
+      item.transform[4] + item.width, item.transform[5] + item.height]);
+    return clippedRect(r[0], r[1], r[2], r[3], width, height, 1);
+  });
+}
+function countDark(image, width, rect) {
+  let count = 0;
+  for (let y = rect.top; y < rect.bottom; y++) for (let x = rect.left; x < rect.right; x++) {
+    const offset = (y * width + x) * 4;
+    if (image[offset] < 240 && image[offset + 1] < 240 && image[offset + 2] < 240) count++;
+  }
+  return count;
+}
+try {
+  const pdfjs = await import(pathToFileURL(process.env.PDFJS_MJS).href);
+  const canvasModule = await import(pathToFileURL(process.env.PDFJS_CANVAS_MJS).href);
+  globalThis.DOMMatrix = canvasModule.DOMMatrix;
+  globalThis.ImageData = canvasModule.ImageData;
+  globalThis.Path2D = canvasModule.Path2D;
+  const standardFontDataUrl = (process.env.PDFJS_STANDARD_FONTS ||
+    resolve(dirname(process.env.PDFJS_MJS), "../../standard_fonts"))
+    .replaceAll("\\", "/").replace(/\/?$/, "/");
+  [sourceDocument, outputDocument] = await Promise.all([
+    loadDocument(pdfjs, sourcePath, standardFontDataUrl),
+    loadDocument(pdfjs, outputPath, standardFontDataUrl)
+  ]);
+  const [before, after] = await Promise.all([
+    renderPage(sourceDocument, canvasModule, pageNumber),
+    renderPage(outputDocument, canvasModule, pageNumber)
+  ]);
+  result.comparedPages = 1;
+  result.sourcePageCount = before.pageCount;
+  result.outputPageCount = after.pageCount;
+  result.pageWidth = before.width;
+  result.pageHeight = before.height;
+  if (before.width !== after.width || before.height !== after.height) throw new Error("Rendered page dimensions differ");
+  const selectionCorners = before.viewport.convertToViewportRectangle([selection[0], selection[1],
+    selection[0] + selection[2], selection[1] + selection[3]]);
+  const selected = clippedRect(selectionCorners[0], selectionCorners[1], selectionCorners[2],
+    selectionCorners[3], before.width, before.height);
+  const selectedInterior = { left: Math.min(selected.right, selected.left + 2),
+    top: Math.min(selected.bottom, selected.top + 2), right: Math.max(selected.left, selected.right - 2),
+    bottom: Math.max(selected.top, selected.bottom - 2) };
+  const expectedChange = selected;
+  result.sourceInkPixelsInSelection = countDark(before.image, before.width, selectedInterior);
+  const sourceQueryRects = query ? textRects(before.items, before.viewport, before.width, before.height, query) : [];
+  result.sourceQueryVisible = sourceQueryRects.some(rect => countDark(before.image, before.width, {
+    left: Math.max(rect.left, selected.left), top: Math.max(rect.top, selected.top),
+    right: Math.min(rect.right, selected.right), bottom: Math.min(rect.bottom, selected.bottom)
+  }) > 0);
+  result.queryMatches = (Boolean(query) && after.text.includes(query)) === queryExpected;
+  const sourceControlRects = control ? textRects(before.items, before.viewport, before.width, before.height, control) : [];
+  const outputControlRects = control ? textRects(after.items, after.viewport, after.width, after.height, control) : [];
+  let controlRegionChangedPixels = 0;
+  for (const rect of sourceControlRects) {
+    for (let y = rect.top; y < rect.bottom; y++) for (let x = rect.left; x < rect.right; x++) {
+      const offset = (y * before.width + x) * 4;
+      if (Math.max(Math.abs(before.image[offset] - after.image[offset]),
+          Math.abs(before.image[offset + 1] - after.image[offset + 1]),
+          Math.abs(before.image[offset + 2] - after.image[offset + 2])) > 8) controlRegionChangedPixels++;
+    }
+  }
+  result.controlRegionChangedPixels = control ? controlRegionChangedPixels : 0;
+  result.controlTextVisible = !control || (before.text.includes(control) && after.text.includes(control)
+    && sourceControlRects.some(rect => countDark(before.image, before.width, rect) > 0)
+    && outputControlRects.some(rect => countDark(after.image, after.width, rect) > 0)
+    && controlRegionChangedPixels === 0);
+  let changedPixels = 0, changedPixelsInsideSelection = 0, changedPixelsOutsideSelection = 0;
+  let black = 0, selectedPixels = 0;
+  for (let y = 0; y < before.height; y++) for (let x = 0; x < before.width; x++) {
+    const offset = (y * before.width + x) * 4;
+    const changed = Math.max(Math.abs(before.image[offset] - after.image[offset]),
+      Math.abs(before.image[offset + 1] - after.image[offset + 1]),
+      Math.abs(before.image[offset + 2] - after.image[offset + 2])) > 8;
+    const inside = x >= selected.left && x < selected.right && y >= selected.top && y < selected.bottom;
+    if (x >= selectedInterior.left && x < selectedInterior.right
+        && y >= selectedInterior.top && y < selectedInterior.bottom) {
+      selectedPixels++;
+      if (after.image[offset] < 25 && after.image[offset + 1] < 25 && after.image[offset + 2] < 25) black++;
+    }
+    if (changed) {
+      changedPixels++;
+      if (inside) changedPixelsInsideSelection++;
+      if (x < expectedChange.left || x >= expectedChange.right
+          || y < expectedChange.top || y >= expectedChange.bottom) changedPixelsOutsideSelection++;
+    }
+  }
+  result.changedPixels = changedPixels;
+  result.changedPixelsInsideSelection = changedPixelsInsideSelection;
+  result.changedPixelsOutsideSelection = changedPixelsOutsideSelection;
+  result.blackFractionInSelection = selectedPixels ? black / selectedPixels : 0;
+  result.blackRegionVerified = selectedPixels > 0 && result.blackFractionInSelection >= 0.95;
+  if (imageOnly && before.pageCount === after.pageCount) {
+    for (let number = 1; number <= before.pageCount; ++number) {
+      if (number === pageNumber) continue;
+      const [original, saved] = await Promise.all([
+        renderPage(sourceDocument, canvasModule, number),
+        renderPage(outputDocument, canvasModule, number)
+      ]);
+      if (original.width !== saved.width || original.height !== saved.height)
+        throw new Error(`Page ${number} dimensions changed`);
+      for (let offset = 0; offset < original.image.length; offset += 4) {
+        if (original.image[offset] !== saved.image[offset] || original.image[offset + 1] !== saved.image[offset + 1]
+            || original.image[offset + 2] !== saved.image[offset + 2]) result.changedPixelsOnOtherPages++;
+      }
+      result.comparedPages++;
+    }
+  }
+  const visibleSource = imageOnly ? result.sourceInkPixelsInSelection > 0 && changedPixelsInsideSelection > 0
+    : result.sourceQueryVisible;
+  result.verified = before.pageCount === after.pageCount && visibleSource
+    && result.queryMatches && result.blackRegionVerified && changedPixelsOutsideSelection === 0
+    && result.controlTextVisible && result.changedPixelsOnOtherPages === 0;
+  if (!result.verified) result.error = "PDF.js render comparison found missing source ink, a non-black selection, or changes outside the selected region/on other pages";
+} catch (error) {
+  result.error = String(error && error.message ? error.message : error).slice(0, 500);
+  process.exitCode = 1;
+} finally {
+  await sourceDocument?.destroy();
+  await outputDocument?.destroy();
+}
+console.log(JSON.stringify(result));
+)JS");
+
+    QProcess process;
+    QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+    environment.insert(QStringLiteral("PDFJS_MJS"), pdfJsModule);
+    environment.insert(QStringLiteral("PDFJS_CANVAS_MJS"), canvasModule);
+    environment.insert(QStringLiteral("PDFJS_STANDARD_FONTS"),
+        qEnvironmentVariable("TR_PDFJS_STANDARD_FONTS").trimmed());
+    process.setProcessEnvironment(environment);
+    const QByteArray selectionJson = QJsonDocument(QJsonArray{selection.x(), selection.y(),
+        selection.width(), selection.height()}).toJson(QJsonDocument::Compact);
+    process.start(node, {QStringLiteral("--input-type=module"), QStringLiteral("-e"), checker,
+        source, output, query, control, QString::number(pageNumber + 1),
+        QString::fromUtf8(selectionJson), queryExpected ? QStringLiteral("true") : QStringLiteral("false"),
+        imageOnly ? QStringLiteral("true") : QStringLiteral("false")});
+    if (!process.waitForStarted(10000)) {
+        result[QStringLiteral("error")] = process.errorString();
+        return result;
+    }
+    if (!process.waitForFinished(180000)) {
+        process.kill();
+        process.waitForFinished(5000);
+        result[QStringLiteral("error")] = QStringLiteral("PDF.js render comparison timed out");
+        return result;
+    }
+    const QString standardOutput = QString::fromLocal8Bit(process.readAllStandardOutput()).trimmed();
+    const QString standardError = QString::fromLocal8Bit(process.readAllStandardError()).trimmed();
+    result[QStringLiteral("exitCode")] = process.exitCode();
+    result[QStringLiteral("normalExit")] = process.exitStatus() == QProcess::NormalExit;
+    result[QStringLiteral("standardOutput")] = standardOutput;
+    result[QStringLiteral("standardError")] = standardError;
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(standardOutput.toUtf8(), &parseError);
+    if (parseError.error == QJsonParseError::NoError && document.isObject()) {
+        const QJsonObject parsed = document.object();
+        for (const QString& key : {QStringLiteral("sourcePageCount"), QStringLiteral("outputPageCount"),
+                 QStringLiteral("pageWidth"), QStringLiteral("pageHeight"),
+                 QStringLiteral("sourceQueryVisible"), QStringLiteral("queryMatches"),
+                 QStringLiteral("sourceInkPixelsInSelection"),
+                 QStringLiteral("comparedPages"), QStringLiteral("changedPixelsOnOtherPages"),
+                 QStringLiteral("controlTextVisible"), QStringLiteral("controlRegionChangedPixels"),
+                 QStringLiteral("changedPixels"), QStringLiteral("changedPixelsInsideSelection"),
+                 QStringLiteral("changedPixelsOutsideSelection"), QStringLiteral("blackFractionInSelection"),
+                 QStringLiteral("blackRegionVerified"), QStringLiteral("error")})
+            if (parsed.contains(key)) result[key] = parsed.value(key);
+    }
+    result[QStringLiteral("verified")] = process.exitStatus() == QProcess::NormalExit
+        && process.exitCode() == 0 && parseError.error == QJsonParseError::NoError
+        && document.isObject() && document.object().value(QStringLiteral("verified")).toBool();
+    if (!result.value(QStringLiteral("verified")).toBool() && result.value(QStringLiteral("error")).toString().isEmpty())
+        result[QStringLiteral("error")] = !standardError.isEmpty() ? standardError
+            : parseError.error != QJsonParseError::NoError ? parseError.errorString()
+            : QStringLiteral("PDF.js render comparison failed");
+    return result;
 }
 
 QString classNameOf(QWidget* w)
@@ -1375,7 +2081,8 @@ bool requested(const QStringList& args)
         || args.contains(QStringLiteral("--edit-drawing-demo"))
         || args.contains(QStringLiteral("--edit-fix-evidence"))
         || args.contains(QStringLiteral("--edit-ui-evidence"))
-        || args.contains(QStringLiteral("--edit-beta-evidence"));
+        || args.contains(QStringLiteral("--edit-beta-evidence"))
+        || args.contains(QStringLiteral("--redact-ui-evidence"));
 }
 
 int run(QApplication& app)
@@ -1392,9 +2099,10 @@ int run(QApplication& app)
         const bool editE18=args.contains(QStringLiteral("--edit-e18")) || drawingDemo || editFix;
         const bool editUi=args.contains(QStringLiteral("--edit-ui-evidence"));
         const bool editBeta=args.contains(QStringLiteral("--edit-beta-evidence"));
+        const bool redactUi=args.contains(QStringLiteral("--redact-ui-evidence"));
         const bool editWorkflow=argValue(args,QStringLiteral("--run"))==QStringLiteral("edit.workflow");
-        if(editBeta)QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
-        const bool isolatedEdit=editE18 || editUi || editWorkflow;
+        if(editBeta || redactUi)QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+        const bool isolatedEdit=editE18 || editUi || editWorkflow || redactUi;
         std::unique_ptr<QTemporaryDir> evidenceSettings;
         if(isolatedEdit){
             // Keep the recording's view/recent-file preferences out of the
@@ -1595,11 +2303,795 @@ int run(QApplication& app)
             result["eulaVerified"]=eulaOk;result["eulas"]=eulas;about.hide();
             if(!eulaOk && error.isEmpty())error=QStringLiteral("About Licenses must open both packaged EULA languages unchanged");
             result["ok"]=edited && aboutOk && eulaOk && QCoreApplication::applicationVersion()==QStringLiteral("2.6.0-edit-beta")
-                && QCoreApplication::applicationName()==QStringLiteral("TorReader PDF Edit Beta");
+                && QCoreApplication::applicationName()==QStringLiteral("TorReader Edit PDF Pro");
 #else
             error=QStringLiteral("This verification requires the offline Edit beta build");
 #endif
             result["error"]=error;emitJson(result,outPath);return result["ok"].toBool()?0:3;
+        }
+
+        if (redactUi) {
+            QJsonObject result{{QStringLiteral("ok"), false},
+                               {QStringLiteral("physicalInputUsed"), false},
+                               {QStringLiteral("automationTimeoutMs"), editTimeoutMs},
+                               {QStringLiteral("inputMethod"),
+                                QStringLiteral("Qt widget mouse events; offscreen window")}};
+            const QDir directory(argValue(args, QStringLiteral("--redact-ui-evidence")));
+            const QString source = openPath;
+            const QString output = directory.filePath(QStringLiteral("redact-ui-output.pdf"));
+            const bool checkSourceSave = args.contains(QStringLiteral("--redact-ui-check-source-save"));
+            const bool checkSession = args.contains(QStringLiteral("--redact-ui-check-session"));
+            const bool checkSignature = args.contains(QStringLiteral("--redact-ui-check-signature"));
+            const bool checkDelayedClose = args.contains(QStringLiteral("--redact-ui-check-delayed-close"));
+            const QString randomSeedArgument = argValue(args, QStringLiteral("--redact-ui-random-seed"));
+            const QString beforePng = directory.filePath(QStringLiteral("redact-ui-before.png"));
+            const QString selectedPng = directory.filePath(QStringLiteral("redact-ui-selected-canvas.png"));
+            const QString afterPng = directory.filePath(QStringLiteral("redact-ui-after.png"));
+            const bool outputExistedBefore = QFileInfo::exists(output);
+            const auto hashFile = [](const QString& path) {
+                QFile file(path);
+                if (!file.open(QIODevice::ReadOnly)) return QByteArray();
+                QCryptographicHash hash(QCryptographicHash::Sha256);
+                if (!hash.addData(&file)) return QByteArray();
+                return hash.result().toHex();
+            };
+            const auto removeOutput = [&] {
+                if (outputExistedBefore) return false;
+                if (!QFileInfo::exists(output)) return true;
+                QElapsedTimer closeTimer;
+                closeTimer.start();
+                // MainWindow starts asynchronous document teardown. Its
+                // completion must release the output's Windows memory mapping
+                // before verification can remove the temporary PDF.
+                for (auto* tabs : w->findChildren<QTabWidget*>()) {
+                    if (!tabs->tabsClosable()) continue;
+                    if (auto* tab = w->currentTabForProbe()) {
+                        const int index = tabs->indexOf(tab->view);
+                        if (index >= 0 && QFileInfo(tab->originalPath).absoluteFilePath()
+                                == QFileInfo(output).absoluteFilePath()) {
+                            if (checkDelayedClose) {
+                                // Hold an ordinary tab background job beyond the
+                                // old three-second file-removal retry window.
+                                tab->addBgWait(QtConcurrent::run([] { QThread::msleep(4000); }));
+                                result[QStringLiteral("outputCloseDelayMs")] = 4000;
+                            }
+                            QMetaObject::invokeMethod(w, "onTabClose", Qt::DirectConnection,
+                                                      Q_ARG(int, index));
+                            break;
+                        }
+                    }
+                }
+                while (closeTimer.elapsed() < 10000) {
+                    spin(25);
+                    if (w->probeCloseJobs() != 0) continue;
+                    if (!QFileInfo::exists(output) || QFile::remove(output)) break;
+                }
+                result[QStringLiteral("outputCloseWaitMs")] = double(closeTimer.elapsed());
+                result[QStringLiteral("outputCloseJobsPending")] = w->probeCloseJobs();
+                if (QFileInfo::exists(output) || w->probeCloseJobs() != 0) {
+                    result[QStringLiteral("outputRemovalOpenDocuments")] = w->probeOpenDocCount();
+                    result[QStringLiteral("outputRemovalCloseJobsPending")] = w->probeCloseJobs();
+                }
+                return w->probeCloseJobs() == 0 && !QFileInfo::exists(output);
+            };
+            const auto fail = [&](const QString& message) {
+                result[QStringLiteral("error")] = message;
+                result[QStringLiteral("outputRemovedAfterFailure")] = outputExistedBefore
+                    ? QFileInfo::exists(output)
+                    : removeOutput();
+                emitJson(result, outPath);
+                return 3;
+            };
+
+            if (!directory.exists() || source.isEmpty() || !QFileInfo::exists(source))
+                return fail(QStringLiteral("Redact UI evidence requires an existing --open PDF and evidence directory"));
+            if (QFileInfo::exists(output) || QFileInfo::exists(beforePng)
+                || QFileInfo::exists(selectedPng) || QFileInfo::exists(afterPng))
+                return fail(QStringLiteral("Refusing to overwrite existing Redact UI evidence"));
+
+            QString redactError;
+            const QString query = argValue(args, QStringLiteral("--redact-ui-query"));
+            const bool imageOnly = hasArg(args, QStringLiteral("--redact-ui-rect"));
+            const QString selectionQuery = imageOnly ? QString() : query.isEmpty()
+                ? QStringLiteral("Generated vector-grid 0") : query;
+            result[QStringLiteral("selectionQuery")] = selectionQuery;
+            result[QStringLiteral("selectionKind")] = imageOnly
+                ? QStringLiteral("image-region") : QStringLiteral("text-query");
+            pdfredact::Hit hit;
+            if (imageOnly) {
+                bool pageValid = false;
+                const int page = argValue(args, QStringLiteral("--redact-ui-page")).toInt(&pageValid);
+                const auto rectangle = QJsonDocument::fromJson(
+                    argValue(args, QStringLiteral("--redact-ui-rect")).toUtf8()).array();
+                if (!pageValid || page < 1 || rectangle.size() != 4 || !query.isEmpty() || checkSession)
+                    return fail(QStringLiteral("Image-region verification requires --redact-ui-page and --redact-ui-rect [x,y,width,height], without text/session queries"));
+                for (const auto& value : rectangle)
+                    if (!value.isDouble() || !std::isfinite(value.toDouble()))
+                        return fail(QStringLiteral("The image-region rectangle must contain four finite numbers"));
+                hit.page = page - 1;
+                hit.rectPt = QRectF(rectangle.at(0).toDouble(), rectangle.at(1).toDouble(),
+                                    rectangle.at(2).toDouble(), rectangle.at(3).toDouble());
+                if (hit.rectPt.isEmpty()) return fail(QStringLiteral("The image-region rectangle must have positive dimensions"));
+            } else {
+                const QVector<pdfredact::Hit> hits =
+                    pdfredact::findText(source, selectionQuery, false, &redactError, 1);
+                if (hits.isEmpty())
+                    return fail(QStringLiteral("Could not locate selectable text in the requested PDF: %1")
+                                    .arg(redactError));
+                hit = hits.first();
+            }
+            const QImage rendered = pdfcmp::renderPage(source, hit.page, 110);
+            if (rendered.isNull()) return fail(QStringLiteral("Could not render the selected PDF page"));
+            const auto geometry = redactui::pageGeometry(source, hit.page);
+            if (!geometry.isValid()) return fail(QStringLiteral("Could not read the selected page geometry"));
+
+            // RedactDialog renders at 110 DPI, then scales pages wider than 900 px.
+            // Derive the canvas rectangle using the effective page transform.
+            QImage unmarkedCanvas = rendered.width() > 900
+                ? rendered.scaledToWidth(900, Qt::SmoothTransformation) : rendered;
+            const QRectF selection = imageOnly ? hit.rectPt
+                : hit.rectPt.adjusted(-2.0, -2.0, 2.0, 2.0).normalized();
+            const QRect drag = redactui::pageRectToCanvas(selection, unmarkedCanvas.size(), geometry)
+                .toAlignedRect().intersected(unmarkedCanvas.rect());
+            if (drag.width() < 5 || drag.height() < 5)
+                return fail(QStringLiteral("Fixture text mapped to an unusable canvas rectangle"));
+            // The dialog stores the integer mouse rectangle converted back to
+            // page points. Compare against those exact bounds after rounding.
+            const QRectF appliedSelection = redactui::canvasRectToPage(drag, unmarkedCanvas.size(), geometry);
+
+            const int sourceChars = pdfredact::textCharsIn(source, hit.page, selection, &redactError);
+            if (imageOnly ? sourceChars != 0 : sourceChars <= 0)
+                return fail(QStringLiteral("The source region does not match the requested image/text verification: %1")
+                                .arg(redactError));
+            result[QStringLiteral("source")] = source;
+            result[QStringLiteral("sourceSha256Before")] = QString::fromLatin1(hashFile(source));
+            result[QStringLiteral("sourceCharsInSelection")] = sourceChars;
+            result[QStringLiteral("page")] = hit.page;
+            result[QStringLiteral("selectionPt")] = QJsonArray{selection.left(), selection.top(),
+                                                                  selection.width(), selection.height()};
+            result[QStringLiteral("appliedSelectionPt")] = QJsonArray{appliedSelection.x(), appliedSelection.y(),
+                appliedSelection.width(), appliedSelection.height()};
+            result[QStringLiteral("canvasRectPx")] =
+                QJsonArray{drag.x(), drag.y(), drag.width(), drag.height()};
+
+            w->probeSetFastMode(true);
+            w->openFile(source);
+            QElapsedTimer openTimer;
+            openTimer.start();
+            while (w->probePageCount() < 1 && openTimer.elapsed() < 30000) spin(25);
+            if (w->probePageCount() < 1) return fail(QStringLiteral("Could not open the source in MainWindow"));
+            w->probeSetPage(hit.page);
+            QTimer signaturePrompt;
+            QElapsedTimer signatureHeld;
+            QSet<QMessageBox*> signatureWarnings;
+            int signatureVisibleMax = 0;
+            bool checkingReopenedSignature = false;
+            if (checkSignature) {
+                QObject::connect(&signaturePrompt, &QTimer::timeout, &signaturePrompt, [&] {
+                    int visible = 0;
+                    QMessageBox* pending = nullptr;
+                    for (auto* widget : QApplication::topLevelWidgets())
+                        if (auto* box = qobject_cast<QMessageBox*>(widget); box && box->isVisible()
+                            && box->windowTitle() == QStringLiteral("Signed PDF")) {
+                            signatureWarnings.insert(box);
+                            ++visible;
+                            pending = box;
+                        }
+                    signatureVisibleMax = qMax(signatureVisibleMax, visible);
+                    if (!visible) return;
+                    if (!signatureHeld.isValid()) signatureHeld.start();
+                    if (signatureHeld.elapsed() < 600) return;
+                    result[checkingReopenedSignature ? QStringLiteral("reopenedSignatureWarningHeldMs")
+                                                      : QStringLiteral("signatureWarningHeldMs")] = signatureHeld.elapsed();
+                    if (auto* ok = pending->button(QMessageBox::Ok)) ok->click();
+                });
+                signaturePrompt.start(10);
+            }
+            auto* editButton = w->findChild<QAbstractButton*>(QStringLiteral("contentEditEntryButton"));
+            while (editButton && !editButton->isEnabled() && openTimer.elapsed() < 30000) spin(25);
+            if (!editButton || !editButton->isEnabled() || !editButton->isVisible())
+                return fail(QStringLiteral("The Edit PDF Pro button is unavailable"));
+            if (!w->property("contentEditActive").toBool()) editButton->click();
+            while (!w->property("contentEditActive").toBool() && openTimer.elapsed() < 30000) spin(25);
+            result[QStringLiteral("editModeEnabled")] = w->property("contentEditActive").toBool();
+            if (!result.value(QStringLiteral("editModeEnabled")).toBool())
+                return fail(QStringLiteral("The Edit PDF Pro button did not enable editing"));
+            const auto runEditSteps = [&](const QJsonArray& steps, QJsonArray* completed, QString* error) {
+                QLibrary module(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("tr_edit_module")));
+                module.setLoadHints(QLibrary::ResolveAllSymbolsHint | QLibrary::PreventUnloadHint);
+                using RunWorkflow = bool (*)(QObject*, const QJsonArray*, int, QJsonArray*, QString*);
+                const auto run = reinterpret_cast<RunWorkflow>(module.resolve("tr_edit_run_workflow"));
+                auto* controller = w->findChild<QObject*>(QStringLiteral("contentEditController"));
+                if (!run || !controller) {
+                    *error = QStringLiteral("Edit PDF Pro session workflow is unavailable");
+                    return false;
+                }
+                return run(controller, &steps, editTimeoutMs, completed, error);
+            };
+            const QString updatedControl = argValue(args, QStringLiteral("--redact-ui-control-query"))
+                + QStringLiteral(" UPDATED");
+            if (checkSession) {
+                const auto controls = pdfredact::findText(source,
+                    argValue(args, QStringLiteral("--redact-ui-control-query")), false, &redactError, 1);
+                if (controls.isEmpty() || controls.first().page != hit.page)
+                    return fail(QStringLiteral("Session regression requires control text on the selected page"));
+                const QPointF point = controls.first().rectPt.center();
+                QJsonArray completed;
+                const QJsonArray steps{
+                    QJsonObject{{"op", "selectTextAt"}, {"pointPdf", QJsonArray{point.x(), point.y()}}},
+                    QJsonObject{{"op", "replaceSelectedText"}, {"text", updatedControl}}};
+                if (!runEditSteps(steps, &completed, &redactError)) return fail(redactError);
+                result[QStringLiteral("sessionDirtyBeforeRedact")] = w->property("contentEditDirty").toBool();
+                result[QStringLiteral("sessionSourceUnchangedBeforeSave")] = hashFile(source)
+                    == result.value(QStringLiteral("sourceSha256Before")).toString().toLatin1();
+            }
+            auto* redactAction = w->findChild<QAction*>(QStringLiteral("cmd.tool.redact.area"));
+            if (!redactAction || !redactAction->isEnabled())
+                return fail(QStringLiteral("The Redact menu action is unavailable"));
+
+            QTimer automate;
+            int stage = 0;
+            int resetStep = 0;
+            bool sourceSaveAttempted = false;
+            bool sourceSaveRejected = false;
+            QString automationError;
+            QElapsedTimer automationTimer;
+            automationTimer.start();
+            QObject::connect(&automate, &QTimer::timeout, &automate, [&] {
+                if (automationTimer.elapsed() > editTimeoutMs) {
+                    automationError = QStringLiteral("Redact UI automation timed out at stage %1").arg(stage);
+                    if (auto* timedModal = QApplication::activeModalWidget()) timedModal->close();
+                    if (auto* timedDialog = w->findChild<QDialog*>(QStringLiteral("redactDialog")))
+                        timedDialog->reject();
+                    return;
+                }
+                QWidget* modal = QApplication::activeModalWidget();
+                if (!modal) {
+                    for (QWidget* top : QApplication::topLevelWidgets()) {
+                        if (top && top->isVisible() && top->windowModality() != Qt::NonModal) {
+                            modal = top;
+                            break;
+                        }
+                    }
+                }
+                if (auto* message = qobject_cast<QMessageBox*>(modal)) {
+                    if (checkSignature && message->windowTitle() == QStringLiteral("Signed PDF")) return;
+                    if (message->windowTitle() == QStringLiteral("Apply redaction")) {
+                        result[QStringLiteral("applyConfirmed")] = true;
+                        if (auto* yes = message->button(QMessageBox::Yes)) yes->click();
+                        else message->accept();
+                    } else if (checkSourceSave && sourceSaveAttempted && !sourceSaveRejected
+                               && qobject_cast<QFileDialog*>(message->parentWidget())
+                               && message->button(QMessageBox::Yes)) {
+                        // Only the temporary test fixture opts into trying its
+                        // own source path, including the Save As confirmation.
+                        message->button(QMessageBox::Yes)->click();
+                    } else if (checkSourceSave && sourceSaveAttempted && !sourceSaveRejected
+                               && message->text().contains(QStringLiteral("Refusing to overwrite the original PDF"))) {
+                        sourceSaveRejected = true;
+                        result[QStringLiteral("sourceSaveError")] = message->text();
+                        result[QStringLiteral("sourceOverwriteRejected")] =
+                            hashFile(source) == result.value(QStringLiteral("sourceSha256Before")).toString().toLatin1()
+                            && !QFileInfo::exists(output);
+                        stage = 5;
+                        message->accept();
+                    } else {
+                        if (!message->text().startsWith(QStringLiteral("Redaction applied.")))
+                            automationError = message->text();
+                        message->accept();
+                    }
+                    return;
+                }
+                if (auto* fileDialog = qobject_cast<QFileDialog*>(modal)) {
+                    if (stage < 4) {
+                        stage = 4;
+                        const bool tryingSource = checkSourceSave && !sourceSaveAttempted;
+                        const QString savePath = tryingSource ? source : output;
+                        if (tryingSource) sourceSaveAttempted = true;
+                        fileDialog->setAcceptMode(QFileDialog::AcceptSave);
+                        fileDialog->setDirectory(directory.absolutePath());
+                        fileDialog->selectFile(savePath);
+                        if (auto* filename = fileDialog->findChild<QLineEdit*>(QStringLiteral("fileNameEdit"))) {
+                            filename->setFocus();
+                            filename->setText(QDir::toNativeSeparators(savePath));
+                        }
+                        QObject::connect(fileDialog, &QDialog::accepted, &automate, [&, fileDialog, tryingSource] {
+                            result[tryingSource ? QStringLiteral("sourceSaveAttempted")
+                                                : QStringLiteral("saveAsAccepted")] = true;
+                            result[tryingSource ? QStringLiteral("sourceSavePath")
+                                                : QStringLiteral("saveAsPath")] = fileDialog->selectedFiles().value(0);
+                        });
+                        if (auto* buttons = fileDialog->findChild<QDialogButtonBox*>()) {
+                            if (auto* save = buttons->button(QDialogButtonBox::Save)) {
+                                QTimer::singleShot(0, [save] { save->click(); });
+                            } else {
+                                QMetaObject::invokeMethod(fileDialog, "accept", Qt::QueuedConnection);
+                            }
+                        } else {
+                            QMetaObject::invokeMethod(fileDialog, "accept", Qt::QueuedConnection);
+                        }
+                    }
+                    return;
+                }
+
+                auto* dialog = w->findChild<QDialog*>(QStringLiteral("redactDialog"));
+                if (!dialog) return;
+                auto* pageSpin = dialog->findChild<QSpinBox*>(QStringLiteral("redactPageSpin"));
+                if (stage == 0 && pageSpin && pageSpin->value() != hit.page + 1) {
+                    pageSpin->setValue(hit.page + 1);
+                    return;
+                }
+                auto* canvas = dialog->findChild<QLabel*>(QStringLiteral("redactCanvas"));
+                auto* areas = dialog->findChild<QListWidget*>(QStringLiteral("redactMarkedAreas"));
+                auto* applyButton = dialog->findChild<QAbstractButton*>(QStringLiteral("redactApply"));
+                if (!canvas || !areas || !applyButton) {
+                    automationError = QStringLiteral("Redact dialog controls were not found");
+                    return;
+                }
+                if (stage == 5) {
+                    result[QStringLiteral("sourceSaveSelectionPreserved")] = areas->count() == 1
+                        && canvas->grab().toImage().convertToFormat(QImage::Format_RGB32)
+                            == QImage(selectedPng).convertToFormat(QImage::Format_RGB32);
+                    stage = 2;
+                    QTimer::singleShot(0, applyButton, [applyButton] { applyButton->click(); });
+                    return;
+                }
+                if (stage == 0) {
+                    const QPixmap canvasPixmap = canvas->pixmap();
+                    if (canvasPixmap.isNull()) return;
+                    if (checkSession && resetStep == 0) unmarkedCanvas = canvasPixmap.toImage();
+                    if (auto* scroll = dialog->findChild<QScrollArea*>())
+                        scroll->ensureVisible(drag.center().x(), drag.center().y(),
+                                              drag.width() / 2 + 5, drag.height() / 2 + 5);
+                    const QPoint start = drag.topLeft();
+                    const QPoint end = drag.bottomRight();
+                    const QPoint globalStart = canvas->mapToGlobal(start);
+                    const QPoint globalEnd = canvas->mapToGlobal(end);
+                    QMouseEvent press(QEvent::MouseButtonPress, QPointF(start), QPointF(globalStart),
+                                      Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                    QMouseEvent move(QEvent::MouseMove, QPointF(end), QPointF(globalEnd),
+                                     Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+                    QMouseEvent release(QEvent::MouseButtonRelease, QPointF(end), QPointF(globalEnd),
+                                        Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                    QCoreApplication::sendEvent(canvas, &press);
+                    QCoreApplication::sendEvent(canvas, &move);
+                    QCoreApplication::sendEvent(canvas, &release);
+                    stage = 1;
+                    return;
+                }
+                if (stage == 1 && areas->count() == 1) {
+                    const QImage selectedCanvas = canvas->grab().toImage();
+                    const QPoint sample = drag.center();
+                    bool selectionVisible = false;
+                    int selectionPixelDelta = 0;
+                    if (!selectedCanvas.isNull() && selectedCanvas.size() == unmarkedCanvas.size()
+                        && QRect(QPoint(0, 0), selectedCanvas.size()).contains(sample)) {
+                        const QColor selectedPixel = selectedCanvas.pixelColor(sample);
+                        const QColor unmarkedPixel = unmarkedCanvas.pixelColor(sample);
+                        selectionPixelDelta = qAbs(selectedPixel.red() - unmarkedPixel.red())
+                            + qAbs(selectedPixel.green() - unmarkedPixel.green())
+                            + qAbs(selectedPixel.blue() - unmarkedPixel.blue());
+                        selectionVisible = selectionPixelDelta >= 18;
+                    }
+                    if (resetStep < 2) {
+                        const QString buttonText = resetStep == 0
+                            ? QStringLiteral("Undo last") : QStringLiteral("Clear all");
+                        QAbstractButton* resetButton = nullptr;
+                        for (auto* button : dialog->findChildren<QAbstractButton*>()) {
+                            if (button->text() == buttonText) {
+                                resetButton = button;
+                                break;
+                            }
+                        }
+                        if (!resetButton) {
+                            automationError = QStringLiteral("The Redact %1 button is unavailable").arg(buttonText);
+                            dialog->reject();
+                            return;
+                        }
+                        resetButton->click();
+                        const QImage restored = canvas->grab().toImage().convertToFormat(QImage::Format_RGB32);
+                        result[resetStep == 0 ? QStringLiteral("undoLastRestoredCanvas")
+                                              : QStringLiteral("clearAllRestoredCanvas")] =
+                            selectionVisible && areas->count() == 0
+                            && restored == unmarkedCanvas.convertToFormat(QImage::Format_RGB32);
+                        ++resetStep;
+                        stage = 0;
+                        return;
+                    }
+                    const bool selectedSaved = selectionVisible && selectedCanvas.save(selectedPng);
+                    result[QStringLiteral("selectionVisibleInCapture")] = selectionVisible;
+                    result[QStringLiteral("selectionCenterPixelDelta")] = selectionPixelDelta;
+                    result[QStringLiteral("selectedCapture")] = selectedSaved ? selectedPng : QString();
+                    if (!selectedSaved)
+                        automationError = QStringLiteral("The selected redaction area was not visible in its canvas capture");
+                    if (!dialog->grab().save(beforePng) && automationError.isEmpty())
+                        automationError = QStringLiteral("Could not save the pre-apply dialog capture");
+                    stage = 2;
+                    QTimer::singleShot(0, applyButton, [applyButton] { applyButton->click(); });
+                }
+            });
+            automate.setInterval(25);
+            automate.start();
+            result[QStringLiteral("redactToolInvoked")] = true;
+            redactAction->trigger();
+            automate.stop();
+            if (checkSignature) {
+                result[QStringLiteral("signatureWarningCount")] = signatureWarnings.size();
+                result[QStringLiteral("signatureWarningsVisibleMax")] = signatureVisibleMax;
+                if (signatureWarnings.size() != 1 || signatureVisibleMax != 1)
+                    return fail(QStringLiteral("Signed PDF entry must show exactly one warning before Redact"));
+                // The saved PDF retains its signature fields. Opening it in a
+                // new Edit session can warn again; keep driving that modal too.
+                checkingReopenedSignature = true;
+                signatureWarnings.clear();
+                signatureVisibleMax = 0;
+                signatureHeld.invalidate();
+            }
+            if (auto* tab = w->currentTabForProbe())
+                result[QStringLiteral("reopenedPath")] = tab->originalPath;
+            if (!automationError.isEmpty()) return fail(automationError);
+            if (stage < 4 || !result.value(QStringLiteral("saveAsAccepted")).toBool() || !QFileInfo::exists(output))
+                return fail(QStringLiteral("Redact dialog did not complete confirmation and Save As (stage %1, output %2)")
+                                .arg(stage).arg(output));
+
+            if (checkSession) {
+                result[QStringLiteral("sessionUnsavedTextPreserved")] =
+                    !pdfredact::findText(output, updatedControl, true, &redactError, 1).isEmpty();
+                const QByteArray savedHash = hashFile(output);
+                QJsonArray completed;
+                QString sessionError;
+                const auto saveStep = QJsonObject{{"op", "save"}, {"inspectPath", output}};
+                bool historyOk = runEditSteps(QJsonArray{QJsonObject{{"op", "undo"}}, saveStep},
+                                             &completed, &sessionError);
+                result[QStringLiteral("sessionUndoAfterSave")] = historyOk
+                    && pdfredact::textCharsIn(output, hit.page, selection, &redactError) > 0
+                    && !pdfredact::findText(output, updatedControl, true, &redactError, 1).isEmpty();
+                if (historyOk) historyOk = runEditSteps(
+                    QJsonArray{QJsonObject{{"op", "undo"}}, saveStep}, &completed, &sessionError);
+                result[QStringLiteral("sessionUndoAllRestoresOriginalSha")] = historyOk
+                    && hashFile(output) == result.value(QStringLiteral("sourceSha256Before")).toString().toLatin1();
+                if (historyOk) historyOk = runEditSteps(QJsonArray{QJsonObject{{"op", "redo"}},
+                    QJsonObject{{"op", "redo"}}, saveStep}, &completed, &sessionError);
+                result[QStringLiteral("sessionRedoRestoresSavedSha")] = historyOk && hashFile(output) == savedHash;
+                result[QStringLiteral("sessionError")] = sessionError;
+            }
+
+            if (!randomSeedArgument.isEmpty()) {
+                bool validSeed = false;
+                const quint32 seed = randomSeedArgument.toUInt(&validSeed);
+                if (!checkSession || !validSeed
+                    || !result.value(QStringLiteral("sessionRedoRestoresSavedSha")).toBool())
+                    return fail(QStringLiteral("Random Redact history requires a valid seed and a working live session"));
+                QRandomGenerator random(seed);
+                QElapsedTimer elapsed;
+                elapsed.start();
+                QJsonObject stress{{"seed", double(seed)}, {"ok", false}};
+                QJsonArray trace;
+                const auto randomFailure = [&](const QString& detail) {
+                    stress["error"] = detail;
+                    stress["trace"] = trace;
+                    stress["elapsedMs"] = double(elapsed.elapsed());
+                    result["randomized"] = stress;
+                    // A failed random operation may leave this generated test
+                    // document dirty. Do not strand failure reporting in its
+                    // close prompt while removing the temporary output.
+                    QTimer discardPrompt;
+                    QObject::connect(&discardPrompt, &QTimer::timeout, &discardPrompt, [] {
+                        auto* prompt = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+                        if (prompt && prompt->windowTitle() == QStringLiteral("Unsaved PDF content"))
+                            if (auto* discard = prompt->button(QMessageBox::Discard)) discard->click();
+                    });
+                    discardPrompt.start(20);
+                    return fail(detail);
+                };
+                const QString originalControl = argValue(args, QStringLiteral("--redact-ui-control-query"));
+                const auto controls = pdfredact::findText(source, originalControl, true, &redactError, 1);
+                if (controls.isEmpty()) return randomFailure(QStringLiteral("Random history control text was not found"));
+                const QPointF point = controls.first().rectPt.center();
+                struct Revision { QString control; QByteArray savedHash; };
+                QVector<Revision> revisions{{originalControl, hashFile(source)}, {updatedControl, {}},
+                    {updatedControl, hashFile(output)}};
+                int cursor = 2, edits = 0, undos = 0, redos = 0, saves = 0, qpdfChecks = 0, pdfjsChecks = 0;
+                QJsonArray completed;
+                RedactHistorySnapshot originalSnapshot;
+                if (!readRedactHistorySnapshot(source, &originalSnapshot))
+                    return randomFailure(QStringLiteral("Could not snapshot all original pages"));
+                const auto saveAndCheck = [&] {
+                    if (!runEditSteps(QJsonArray{QJsonObject{{"op", "save"}, {"inspectPath", output}}},
+                                      &completed, &redactError)) return false;
+                    ++saves;
+                    const QByteArray hash = hashFile(output);
+                    auto& revision = revisions[cursor];
+                    if (hash.isEmpty() || (!revision.savedHash.isEmpty() && revision.savedHash != hash)) {
+                        redactError = QStringLiteral("Saving a previously saved history revision changed its SHA");
+                        return false;
+                    }
+                    revision.savedHash = hash;
+                    const bool redacted = cursor >= 2;
+                    const int characters = pdfredact::textCharsIn(output, hit.page, selection, &redactError);
+                    if ((redacted ? characters != 0 : characters != sourceChars)
+                        || pdfredact::findText(output, revision.control, true, &redactError, 1).isEmpty()) {
+                        redactError = QStringLiteral("Saved random history text differs from the expected revision");
+                        return false;
+                    }
+                    const auto qpdfCheck = verifyWithQpdf(output);
+                    if (qpdfCheck.value("available").toBool()) {
+                        if (!qpdfCheck.value("verified").toBool()) {
+                            redactError = QStringLiteral("qpdf rejected a random history save");
+                            return false;
+                        }
+                        ++qpdfChecks;
+                    }
+                    const auto pdfjsCheck = verifyWithPdfJs(output, hit.page, selectionQuery,
+                        revision.control, !redacted);
+                    if (pdfjsCheck.value("available").toBool()) {
+                        if (!pdfjsCheck.value("verified").toBool()) {
+                            redactError = QStringLiteral("PDF.js rejected a random history save");
+                            return false;
+                        }
+                        ++pdfjsChecks;
+                    }
+                    return true;
+                };
+                for (int step = 0; step < 240; ++step) {
+                    const int choice = random.bounded(10);
+                    QString operation;
+                    if (choice < 5 || (choice < 7 && cursor == 2)
+                        || (choice == 7 && cursor + 1 == revisions.size())) {
+                        operation = QStringLiteral("replaceSelectedText");
+                        const QString text = updatedControl + QStringLiteral(" %1").arg(step, 3, 10, QLatin1Char('0'));
+                        const QJsonArray steps{
+                            QJsonObject{{"op", "selectTextAt"}, {"pointPdf", QJsonArray{point.x(), point.y()}}},
+                            QJsonObject{{"op", operation}, {"text", text}}};
+                        if (!runEditSteps(steps, &completed, &redactError)) return randomFailure(redactError);
+                        revisions.resize(cursor + 1);
+                        revisions.append({text, {}});
+                        ++cursor;
+                        ++edits;
+                    } else if (choice < 8) {
+                        operation = choice < 7 ? QStringLiteral("undo") : QStringLiteral("redo");
+                        if (!runEditSteps(QJsonArray{QJsonObject{{"op", operation}}}, &completed, &redactError))
+                            return randomFailure(redactError);
+                        if (choice < 7) { --cursor; ++undos; }
+                        else { ++cursor; ++redos; }
+                    } else {
+                        operation = QStringLiteral("save/reopen/check");
+                        if (!saveAndCheck()) return randomFailure(redactError);
+                    }
+                    trace.append(QJsonObject{{"step", step}, {"op", operation}, {"historyCursor", cursor}});
+                    if (hashFile(source) != revisions.first().savedHash)
+                        return randomFailure(QStringLiteral("Random Save As history changed the source"));
+                    if (elapsed.elapsed() > editTimeoutMs)
+                        return randomFailure(QStringLiteral("Random Redact history exceeded its deadline"));
+                }
+                // Preserve the whole remaining branch, then undo through Redact
+                // and the initial unsaved edit, including all Save boundaries.
+                while (cursor + 1 < revisions.size()) {
+                    if (!runEditSteps(QJsonArray{QJsonObject{{"op", "redo"}}}, &completed, &redactError))
+                        return randomFailure(redactError);
+                    ++cursor;
+                }
+                if (!saveAndCheck()) return randomFailure(redactError);
+                const int historyDepth = cursor;
+                const QByteArray savedHash = hashFile(output);
+                RedactHistorySnapshot savedSnapshot;
+                if (!readRedactHistorySnapshot(output, &savedSnapshot))
+                    return randomFailure(QStringLiteral("Could not snapshot the saved random revision"));
+                QJsonArray undoAll, redoAll;
+                for (int i = 0; i < historyDepth; ++i) {
+                    undoAll.append(QJsonObject{{"op", "undo"}});
+                    redoAll.append(QJsonObject{{"op", "redo"}});
+                }
+                if (!runEditSteps(undoAll, &completed, &redactError)) return randomFailure(redactError);
+                cursor = 0;
+                if (!saveAndCheck()) return randomFailure(redactError);
+                RedactHistorySnapshot undoneSnapshot;
+                if (!readRedactHistorySnapshot(output, &undoneSnapshot))
+                    return randomFailure(QStringLiteral("Could not reopen Undo-all output"));
+                stress["undoAllRestoresOriginalSha"] = hashFile(output) == revisions.first().savedHash;
+                stress["undoAllTextMatches"] = undoneSnapshot.text == originalSnapshot.text;
+                stress["undoAllChangedPixels"] = double(changedRedactHistoryPixels(originalSnapshot, undoneSnapshot));
+                if (!runEditSteps(redoAll, &completed, &redactError)) return randomFailure(redactError);
+                cursor = historyDepth;
+                if (!saveAndCheck()) return randomFailure(redactError);
+                RedactHistorySnapshot redoneSnapshot;
+                if (!readRedactHistorySnapshot(output, &redoneSnapshot))
+                    return randomFailure(QStringLiteral("Could not reopen Redo-all output"));
+                stress["redoAllRestoresSavedSha"] = hashFile(output) == savedHash;
+                stress["redoAllTextMatches"] = redoneSnapshot.text == savedSnapshot.text;
+                stress["redoAllChangedPixels"] = double(changedRedactHistoryPixels(savedSnapshot, redoneSnapshot));
+                stress["steps"] = trace.size();
+                stress["edits"] = edits;
+                stress["undos"] = undos;
+                stress["redos"] = redos;
+                stress["saves"] = saves;
+                stress["qpdfChecks"] = qpdfChecks;
+                stress["pdfjsChecks"] = pdfjsChecks;
+                stress["historyDepth"] = historyDepth;
+                stress["pagesCompared"] = originalSnapshot.pages.size();
+                stress["elapsedMs"] = double(elapsed.elapsed());
+                stress["trace"] = trace;
+                stress["ok"] = stress.value("undoAllRestoresOriginalSha").toBool()
+                    && stress.value("undoAllTextMatches").toBool() && stress.value("undoAllChangedPixels").toInt(-1) == 0
+                    && stress.value("redoAllRestoresSavedSha").toBool()
+                    && stress.value("redoAllTextMatches").toBool() && stress.value("redoAllChangedPixels").toInt(-1) == 0;
+                result["randomized"] = stress;
+                if (!stress.value("ok").toBool()) return randomFailure(QStringLiteral("Random history did not restore exact SHA/text/pixels"));
+            }
+
+            // Save As keeps the live tab/history. Close that clean session and
+            // reopen the saved bytes before checking the independent viewer.
+            if (auto* tab = w->currentTabForProbe(); tab
+                && QFileInfo(tab->originalPath).absoluteFilePath() == QFileInfo(output).absoluteFilePath()
+                && QFileInfo(tab->doc->filePath()).absoluteFilePath() != QFileInfo(output).absoluteFilePath()) {
+                bool closed = false;
+                for (auto* tabs : w->findChildren<QTabWidget*>()) {
+                    const int index = tabs->indexOf(tab->view);
+                    if (tabs->tabsClosable() && index >= 0) {
+                        closed = QMetaObject::invokeMethod(w, "onTabClose", Qt::DirectConnection, Q_ARG(int, index));
+                        break;
+                    }
+                }
+                if (!closed) return fail(QStringLiteral("Could not close the saved Edit PDF Pro session for reopen verification"));
+                w->openFile(output);
+            }
+            QElapsedTimer reopenTimer;
+            reopenTimer.start();
+            bool reopened = false;
+            while (reopenTimer.elapsed() < 60000) {
+                auto* tab = w->currentTabForProbe();
+                if (tab && QFileInfo(tab->originalPath).absoluteFilePath()
+                        == QFileInfo(output).absoluteFilePath() && w->probePageCount() > 0) {
+                    reopened = true;
+                    break;
+                }
+                spin(50);
+            }
+            if (!reopened) return fail(QStringLiteral("MainWindow did not reopen the redacted copy"));
+
+            const int outputChars = pdfredact::textCharsIn(output, hit.page, selection, &redactError);
+            const QJsonObject pdftotext = verifyWithPdftotext(source, output, selectionQuery,
+                argValue(args, QStringLiteral("--redact-ui-control-query")), hit.page, selection, imageOnly);
+            const QString controlQuery = argValue(args, QStringLiteral("--redact-ui-control-query"));
+            QJsonObject pdfjs = verifyWithPdfJs(output, hit.page, selectionQuery, controlQuery,
+                pdftotext.value(QStringLiteral("outputContainsRemovedText")).toBool());
+            const QJsonObject pdfjsRender = verifyWithPdfJsRender(source, output, hit.page,
+                selectionQuery, controlQuery, appliedSelection,
+                pdftotext.value(QStringLiteral("outputContainsRemovedText")).toBool(), imageOnly);
+            pdfjs[QStringLiteral("render")] = pdfjsRender;
+            QJsonObject imagePixels;
+#ifndef TORREADER_NO_PDFIUM
+            if (imageOnly) imagePixels = verifyRedactedImagePixels(source, output, hit.page, appliedSelection);
+#endif
+            if (imageOnly) result[QStringLiteral("imagePixels")] = imagePixels;
+            const QImage after = pdfcmp::renderPage(output, hit.page, 110);
+            const bool afterSaved = !after.isNull() && after.save(afterPng);
+            const auto blackFraction = [](const QImage& image, const QRect& area) {
+                if (area.isEmpty() || !image.rect().contains(area)) return 0.0;
+                int black = 0;
+                for (int y = area.top(); y <= area.bottom(); ++y)
+                    for (int x = area.left(); x <= area.right(); ++x) {
+                        const QColor pixel = image.pixelColor(x, y);
+                        if (pixel.red() < 25 && pixel.green() < 25 && pixel.blue() < 25) ++black;
+                    }
+                return double(black) / (double(area.width()) * area.height());
+            };
+            const QRect interior = redactui::pageRectToCanvas(selection, rendered.size(), geometry)
+                .toAlignedRect().adjusted(3, 3, -3, -3);
+            const double blackAfter = blackFraction(after, interior);
+            result[QStringLiteral("blackRegionFraction")] = blackAfter;
+            result[QStringLiteral("blackRegionVerified")] = blackAfter >= 0.95
+                && blackFraction(rendered, interior) < 0.5;
+#ifndef TORREADER_NO_PDFIUM
+            if (auto* view = w->continuousViewForProbe()) {
+                w->probeSetPage(hit.page);
+                const QRectF display = redactui::pageRectToCanvas(selection, geometry.displaySizePt, geometry);
+                view->centerContentEditPoint(hit.page, display.center());
+                QElapsedTimer paintTimer;
+                paintTimer.start();
+                while (paintTimer.elapsed() < 15000) {
+                    // Opening the copy can finish its layout/scroll restoration
+                    // after the initial centering request.
+                    view->centerContentEditPoint(hit.page, display.center());
+                    spin(50);
+                    auto* tab = w->currentTabForProbe();
+                    if (!tab || !tab->renderer || !tab->renderer->waitIdle(0)
+                        || tab->renderer->isContinuousPageActive(hit.page)
+                        || !view->hasPageImage(hit.page) || view->renderPending()) continue;
+                    const auto viewportImage = view->viewport()->grab().toImage();
+                    const double dpr = viewportImage.devicePixelRatio();
+                    QTransform pixels;
+                    pixels.scale(dpr, dpr);
+                    const QRect viewportRegion = (view->contentEditTransform(hit.page) * pixels)
+                        .mapRect(display).toAlignedRect().adjusted(2, 2, -2, -2);
+                    result[QStringLiteral("reopenedViewportRegionPx")] = QJsonArray{
+                        viewportRegion.x(), viewportRegion.y(), viewportRegion.width(), viewportRegion.height()};
+                    result[QStringLiteral("reopenedViewportSizePx")] = QJsonArray{
+                        viewportImage.width(), viewportImage.height()};
+                    const double blackInView = blackFraction(viewportImage, viewportRegion);
+                    result[QStringLiteral("reopenedViewportBlackFraction")] = blackInView;
+                    if (blackInView >= 0.95) {
+                        result[QStringLiteral("reopenedViewportVerified")] = true;
+                        break;
+                    }
+                }
+                if (!result.value(QStringLiteral("reopenedViewportVerified")).toBool())
+                    result[QStringLiteral("reopenedViewportFailureState")] = view->probeStartupState(hit.page);
+            }
+#endif
+            const QByteArray sourceAfter = hashFile(source);
+            const QByteArray outputHash = hashFile(output);
+            result[QStringLiteral("output")] = output;
+            result[QStringLiteral("outputSha256")] = QString::fromLatin1(outputHash);
+            result[QStringLiteral("outputBytes")] = QFileInfo(output).size();
+            result[QStringLiteral("outputCharsInSelection")] = outputChars;
+            result[QStringLiteral("pdftotext")] = pdftotext;
+            const QJsonObject qpdf = verifyWithQpdf(output);
+            result[QStringLiteral("qpdf")] = qpdf;
+            result[QStringLiteral("pdfjs")] = pdfjs;
+            result[QStringLiteral("sourceSha256After")] = QString::fromLatin1(sourceAfter);
+            result[QStringLiteral("sourceUnchanged")] = sourceAfter == result.value(QStringLiteral("sourceSha256Before")).toString().toLatin1();
+            result[QStringLiteral("reopenedByMainWindow")] = reopened;
+            result[QStringLiteral("beforeCapture")] = QFileInfo::exists(beforePng) ? beforePng : QString();
+            result[QStringLiteral("selectedCapture")] = QFileInfo::exists(selectedPng) ? selectedPng : QString();
+            result[QStringLiteral("afterCapture")] = afterSaved ? afterPng : QString();
+            result[QStringLiteral("outputRemovedAfterVerification")] = removeOutput();
+            signaturePrompt.stop();
+            if (checkSignature) {
+                result[QStringLiteral("reopenedSignatureWarningCount")] = signatureWarnings.size();
+                result[QStringLiteral("reopenedSignatureWarningsVisibleMax")] = signatureVisibleMax;
+                if (signatureWarnings.size() > 1 || signatureVisibleMax > 1)
+                    return fail(QStringLiteral("Reopening the redacted PDF must not repeat its signature warning"));
+            }
+            result[QStringLiteral("ok")] = reopened && outputChars == 0
+                && pdftotext.value(QStringLiteral("verified")).toBool()
+                && result.value(QStringLiteral("editModeEnabled")).toBool()
+                && result.value(QStringLiteral("redactToolInvoked")).toBool()
+                && result.value(QStringLiteral("applyConfirmed")).toBool()
+                && result.value(QStringLiteral("saveAsAccepted")).toBool()
+                && result.value(QStringLiteral("blackRegionVerified")).toBool()
+                && result.value(QStringLiteral("reopenedViewportVerified")).toBool()
+                && result.value(QStringLiteral("selectionVisibleInCapture")).toBool()
+                && result.value(QStringLiteral("undoLastRestoredCanvas")).toBool()
+                && result.value(QStringLiteral("clearAllRestoredCanvas")).toBool()
+                && (!checkSourceSave || (result.value(QStringLiteral("sourceSaveAttempted")).toBool()
+                    && result.value(QStringLiteral("sourceOverwriteRejected")).toBool()
+                    && result.value(QStringLiteral("sourceSaveSelectionPreserved")).toBool()))
+                && (!checkSession || (result.value(QStringLiteral("sessionDirtyBeforeRedact")).toBool()
+                    && result.value(QStringLiteral("sessionSourceUnchangedBeforeSave")).toBool()
+                    && result.value(QStringLiteral("sessionUnsavedTextPreserved")).toBool()
+                    && result.value(QStringLiteral("sessionUndoAfterSave")).toBool()
+                    && result.value(QStringLiteral("sessionUndoAllRestoresOriginalSha")).toBool()
+                    && result.value(QStringLiteral("sessionRedoRestoresSavedSha")).toBool()))
+                && (!qpdf.value(QStringLiteral("available")).toBool()
+                    || qpdf.value(QStringLiteral("verified")).toBool())
+                && (!pdfjs.value(QStringLiteral("available")).toBool()
+                    || pdfjs.value(QStringLiteral("verified")).toBool())
+                && (!pdfjsRender.value(QStringLiteral("available")).toBool()
+                    || pdfjsRender.value(QStringLiteral("verified")).toBool())
+                && (!imageOnly || (pdfjsRender.value(QStringLiteral("verified")).toBool()
+                    && imagePixels.value(QStringLiteral("verified")).toBool()))
+                && result.value(QStringLiteral("sourceUnchanged")).toBool()
+                && afterSaved && result.value(QStringLiteral("outputRemovedAfterVerification")).toBool();
+            if (!result.value(QStringLiteral("ok")).toBool()) {
+                QString error = pdftotext.value(QStringLiteral("error")).toString();
+                if (error.isEmpty() && qpdf.value(QStringLiteral("available")).toBool()
+                    && !qpdf.value(QStringLiteral("verified")).toBool())
+                    error = qpdf.value(QStringLiteral("error")).toString();
+                if (error.isEmpty() && pdfjs.value(QStringLiteral("available")).toBool()
+                    && !pdfjs.value(QStringLiteral("verified")).toBool())
+                    error = pdfjs.value(QStringLiteral("error")).toString();
+                if (error.isEmpty() && pdfjsRender.value(QStringLiteral("available")).toBool()
+                    && !pdfjsRender.value(QStringLiteral("verified")).toBool())
+                    error = pdfjsRender.value(QStringLiteral("error")).toString();
+                if (error.isEmpty() && imageOnly && !imagePixels.value(QStringLiteral("verified")).toBool())
+                    error = imagePixels.value(QStringLiteral("error")).toString();
+                result[QStringLiteral("error")] = error.isEmpty()
+                    ? (redactError.isEmpty() ? QStringLiteral("Redact verification failed") : redactError)
+                    : error;
+            }
+            emitJson(result, outPath);
+            return result.value(QStringLiteral("ok")).toBool() ? 0 : 3;
         }
 
         if(editE18){

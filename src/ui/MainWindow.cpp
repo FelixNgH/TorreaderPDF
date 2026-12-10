@@ -2192,7 +2192,7 @@ void MainWindow::applyToolbarIcons() {
     // re-apply it right after each pass (including the deferred one).
     auto fixFeedbackButton = [this]() {
         for (QToolButton* b : findChildren<QToolButton*>(QStringLiteral("contentEditEntryButton"))) {
-            b->setText(QStringLiteral("Edit PDF"));
+            b->setText(QStringLiteral("Edit PDF Pro"));
             b->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
         }
         for (QToolButton* b : findChildren<QToolButton*>(QStringLiteral("feedbackButton"))) {
@@ -4283,6 +4283,7 @@ void MainWindow::onSaveFile() {
 
 void MainWindow::saveFile(DocTab* t) {
     if (!t) return;
+    if(m_contentEditSaveHandler && m_contentEditSaveHandler(t->serial,false))return;
     if (deferForMarkup(t, [this, t] { saveFile(t); })) return;
     if (!t->dirty) {
         showToast("No unsaved changes", 2000);
@@ -4591,6 +4592,7 @@ bool MainWindow::probeSaveViaGuiAsync(QString* errOut) {
 void MainWindow::onSaveAsFile() {
     auto* t = currentTab();
     if (!t) return;
+    if(m_contentEditSaveHandler && m_contentEditSaveHandler(t->serial,true))return;
 #ifdef Q_OS_WIN
     // UX_THAT: hop thoai Save As cua he thong ton ~400 ms de tao tren luong UI (J7, 2/2 lan 384-402 ms) => chay o luong rieng nhu Open.
     if (m_openDlgBusy) return;
@@ -8606,7 +8608,9 @@ void MainWindow::openFile(const QString& path, bool interactiveErrors) {
     }
     {
         trstartup::Scope timing("open-recent");
-        WelcomePage::addRecent(path);
+        // Headless validation probes must not mutate the user's Recent list;
+        // normal interactive launches keep the existing Recent behavior.
+        if (interactiveErrors) WelcomePage::addRecent(path);
     }
     // B1 (SPEC_DC): tab Home/Tools co dinh — khong con xoa tab chao khi mo tep.
 
@@ -10620,7 +10624,7 @@ void MainWindow::onTabClose(int idx) {
             if (t->renderer) t->renderer->shutdownHeavy();
             if (t->annotMgr) t->annotMgr->shutdownHeavy();
             if (t->doc) t->doc->close();
-            if (!workingTmp.isEmpty()) QFile::remove(workingTmp);
+            if (!workingTmp.isEmpty()) removeWorkingCopy(workingTmp);
         }));
         return;
     }
@@ -11803,6 +11807,10 @@ void MainWindow::runToolEntry(const QString& id) {
             return;
         }
         if (id == QLatin1String("redact.area")) {
+            if (m_contentEditRedactHandler) {
+                m_contentEditRedactHandler(tab->serial);
+                return;
+            }
             RedactDialog dlg(cur, this);
             if (dlg.exec() == QDialog::Accepted && !dlg.outputPath().isEmpty())
                 openFile(dlg.outputPath());

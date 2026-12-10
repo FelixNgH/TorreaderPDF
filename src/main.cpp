@@ -70,6 +70,7 @@ public:
 };
 
 #include "ui/MainWindow.h"
+#include "core/OffscreenComApartment.h"
 #include "core/LegacyAiSettings.h"
 #include "core/SingleInstance.h"
 #include "core/PdfPageRenderGuard.h"
@@ -785,6 +786,7 @@ static int trMainImpl(int argc, char* argv[]) {
         Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
 
     trstartup::mark("qt-application-begin");
+    OffscreenComApartment offscreenCom;
     TrProbeApp app(argc, argv);
     trstartup::mark("qt-application-end");
     // ── TR-A2: chờ việc chạy nền của pool xong TRƯỚC khi QCoreApplication bị huỷ ──
@@ -802,7 +804,7 @@ static int trMainImpl(int argc, char* argv[]) {
         ~WaitPoolAtExit() { QThreadPool::globalInstance()->waitForDone(3000); }
     } waitPoolAtExit;
 #if defined(TR_EDIT_BETA) && TR_EDIT_BETA
-    app.setApplicationName("TorReader PDF Edit Beta");
+    app.setApplicationName("TorReader Edit PDF Pro");
     QSettings::setDefaultFormat(QSettings::IniFormat);
 #else
     app.setApplicationName("TorReader PDF");
@@ -6715,7 +6717,8 @@ static int trMainImpl(int argc, char* argv[]) {
         w.show();
         QCoreApplication::processEvents();
 
-        w.openFile(inputPath);
+        // This probe uses temporary fixtures; do not persist them in Recent.
+        w.openFile(inputPath, /*interactiveErrors=*/false);
 
         // Chờ nạp xong y như --guiprobe
         for (int i = 0; i < 60; ++i) {
