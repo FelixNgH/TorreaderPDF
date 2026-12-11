@@ -1,6 +1,7 @@
 #include "ForeignAnnotLayer.h"
 #include "OwnAnnotHideGuard.h"
 #include "PageCache.h"
+#include "PdfPageRenderGuard.h"
 #include "PdfiumLock.h"
 #include "PdfRenderer.h"
 #include "Bisect.h"
@@ -101,6 +102,8 @@ bool ForeignAnnotLayer::build(FPDF_DOCUMENT doc, int pageIndex, int maxPx) {
     // 0927 LƯỢT 10 (--no-fgn): KHÔNG dựng lớp bù — trả false TRƯỚC khi đụng PDFium.
     if (trNoFgn()) return false;
     if (!doc || maxPx <= 0) return false;
+    PdfPageRenderGuard renderGuard(doc, pageIndex, [this] { return m_cancel.load(); });
+    if (!renderGuard.held) return false;
     QElapsedTimer tTotal; tTotal.start();
 
     // PHA 1 — kich thuoc trang + ti le hien thi (GIU khoa, ngan)
@@ -239,6 +242,8 @@ bool ForeignAnnotLayer::buildRegion(FPDF_DOCUMENT doc, int pageIndex,
         qDebug().noquote() << "[fgnlayer] region BO QUA — qua lon px=" << px;
         return false;
     }
+    PdfPageRenderGuard renderGuard(doc, pageIndex, [this] { return m_cancel.load(); });
+    if (!renderGuard.held) return false;
 
     // PHA 1 — lay kich thuoc trang (GIU khoa)
     QElapsedTimer tSize; tSize.start();

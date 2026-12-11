@@ -2,6 +2,7 @@
 #include <QMutex>
 #include <QMutexLocker>
 #include <QWaitCondition>
+#include <mutex>
 #include <set>
 #include <utility>
 
@@ -16,6 +17,14 @@ public:
             s_ready.wait(&s_mutex, 20);
         }
         if (cancelled()) return;
+        s_active.insert(m_key);
+        held = true;
+    }
+    // GUI callers may already hold s_pdfiumMutex. Never wait in that case:
+    // the progressive renderer needs that mutex to finish and release its guard.
+    PdfPageRenderGuard(const void* doc, int page, std::try_to_lock_t) : m_key(doc, page) {
+        QMutexLocker lock(&s_mutex);
+        if (s_active.count(m_key)) return;
         s_active.insert(m_key);
         held = true;
     }

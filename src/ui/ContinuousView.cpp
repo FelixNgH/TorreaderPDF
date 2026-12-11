@@ -47,7 +47,11 @@
 #include <utility>
 #include <QOpenGLFunctions>
 #include <QElapsedTimer>
+#include <QJsonArray>
 #include <QScopeGuard>
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#endif
 
 extern QMutex s_pdfiumMutex;
 
@@ -952,12 +956,22 @@ void ContinuousView::acceptContinuousImage(int idx, QImage img, double renderedS
     // Co thang ve DUNG co man hinh: chi con MOT lan lay mau (SUA 2026-09-01 giu nguyen
     // chat luong), nhung GIU NGUOI lam — QtConcurrent, khong phai UI.
     auto* w = new QFutureWatcher<QPair<QImage,QImage>>(this);
+    const auto progress = std::make_shared<ContinuousConversionProgress>();
+    progress->page = idx;
+    progress->sourceWidth = img.width();
+    progress->sourceHeight = img.height();
+    progress->outputWidth = outputWidth;
+    progress->docGen = docGen;
+    progress->storeGen = gen;
+    progress->elapsed.start();
+    m_contConversionJobs.append(progress);
     m_contConversions.insert(idx, {img.cacheKey(), outputWidth, renderedScale, docGen, gen});
     ++m_contDownscaleInFlight;   // LƯỢT 37 bước O: probe biết có thu nhỏ đang bay để đổi tab ĐÚNG LÚC
-    connect(w, &QFutureWatcher<QPair<QImage,QImage>>::finished, this, [this, w, idx, gen, docGen, renderedScale] {
+    connect(w, &QFutureWatcher<QPair<QImage,QImage>>::finished, this, [this, w, idx, gen, docGen, renderedScale, progress] {
         const QPair<QImage,QImage> res = w->result();
         w->deleteLater();
         --m_contDownscaleInFlight;
+        m_contConversionJobs.removeAll(progress);
         const auto pending = m_contConversions.find(idx);
         if (pending != m_contConversions.end()
             && pending->docGen == docGen && pending->storeGen == gen)
@@ -992,7 +1006,10 @@ void ContinuousView::acceptContinuousImage(int idx, QImage img, double renderedS
                      << "conversionActive=" << continuousConversionPool()->activeThreadCount()
                      << "conversionMax=" << continuousConversionPool()->maxThreadCount();
     }
-    w->setFuture(QtConcurrent::run(continuousConversionPool(), [img, needW, phaiNho, idx]() -> QPair<QImage,QImage> {
+    w->setFuture(QtConcurrent::run(continuousConversionPool(), [img, needW, phaiNho, idx, progress]() -> QPair<QImage,QImage> {
+        progress->workerThreadId.store(reinterpret_cast<quintptr>(QThread::currentThreadId()), std::memory_order_relaxed);
+        progress->workerPriority.store(int(QThread::currentThread()->priority()), std::memory_order_relaxed);
+        progress->workerStartedMs.store(progress->elapsed.elapsed(), std::memory_order_release);
         if (idx == 0) trstartup::mark("page-zero-conversion-run");
         if (idx == 0 && trstartup::enabled())
             qDebug() << "[startup-conversion] workerPriority=" << int(QThread::currentThread()->priority());
@@ -1010,6 +1027,7 @@ void ContinuousView::acceptContinuousImage(int idx, QImage img, double renderedS
         else
             result = { img.scaledToWidth(int(needW), Qt::SmoothTransformation), lowres };
         if (idx == 0) trstartup::mark("page-zero-conversion-finished");
+        progress->workerFinishedMs.store(progress->elapsed.elapsed(), std::memory_order_release);
         return result;
     }));
 }
@@ -1505,7 +1523,30 @@ QJsonObject ContinuousView::probeStartupState(int page) const
     const int sy = verticalScrollBar()->value();
     const QRect rect = page >= 0 && page < m_pageCount
         ? QRect(pageLeftX(page) - sx, pageTopY(page) - sy, pageW(page), pageH(page)) : QRect();
-    return {
+    QJsonArray conversionJobs;
+    for (const auto& progress : m_contConversionJobs) {
+        // Read completion first: observing it also publishes the worker start.
+        const qint64 finished = progress->workerFinishedMs.load(std::memory_order_acquire);
+        const qint64 started = progress->workerStartedMs.load(std::memory_order_acquire);
+        const qint64 age = progress->elapsed.elapsed();
+        const bool currentDocument = progress->docGen == m_contDocGen;
+        conversionJobs.append(QJsonObject{
+            {"page", progress->page},
+            {"documentGeneration", QString::number(progress->docGen)},
+            {"pageStoreGeneration", QString::number(progress->storeGen)},
+            {"currentDocument", currentDocument},
+            {"currentStore", currentDocument && progress->storeGen == m_contStoreGen.value(progress->page)},
+            {"sourceWidth", progress->sourceWidth}, {"sourceHeight", progress->sourceHeight},
+            {"outputWidth", progress->outputWidth},
+            {"phase", finished >= 0 ? "awaiting-install" : started >= 0 ? "converting" : "queued"},
+            {"ageMs", age}, {"queueWaitMs", started >= 0 ? started : age},
+            {"workerElapsedMs", started < 0 ? 0 : (finished >= 0 ? finished : age) - started},
+            {"completionWaitMs", finished >= 0 ? age - finished : 0},
+            {"workerThreadId", QString::number(progress->workerThreadId.load(std::memory_order_relaxed), 16)},
+            {"workerPriority", progress->workerPriority.load(std::memory_order_relaxed)}
+        });
+    }
+    QJsonObject state{
         {"documentId", QString::number(reinterpret_cast<quintptr>(m_doc), 16)},
         {"documentGeneration", QString::number(m_contDocGen)},
         {"pageStoreGeneration", QString::number(m_contStoreGen.value(page))},
@@ -1523,9 +1564,16 @@ QJsonObject ContinuousView::probeStartupState(int page) const
         {"pageRenderRequested", m_continuousRequested.contains(page)},
         {"pendingRenderScale", m_pendingRenderScale.value(page, -1.0)},
         {"conversionPending", m_contConversions.contains(page)},
+        {"conversionJobs", conversionJobs},
+        {"conversionPoolActive", continuousConversionPool()->activeThreadCount()},
+        {"conversionPoolMax", continuousConversionPool()->maxThreadCount()},
         {"downscaleInFlight", m_contDownscaleInFlight},
         {"staleDrops", QString::number(m_contStaleDrops)}
     };
+#ifdef Q_OS_WIN
+    state.insert("processPriorityClass", int(GetPriorityClass(GetCurrentProcess())));
+#endif
+    return state;
 }
 
 // TR-T2 — ảnh dựng lại khung nhìn cho probe.

@@ -25,7 +25,8 @@ public:
     void   setBuiltZoom(double z) { m_builtZoom = z; }
     double builtZoom()      const { return m_builtZoom; }
 
-    // Vung sac net theo zoom that. Goi khi DANG giu khoa pdfium (giong build()).
+    // Vung sac net theo zoom that. Nhu build(), tu lay page guard va khoa PDFium;
+    // ben goi KHONG duoc giu khoa PDFium trong khi cho ham nay.
     bool buildRegion(FPDF_DOCUMENT doc, int pageIndex, double scale, QRect regionPx);
 
     bool          regionReady() const { return m_regReady; }

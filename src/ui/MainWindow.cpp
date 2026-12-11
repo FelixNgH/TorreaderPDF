@@ -4382,20 +4382,23 @@ void MainWindow::saveFile(DocTab* t) {
 // Lay duoc khoa thi dung lai ngay; khong lay duoc thi thu lai sau 8 ms (toi da ~5 s, qua thi bo + ghi log).
 void MainWindow::rebuildNoteTilesNonBlocking(DocTab* t, quint64 serial, int page, int tries) {
     if (!tabAlive(t, serial) || !t->doc || !t->vecLayers.contains(page)) return;
+    int rebuilt = -1;
     {
         TryPdfiumLock lk(__FILE__, __LINE__);
-        if (!lk.held()) {
-            if (tries < 600)
-                QTimer::singleShot(8, this, [=]() { rebuildNoteTilesNonBlocking(t, serial, page, tries + 1); });
-            else
-                qDebug().noquote() << "[notetiles] bo sau" << tries << "lan khong lay duoc khoa page=" << page;
-            return;
+        if (lk.held()) {
+            FPDF_PAGE pg = PageCache::acquire(t->doc->raw(), page);
+            if (pg) {
+                PageCache::PageBorrow _b(t->doc->raw(), page);   // R1: cap doi acquire()
+                rebuilt = t->vecLayers.value(page)->rebuildNoteTiles(t->doc->raw(), pg);
+            }
         }
-        FPDF_PAGE pg = PageCache::acquire(t->doc->raw(), page);
-        if (pg) {
-            PageCache::PageBorrow _b(t->doc->raw(), page);   // R1: cap doi acquire()
-            t->vecLayers.value(page)->rebuildNoteTiles(t->doc->raw(), pg);
-        }
+    }
+    if (rebuilt < 0) {
+        if (tries < 600)
+            QTimer::singleShot(8, this, [=]() { rebuildNoteTilesNonBlocking(t, serial, page, tries + 1); });
+        else
+            qDebug().noquote() << "[notetiles] bo sau" << tries << "lan cho render/khoa page=" << page;
+        return;
     }
     if (t->view) t->view->invalidateTileTextures();
     if (tries > 0 && t == currentTab() && t->view) t->view->update();
@@ -6601,14 +6604,7 @@ void MainWindow::applyMarkupRefresh(DocTab* t, int page, bool touchedPageObjects
     if (touchedPageObjects || (m_thumbPanel && m_thumbPanel->isCommentsTabVisible()))
         refreshCommentsForPage(t, page);
     if (touchedPageObjects && baseIsVector(t, page) && t->annotMgr && t->doc) {
-        {
-            TimedPdfiumLock lk(__FILE__, __LINE__);
-            FPDF_PAGE pg = PageCache::acquire(t->doc->raw(), page);
-            if (pg) {
-                PageCache::PageBorrow _b(t->doc->raw(), page);   // R1: cap doi acquire()
-                t->vecLayers.value(page)->rebuildNoteTiles(t->doc->raw(), pg);
-            }
-        }
+        rebuildNoteTilesNonBlocking(t, t->serial, page, 0);
         if (t->view) { t->view->invalidateTileTextures(); t->view->update(); }
     }
 }
@@ -7317,12 +7313,7 @@ void MainWindow::onAnnotMove(DocTab* t, int page, double dx, double dy) {
     t->visualsCache.remove(page);
     t->visualsRev.remove(page);
     if (baseIsVector(t, page) && t->vecLayers.contains(page) && t->annotMgr && t->doc) {
-        TimedPdfiumLock lk(__FILE__, __LINE__);
-        FPDF_PAGE pg = PageCache::acquire(t->doc->raw(), page);
-        if (pg) {
-            PageCache::PageBorrow _b(t->doc->raw(), page);   // R1: cap doi acquire()
-            t->vecLayers.value(page)->rebuildNoteTiles(t->doc->raw(), pg);
-        }
+        rebuildNoteTilesNonBlocking(t, t->serial, page, 0);
     }
     if (t->view) t->view->invalidateTileTextures();
     refreshAnnotVisuals(t, page);

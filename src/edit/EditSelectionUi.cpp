@@ -487,7 +487,7 @@ struct SelectionUi::Impl {
         if(job) progress->setValue(job->progress.load(std::memory_order_relaxed));
         else if(pickJob) progress->setValue(pickJob->progress.load(std::memory_order_relaxed));
         else if(editJob)progress->setValue(editJob->progress.load(std::memory_order_relaxed));
-        if(!index && !job && !failed && (bindings.loadDocument || bindings.load)) start();
+        if(!index && !job && !editJob && !failed && (bindings.loadDocument || bindings.load)) start();
         if(repaint || (overlay && overlay->size()!=state.viewport->size())) paint();
         if(repaint && !busy())prepareDrag();
     }
@@ -645,7 +645,31 @@ struct SelectionUi::Impl {
         updateBusy();
         auto* watcher=new QFutureWatcher<VectorEditResult>(owner);
         QObject::connect(watcher,&QFutureWatcher<VectorEditResult>::finished,owner,[this,watcher,work,request,source,serial,mutation,wasDirty] {
-            auto result=watcher->result();work->error=result.error;work->redactReport=result.redactReport;watcher->deleteLater();if(editJob==work)editJob.reset();
+            auto result=watcher->result();work->error=result.error;work->redactReport=result.redactReport;watcher->deleteLater();
+            if(result.requiresSignatureWarning){
+                // Keep the edit busy through the modal event loop. A refresh
+                // must not publish another signed document or start an edit
+                // before this warning has been answered.
+                const auto finishEdit=qScopeGuard([&]{
+                    if(editJob==work)editJob.reset();
+                    updateBusy();refresh();
+                });
+                if(mutation && !wasDirty)dirtyDocuments.remove(source.documentId);
+                updateBusy();
+                const auto retryCurrent=[&]{
+                    const auto now=currentView(source.page);
+                    return active() && generation==serial && !work->cancel
+                        && samePage(source,state) && samePage(source,now) && canEdit(now);
+                };
+                if(!retryCurrent())return;
+                const auto answer=QMessageBox::warning(&host,"Signed PDF","Editing this PDF will invalidate its digital signatures. Use Save As to keep the signed original.",QMessageBox::Ok|QMessageBox::Cancel,QMessageBox::Cancel);
+                if(answer!=QMessageBox::Ok || !retryCurrent())return;
+                if(editJob==work)editJob.reset();
+                auto retry=request;retry.acknowledgeSignature=true;
+                queueEdit(std::move(retry),source);
+                return;
+            }
+            if(editJob==work)editJob.reset();
             if(request.kind==VectorEditRequest::Kind::PrepareDrag && pendingEdit){
                 auto pending=std::move(*pendingEdit);pendingEdit.reset();
                 if(generation==serial && samePage(source,state) && queueEdit(std::move(pending.first),pending.second))return;
@@ -678,10 +702,6 @@ struct SelectionUi::Impl {
                     status->setText(result.error);host.setProperty("contentEditError",result.error);publish();
                 }else if(result.hasTextObject && !request.ids.isEmpty())showReplaceTextDialog(request.ids,result);
                 refresh();return;
-            }
-            if(result.requiresSignatureWarning && current){
-                if(QMessageBox::warning(&host,"Signed PDF","Editing this PDF will invalidate its digital signatures. Use Save As to keep the signed original.",QMessageBox::Ok|QMessageBox::Cancel,QMessageBox::Cancel)==QMessageBox::Ok){auto retry=request;retry.acknowledgeSignature=true;queueEdit(retry);}
-                return;
             }
             if(current && !work->cancel){
                 if(!result.error.isEmpty()){status->setText(result.error);host.setProperty("contentEditError",result.error);publish();return;}

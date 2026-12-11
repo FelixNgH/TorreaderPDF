@@ -558,6 +558,12 @@ if(BUILD_TESTS)
     add_test(NAME tr_license COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/TestLicenseAudit.py")
     set_tests_properties(tr_license PROPERTIES TIMEOUT 30)
+    add_test(NAME tr_edit_offline_namespace COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/TestOfflineNamespace.py")
+    set_tests_properties(tr_edit_offline_namespace PROPERTIES TIMEOUT 30)
+    add_test(NAME tr_edit_offline_sources COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/TestOfflineSources.py")
+    set_tests_properties(tr_edit_offline_sources PROPERTIES TIMEOUT 30)
 
     # Core tests stay independent of TorReader/main; L1 UI uses an offscreen host.
     if(NOT TORREADER_NO_PDFIUM)
@@ -774,6 +780,32 @@ if(BUILD_TESTS)
                 ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
                 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
         endforeach()
+        add_test(NAME tr_edit_redact_renderLayers COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditCursor>"
+            "-DTEST_CASE=overlappingPageLayers"
+            "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_redact_renderLayers.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+        set_tests_properties(tr_edit_redact_renderLayers PROPERTIES TIMEOUT 60
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
+        add_test(NAME tr_edit_redact_cancelLayers COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditCursor>"
+            "-DTEST_CASE=cancelsPageLayersWhileWaiting"
+            "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_redact_cancelLayers.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+        set_tests_properties(tr_edit_redact_cancelLayers PROPERTIES TIMEOUT 60
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
+        add_executable(TestRedactViewportReadiness tests/edit/TestRedactViewportReadiness.cpp)
+        target_include_directories(TestRedactViewportReadiness PRIVATE src)
+        target_link_libraries(TestRedactViewportReadiness PRIVATE Qt6::Core Qt6::Test)
+        add_test(NAME tr_edit_redact_viewportReadiness COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:TestRedactViewportReadiness>"
+            "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_redact_viewportReadiness.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+        set_tests_properties(tr_edit_redact_viewportReadiness PROPERTIES TIMEOUT 30
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
         add_executable(RunEditQpdfCheck tests/edit/RunEditQpdfCheck.cpp)
         set_target_properties(RunEditQpdfCheck PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
         target_link_libraries(RunEditQpdfCheck PRIVATE ${QPDF_TARGET})
@@ -920,7 +952,7 @@ if(BUILD_TESTS)
                 ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
                 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
         endforeach()
-        foreach(case commands dragFrames documentSessions documentClose saveOriginalHistory signaturePromptDoesNotReenter)
+        foreach(case commands dragFrames documentSessions documentClose saveOriginalHistory signaturePromptDoesNotReenter signatureEditPromptKeepsSource)
             add_test(NAME tr_edit_l2_ui_${case} COMMAND ${CMAKE_COMMAND}
                 "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditL2Ui>"
                 "-DTEST_CASE=${case}"
@@ -1347,9 +1379,10 @@ if(BUILD_TESTS)
                     ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
             endforeach()
         endif()
-        add_test(NAME tr_edit_offline COMMAND ${CMAKE_COMMAND}
-            -DEDIT_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/src/edit
-            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/CheckOffline.cmake)
+        add_test(NAME tr_edit_offline COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_edit_offline.py"
+            --root "${CMAKE_CURRENT_SOURCE_DIR}")
+        set_tests_properties(tr_edit_offline PROPERTIES TIMEOUT 30)
         if(WIN32)
             add_custom_command(TARGET TestEditL0 POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different

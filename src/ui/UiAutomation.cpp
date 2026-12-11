@@ -5,6 +5,7 @@
 #include "ConvertDialogs.h"
 #include "RedactGeometry.h"
 #include "ContinuousView.h"
+#include "RedactViewportReadiness.h"
 #include "CommandRegistry.h"
 #include "core/AppVersion.h"    // TR-BETA1 — TR_DISPLAY_VERSION cho tiêu đề ui-dump
 #include "BrandTheme.h"
@@ -526,10 +527,12 @@ const [file, query, control, rawPage] = process.argv.slice(1);
 const targetPage = Number(rawPage);
 const result = { pageCount: 0, targetPage, targetPageContainsQuery: false,
   targetPageContainsControl: false, error: "" };
+let loadingTask;
 try {
   const pdfjs = await import(pathToFileURL(process.env.PDFJS_MJS).href);
   const data = new Uint8Array(await readFile(file));
-  const doc = await pdfjs.getDocument({ data, verbosity: 0, isEvalSupported: false }).promise;
+  loadingTask = pdfjs.getDocument({ data, verbosity: 0, isEvalSupported: false });
+  const doc = await loadingTask.promise;
   result.pageCount = doc.numPages;
   for (let i = 1; i <= doc.numPages; i++) {
     const page = await doc.getPage(i);
@@ -541,9 +544,14 @@ try {
       result.targetPageContainsControl = text.includes(control);
     }
   }
-  await doc.destroy();
 } catch (error) {
   result.error = String(error && error.message ? error.message : error).slice(0, 300);
+} finally {
+  try {
+    await loadingTask?.destroy();
+  } catch (error) {
+    result.error ||= String(error && error.message ? error.message : error).slice(0, 300);
+  }
 }
 console.log(JSON.stringify(result));
 if (result.error || !Number.isInteger(result.pageCount) || result.pageCount < 1 ||
@@ -625,7 +633,7 @@ QJsonObject verifyWithPdfJsRender(const QString& source, const QString& output, 
     }
 
     static const QString checker = QString::fromUtf8(R"JS(
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 const [sourcePath, outputPath, query, control, rawPage, rawSelection, rawQueryExpected, rawImageOnly] = process.argv.slice(1);
@@ -634,6 +642,8 @@ const selection = JSON.parse(rawSelection);
 const queryExpected = rawQueryExpected === "true";
 const imageOnly = rawImageOnly === "true";
 const result = { sourcePageCount: 0, outputPageCount: 0, pageWidth: 0, pageHeight: 0,
+  sourceOptionalContentGroupCount: 0, outputOptionalContentGroupCount: 0,
+  optionalContentStatesMatch: false,
   sourceQueryVisible: false, queryMatches: false, controlTextVisible: false,
   sourceInkPixelsInSelection: 0,
   comparedPages: 0, changedPixelsOnOtherPages: 0,
@@ -641,10 +651,13 @@ const result = { sourcePageCount: 0, outputPageCount: 0, pageWidth: 0, pageHeigh
   changedPixelsOutsideSelection: -1, blackFractionInSelection: 0, blackRegionVerified: false,
   error: "" };
 let sourceDocument, outputDocument;
+const loadingTasks = [];
 async function loadDocument(pdfjs, path, standardFontDataUrl) {
   const data = new Uint8Array(await readFile(path));
-  return await pdfjs.getDocument({ data, verbosity: 0, isEvalSupported: false,
-    standardFontDataUrl }).promise;
+  const task = pdfjs.getDocument({ data, verbosity: 0, isEvalSupported: false,
+    standardFontDataUrl });
+  loadingTasks.push(task);
+  return await task.promise;
 }
 async function renderPage(document, canvasModule, number) {
   const page = await document.getPage(number);
@@ -660,16 +673,28 @@ async function renderPage(document, canvasModule, number) {
   return { image, width: canvas.width, height: canvas.height, viewport,
     items: textContent.items, text, pageCount };
 }
+async function optionalContentStates(document) {
+  const config = await document.getOptionalContentConfig();
+  // Object references may be renumbered by Save; compare the named layers'
+  // rendering intent and current visibility instead of PDF object numbers.
+  const groups = typeof config[Symbol.iterator] === "function"
+    ? Array.from(config, ([, group]) => group) : Object.values(config.getGroups() || {});
+  return groups.map(group =>
+    JSON.stringify([group.name, group.intent, group.visible])).sort();
+}
 function clippedRect(x1, y1, x2, y2, width, height, margin = 0) {
   return { left: Math.max(0, Math.floor(Math.min(x1, x2)) - margin),
     top: Math.max(0, Math.floor(Math.min(y1, y2)) - margin),
     right: Math.min(width, Math.ceil(Math.max(x1, x2)) + margin),
     bottom: Math.min(height, Math.ceil(Math.max(y1, y2)) + margin) };
 }
+function viewportRect(viewport, x1, y1, x2, y2) {
+  return [...viewport.convertToViewportPoint(x1, y1), ...viewport.convertToViewportPoint(x2, y2)];
+}
 function textRects(items, viewport, width, height, text) {
   return items.filter(item => typeof item.str === "string" && item.str.includes(text)).map(item => {
-    const r = viewport.convertToViewportRectangle([item.transform[4], item.transform[5],
-      item.transform[4] + item.width, item.transform[5] + item.height]);
+    const r = viewportRect(viewport, item.transform[4], item.transform[5],
+      item.transform[4] + item.width, item.transform[5] + item.height);
     return clippedRect(r[0], r[1], r[2], r[3], width, height, 1);
   });
 }
@@ -694,6 +719,12 @@ try {
     loadDocument(pdfjs, sourcePath, standardFontDataUrl),
     loadDocument(pdfjs, outputPath, standardFontDataUrl)
   ]);
+  const [sourceLayers, outputLayers] = await Promise.all([
+    optionalContentStates(sourceDocument), optionalContentStates(outputDocument)
+  ]);
+  result.sourceOptionalContentGroupCount = sourceLayers.length;
+  result.outputOptionalContentGroupCount = outputLayers.length;
+  result.optionalContentStatesMatch = JSON.stringify(sourceLayers) === JSON.stringify(outputLayers);
   const [before, after] = await Promise.all([
     renderPage(sourceDocument, canvasModule, pageNumber),
     renderPage(outputDocument, canvasModule, pageNumber)
@@ -704,8 +735,8 @@ try {
   result.pageWidth = before.width;
   result.pageHeight = before.height;
   if (before.width !== after.width || before.height !== after.height) throw new Error("Rendered page dimensions differ");
-  const selectionCorners = before.viewport.convertToViewportRectangle([selection[0], selection[1],
-    selection[0] + selection[2], selection[1] + selection[3]]);
+  const selectionCorners = viewportRect(before.viewport, selection[0], selection[1],
+    selection[0] + selection[2], selection[1] + selection[3]);
   const selected = clippedRect(selectionCorners[0], selectionCorners[1], selectionCorners[2],
     selectionCorners[3], before.width, before.height);
   const selectedInterior = { left: Math.min(selected.right, selected.left + 2),
@@ -736,6 +767,7 @@ try {
     && outputControlRects.some(rect => countDark(after.image, after.width, rect) > 0)
     && controlRegionChangedPixels === 0);
   let changedPixels = 0, changedPixelsInsideSelection = 0, changedPixelsOutsideSelection = 0;
+  let outsideLeft = before.width, outsideTop = before.height, outsideRight = 0, outsideBottom = 0;
   let black = 0, selectedPixels = 0;
   for (let y = 0; y < before.height; y++) for (let x = 0; x < before.width; x++) {
     const offset = (y * before.width + x) * 4;
@@ -752,15 +784,40 @@ try {
       changedPixels++;
       if (inside) changedPixelsInsideSelection++;
       if (x < expectedChange.left || x >= expectedChange.right
-          || y < expectedChange.top || y >= expectedChange.bottom) changedPixelsOutsideSelection++;
+        || y < expectedChange.top || y >= expectedChange.bottom) {
+        changedPixelsOutsideSelection++;
+        outsideLeft = Math.min(outsideLeft, x); outsideTop = Math.min(outsideTop, y);
+        outsideRight = Math.max(outsideRight, x + 1); outsideBottom = Math.max(outsideBottom, y + 1);
+      }
     }
   }
   result.changedPixels = changedPixels;
   result.changedPixelsInsideSelection = changedPixelsInsideSelection;
   result.changedPixelsOutsideSelection = changedPixelsOutsideSelection;
+  result.outsideDifferenceBoundsPx = changedPixelsOutsideSelection
+    ? [outsideLeft, outsideTop, outsideRight - outsideLeft, outsideBottom - outsideTop] : [];
+  if (changedPixelsOutsideSelection) {
+    try {
+      // Keep lossless crops from this same comparison after the temporary PDF
+      // is removed. The margin only frames diagnostics; comparison stays exact.
+      const crop = clippedRect(outsideLeft, outsideTop, outsideRight, outsideBottom,
+        before.width, before.height, 4);
+      for (const [name, image] of [["before", before.image], ["after", after.image]]) {
+        const canvas = canvasModule.createCanvas(crop.right - crop.left, crop.bottom - crop.top);
+        canvas.getContext("2d").putImageData(new canvasModule.ImageData(image, before.width, before.height),
+          -crop.left, -crop.top);
+        const path = resolve(dirname(outputPath), `redact-pdfjs-outside-${name}.png`);
+        await writeFile(path, canvas.toBuffer("image/png"));
+        result[`outsideDifference${name === "before" ? "Before" : "After"}Capture`] = path;
+      }
+      result.outsideDifferenceCropPx = [crop.left, crop.top, crop.right - crop.left, crop.bottom - crop.top];
+    } catch (error) {
+      result.outsideDifferenceDiagnosticError = String(error && error.message ? error.message : error).slice(0, 500);
+    }
+  }
   result.blackFractionInSelection = selectedPixels ? black / selectedPixels : 0;
   result.blackRegionVerified = selectedPixels > 0 && result.blackFractionInSelection >= 0.95;
-  if (imageOnly && before.pageCount === after.pageCount) {
+  if (before.pageCount === after.pageCount) {
     for (let number = 1; number <= before.pageCount; ++number) {
       if (number === pageNumber) continue;
       const [original, saved] = await Promise.all([
@@ -780,14 +837,21 @@ try {
     : result.sourceQueryVisible;
   result.verified = before.pageCount === after.pageCount && visibleSource
     && result.queryMatches && result.blackRegionVerified && changedPixelsOutsideSelection === 0
-    && result.controlTextVisible && result.changedPixelsOnOtherPages === 0;
-  if (!result.verified) result.error = "PDF.js render comparison found missing source ink, a non-black selection, or changes outside the selected region/on other pages";
+    && result.controlTextVisible && result.changedPixelsOnOtherPages === 0
+    && result.comparedPages === before.pageCount && result.optionalContentStatesMatch;
+  if (!result.verified) result.error = "PDF.js render comparison found missing source ink, a non-black selection, or changes outside the selected region/on other pages or layers";
 } catch (error) {
   result.error = String(error && error.message ? error.message : error).slice(0, 500);
   process.exitCode = 1;
 } finally {
-  await sourceDocument?.destroy();
-  await outputDocument?.destroy();
+  for (const task of loadingTasks) {
+    try {
+      await task.destroy();
+    } catch (error) {
+      result.error ||= String(error && error.message ? error.message : error).slice(0, 500);
+      process.exitCode = 1;
+    }
+  }
 }
 console.log(JSON.stringify(result));
 )JS");
@@ -826,6 +890,8 @@ console.log(JSON.stringify(result));
     if (parseError.error == QJsonParseError::NoError && document.isObject()) {
         const QJsonObject parsed = document.object();
         for (const QString& key : {QStringLiteral("sourcePageCount"), QStringLiteral("outputPageCount"),
+                 QStringLiteral("sourceOptionalContentGroupCount"), QStringLiteral("outputOptionalContentGroupCount"),
+                 QStringLiteral("optionalContentStatesMatch"),
                  QStringLiteral("pageWidth"), QStringLiteral("pageHeight"),
                  QStringLiteral("sourceQueryVisible"), QStringLiteral("queryMatches"),
                  QStringLiteral("sourceInkPixelsInSelection"),
@@ -833,6 +899,9 @@ console.log(JSON.stringify(result));
                  QStringLiteral("controlTextVisible"), QStringLiteral("controlRegionChangedPixels"),
                  QStringLiteral("changedPixels"), QStringLiteral("changedPixelsInsideSelection"),
                  QStringLiteral("changedPixelsOutsideSelection"), QStringLiteral("blackFractionInSelection"),
+                 QStringLiteral("outsideDifferenceBoundsPx"), QStringLiteral("outsideDifferenceCropPx"),
+                 QStringLiteral("outsideDifferenceBeforeCapture"), QStringLiteral("outsideDifferenceAfterCapture"),
+                 QStringLiteral("outsideDifferenceDiagnosticError"),
                  QStringLiteral("blackRegionVerified"), QStringLiteral("error")})
             if (parsed.contains(key)) result[key] = parsed.value(key);
     }
@@ -2376,6 +2445,11 @@ int run(QApplication& app)
             };
             const auto fail = [&](const QString& message) {
                 result[QStringLiteral("error")] = message;
+                if (result.contains(QStringLiteral("sourceSha256Before"))) {
+                    result[QStringLiteral("sourceSha256After")] = QString::fromLatin1(hashFile(source));
+                    result[QStringLiteral("sourceUnchanged")] = result.value(QStringLiteral("sourceSha256After"))
+                        == result.value(QStringLiteral("sourceSha256Before"));
+                }
                 result[QStringLiteral("outputRemovedAfterFailure")] = outputExistedBefore
                     ? QFileInfo::exists(output)
                     : removeOutput();
@@ -2539,7 +2613,8 @@ int run(QApplication& app)
             automationTimer.start();
             QObject::connect(&automate, &QTimer::timeout, &automate, [&] {
                 if (automationTimer.elapsed() > editTimeoutMs) {
-                    automationError = QStringLiteral("Redact UI automation timed out at stage %1").arg(stage);
+                    if (automationError.isEmpty())
+                        automationError = QStringLiteral("Redact UI automation timed out at stage %1").arg(stage);
                     if (auto* timedModal = QApplication::activeModalWidget()) timedModal->close();
                     if (auto* timedDialog = w->findChild<QDialog*>(QStringLiteral("redactDialog")))
                         timedDialog->reject();
@@ -2576,8 +2651,19 @@ int run(QApplication& app)
                         stage = 5;
                         message->accept();
                     } else {
-                        if (!message->text().startsWith(QStringLiteral("Redaction applied.")))
+                        if (!message->text().startsWith(QStringLiteral("Redaction applied."))) {
                             automationError = message->text();
+                            result[QStringLiteral("redactFailureMessage")] = automationError;
+                            const QString capture = directory.filePath(QStringLiteral("redact-ui-failure.png"));
+                            if (message->grab().save(capture))
+                                result[QStringLiteral("failureCapture")] = capture;
+                            // An unsuccessful Apply keeps the dialog open for
+                            // the user. End this test attempt after the warning
+                            // unwinds, preserving its actual error instead of
+                            // waiting for a later generic automation timeout.
+                            if (auto* failedDialog = w->findChild<QDialog*>(QStringLiteral("redactDialog")))
+                                QTimer::singleShot(0, failedDialog, &QDialog::reject);
+                        }
                         message->accept();
                     }
                     return;
@@ -2989,15 +3075,33 @@ int run(QApplication& app)
                 view->centerContentEditPoint(hit.page, display.center());
                 QElapsedTimer paintTimer;
                 paintTimer.start();
+                qint64 lastReadinessSampleMs = -1000;
+                QJsonArray viewportReadinessSamples;
                 while (paintTimer.elapsed() < 15000) {
                     // Opening the copy can finish its layout/scroll restoration
                     // after the initial centering request.
                     view->centerContentEditPoint(hit.page, display.center());
                     spin(50);
                     auto* tab = w->currentTabForProbe();
-                    if (!tab || !tab->renderer || !tab->renderer->waitIdle(0)
-                        || tab->renderer->isContinuousPageActive(hit.page)
-                        || !view->hasPageImage(hit.page) || view->renderPending()) continue;
+                    const bool hasRenderer = tab && tab->renderer;
+                    const bool pageRenderActive = hasRenderer
+                        && tab->renderer->isContinuousPageActive(hit.page);
+                    const bool hasAcceptedImage = view->hasPageImage(hit.page);
+                    const bool viewRenderPending = view->renderPending();
+                    if (paintTimer.elapsed() - lastReadinessSampleMs >= 1000) {
+                        QJsonObject sample = view->probeStartupState(hit.page);
+                        sample[QStringLiteral("elapsedMs")] = paintTimer.elapsed();
+                        sample[QStringLiteral("pageRenderActive")] = pageRenderActive;
+                        sample[QStringLiteral("viewRenderPending")] = viewRenderPending;
+                        viewportReadinessSamples.append(sample);
+                        lastReadinessSampleMs = paintTimer.elapsed();
+                    }
+                    // A reopened continuous view may start a neighbor render as soon
+                    // as the primary page is accepted.  The viewport assertion is
+                    // page-local: waiting for every renderer pool here makes a ready
+                    // page fail merely because an adjacent page is still rendering.
+                    if (!hasRenderer || !redactui::viewportReadyForPage(
+                            pageRenderActive, hasAcceptedImage, viewRenderPending)) continue;
                     const auto viewportImage = view->viewport()->grab().toImage();
                     const double dpr = viewportImage.devicePixelRatio();
                     QTransform pixels;
@@ -3015,8 +3119,10 @@ int run(QApplication& app)
                         break;
                     }
                 }
-                if (!result.value(QStringLiteral("reopenedViewportVerified")).toBool())
+                if (!result.value(QStringLiteral("reopenedViewportVerified")).toBool()) {
                     result[QStringLiteral("reopenedViewportFailureState")] = view->probeStartupState(hit.page);
+                    result[QStringLiteral("reopenedViewportReadinessSamples")] = viewportReadinessSamples;
+                }
             }
 #endif
             const QByteArray sourceAfter = hashFile(source);

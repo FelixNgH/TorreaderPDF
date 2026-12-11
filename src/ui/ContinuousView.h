@@ -448,6 +448,21 @@ private:
     // m_pageImageZoom giả ⇒ settle timer không vẽ lại ⇒ trang sai vĩnh viễn). docGen tăng ở MỌI
     // setDocument/clearDocument ⇒ định danh tài liệu gắn vào gen. Chỉ-tăng, không reset.
     quint64 m_contDocGen = 0;
+    // Passive worker progress survives document switches and superseded images,
+    // so a pending page can be distinguished from earlier jobs ahead of it.
+    struct ContinuousConversionProgress {
+        int page;
+        int sourceWidth;
+        int sourceHeight;
+        int outputWidth;
+        quint64 docGen;
+        quint64 storeGen;
+        QElapsedTimer elapsed;
+        std::atomic<qint64> workerStartedMs{-1};
+        std::atomic<qint64> workerFinishedMs{-1};
+        std::atomic<quintptr> workerThreadId{0};
+        std::atomic<int> workerPriority{-1};
+    };
     struct PendingContinuousConversion {
         qint64 imageKey;
         int outputWidth;
@@ -456,6 +471,7 @@ private:
         quint64 storeGen;
     };
     QHash<int, PendingContinuousConversion> m_contConversions;
+    QList<std::shared_ptr<ContinuousConversionProgress>> m_contConversionJobs;
     // LƯỢT 37: bằng chứng cho probe bước O — đếm thu nhỏ đang chạy + số lần guard bỏ bản cũ.
     int   m_contDownscaleInFlight = 0;
     qint64 m_contStaleDrops = 0;
