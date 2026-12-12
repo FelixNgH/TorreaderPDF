@@ -2185,7 +2185,8 @@ int run(QApplication& app)
         }
         const QString settingsDir = argValue(args, QStringLiteral("--ui-settings-dir"));
         if (!settingsDir.isEmpty()) {
-            QDir().mkpath(settingsDir);
+            if (!QDir().mkpath(settingsDir)) return 3;
+            QSettings::setDefaultFormat(QSettings::IniFormat);
             QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDir);
         }
         int width = editE18?1920:1280;

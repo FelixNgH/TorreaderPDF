@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 option(TR_EDIT_BETA "Build the isolated offline Edit PDF beta" OFF)
+option(TR_EDIT_RUN_EDGE_TESTS "Register known Redact edge-limit tests" OFF)
 if(TR_EDIT_BETA)
     project(TorReader VERSION 2.6.0 LANGUAGES CXX)
 else()
@@ -525,6 +526,10 @@ if(NOT TORREADER_NO_PDFIUM)
     target_link_libraries(tr_edit_license PUBLIC Qt6::Core PRIVATE OpenSSL::Crypto)
     target_link_libraries(TorReader PRIVATE tr_edit_license)
     find_package(harfbuzz CONFIG REQUIRED)
+    # Distribution packages use harfbuzz::subset; vcpkg uses harfbuzz-subset.
+    if(NOT TARGET harfbuzz::harfbuzz-subset AND TARGET harfbuzz::subset)
+        add_library(harfbuzz::harfbuzz-subset ALIAS harfbuzz::subset)
+    endif()
     find_package(Clipper2 CONFIG REQUIRED)
     add_library(tr_edit STATIC src/edit/PdfContentEdit.cpp src/edit/EditSelection.cpp
         src/edit/EditVectorContent.cpp src/edit/EditText.cpp src/edit/EditPageEffects.cpp src/edit/EditRedact.cpp)
@@ -542,7 +547,6 @@ if(NOT TORREADER_NO_PDFIUM)
     if(WIN32)
         target_compile_definitions(tr_edit PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     endif()
-    target_link_libraries(TorReader PRIVATE tr_edit)
     target_sources(TorReader PRIVATE src/ui/MainWindowEdit.cpp)
     add_dependencies(TorReader tr_edit_module)
 endif()
@@ -576,6 +580,7 @@ if(BUILD_TESTS)
             tr_edit Qt6::Test pdfium ${QPDF_TARGET})
         add_executable(TestEditRedact tests/edit/TestEditRedact.cpp src/core/PdfRedact.cpp)
         target_link_libraries(TestEditRedact PRIVATE tr_edit Qt6::Test pdfium ${QPDF_TARGET})
+        add_dependencies(TestEditRedact tr_edit_module)
         add_executable(TestRedactUi tests/edit/TestRedactUi.cpp)
         target_include_directories(TestRedactUi PRIVATE src)
         target_link_libraries(TestRedactUi PRIVATE Qt6::Core Qt6::Gui Qt6::Test)
@@ -601,6 +606,45 @@ if(BUILD_TESTS)
             "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_redact.txt"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
         set_tests_properties(tr_redact PROPERTIES TIMEOUT 120)
+        if(TR_EDIT_RUN_EDGE_TESTS)
+            set(TR_REDACT_EDGE_CASES
+                preservesThinStrokePixelsAfterCut:diagonal
+                preservesThinStrokePixelsAfterCut:closed
+                preservesThinStrokePixelsAfterCut:round-diagonal
+                preservesThinStrokePixelsAfterCut:round-closed
+                preservesThinStrokePixelsAfterCut:triangulated-fill
+                preservesThinStrokePixelsAfterCut:integer-diagonal
+                preservesThinStrokePixelsAfterCut:integer-round-diagonal
+                preservesAxisStrokePaintAfterCut:vertical
+                preservesAxisStrokePaintAfterCut:reverse-vertical
+                preservesAxisStrokePaintAfterCut:vertical-interior-below
+                preservesAxisStrokePaintAfterCut:vertical-interior-above
+                preservesAxisStrokePaintAfterCut:compound-below
+                preservesAxisStrokePaintAfterCut:compound-above
+                preservesFillCoverageAtFractionalCut:nonzero-below
+                preservesFillCoverageAtFractionalCut:nonzero-above
+                preservesFillCoverageAtFractionalCut:even-odd-below
+                preservesFillCoverageAtFractionalCut:even-odd-above
+                preservesFillCoverageAtFractionalCut:nonzero-dash-gap-below
+                preservesFillCoverageAtFractionalCut:nonzero-dash-gap-above
+                preservesFillCoverageAtFractionalCut:even-odd-dash-gap-below
+                preservesFillCoverageAtFractionalCut:even-odd-dash-gap-above
+                preservesFillCoverageAtFractionalCut:stroke-outline-open-below
+                preservesFillCoverageAtFractionalCut:stroke-outline-open-above
+                preservesFillCoverageAtFractionalCut:stroke-outline-closed-below
+                preservesFillCoverageAtFractionalCut:stroke-outline-closed-above
+                preservesStrokeMiterLimitAfterCut:bevel-at-limit-4
+                preservesStrokeMiterLimitAfterCut:miter-at-limit-5
+                preservesStrokeMiterLimitAfterCut:default-limit-10)
+            string(JOIN "," TR_REDACT_EDGE_CASES_ARGUMENT ${TR_REDACT_EDGE_CASES})
+            add_test(NAME tr_redact_edge COMMAND ${CMAKE_COMMAND}
+                "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditRedact>"
+                "-DTEST_CASES=${TR_REDACT_EDGE_CASES_ARGUMENT}"
+                "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_redact_edge.txt"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+            set_tests_properties(tr_redact_edge PROPERTIES TIMEOUT 120
+                LABELS "edge;heavy" ENVIRONMENT "TR_REDACT_EDGE_TESTS=1")
+        endif()
         if(WIN32)
             target_compile_definitions(tr_edit PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
             target_compile_definitions(TestEditL0 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -796,6 +840,14 @@ if(BUILD_TESTS)
         set_tests_properties(tr_edit_redact_cancelLayers PROPERTIES TIMEOUT 60
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
+        add_test(NAME tr_edit_redact_cancelVectorSlices COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditCursor>"
+            "-DTEST_CASE=cancelsVectorLayerBetweenPdfiumSlices"
+            "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_redact_cancelVectorSlices.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+        set_tests_properties(tr_edit_redact_cancelVectorSlices PROPERTIES TIMEOUT 60
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
         add_executable(TestRedactViewportReadiness tests/edit/TestRedactViewportReadiness.cpp)
         target_include_directories(TestRedactViewportReadiness PRIVATE src)
         target_link_libraries(TestRedactViewportReadiness PRIVATE Qt6::Core Qt6::Test)
@@ -844,6 +896,10 @@ if(BUILD_TESTS)
             SKIP_RETURN_CODE 77 SKIP_REGULAR_EXPRESSION "SKIP")
         set_tests_properties(tr_edit_l2_heavyVector PROPERTIES TIMEOUT 1800
             SKIP_RETURN_CODE 77 SKIP_REGULAR_EXPRESSION "SKIP")
+        # Qt 6.10 distributions provide the private headers as a separate package.
+        if(NOT TARGET Qt6::CorePrivate)
+            find_package(Qt6 REQUIRED COMPONENTS CorePrivate)
+        endif()
         add_executable(TestEditL1Ui tests/edit/TestEditL1Ui.cpp)
         target_include_directories(TestEditL1Ui PRIVATE src)
         target_link_libraries(TestEditL1Ui PRIVATE tr_edit_ui Qt6::Widgets Qt6::Test Qt6::CorePrivate pdfium)
@@ -1042,13 +1098,15 @@ if(BUILD_TESTS)
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/ExtractThumbnailWorkers.py"
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/ThumbnailPanel.cpp"
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/ThumbnailPanel.h" "${TR_EDIT_THUMB_WORKERS}"
+                    --content-sizes "${CMAKE_CURRENT_SOURCE_DIR}/src/core/ThumbnailRenderPool.cpp"
                 DEPENDS src/ui/ThumbnailPanel.cpp src/ui/ThumbnailPanel.h
+                    src/core/ThumbnailRenderPool.cpp
                     tests/edit/ExtractThumbnailWorkers.py VERBATIM)
             add_executable(TestEditThumbnailWorkers tests/edit/TestEditThumbnailWorkers.cpp
                 "${TR_EDIT_THUMB_WORKERS}")
             target_include_directories(TestEditThumbnailWorkers PRIVATE
                 "${CMAKE_CURRENT_BINARY_DIR}" src "${PDFIUM_DIR}/include")
-            target_link_libraries(TestEditThumbnailWorkers PRIVATE Qt6::Core Qt6::Concurrent Qt6::Test)
+            target_link_libraries(TestEditThumbnailWorkers PRIVATE Qt6::Core Qt6::Concurrent Qt6::Test ${QPDF_TARGET})
             if(WIN32)
                 target_compile_definitions(TestEditThumbnailWorkers PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
             endif()
@@ -1275,9 +1333,14 @@ if(BUILD_TESTS)
             set_tests_properties(tr_edit_cli_version PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE
                 ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
                 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;PATH=path_list_prepend:${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/bin")
+            set(TR_NAVPANE_APPLICATION_NAME "TorReader PDF")
+            if(TR_EDIT_BETA)
+                set(TR_NAVPANE_APPLICATION_NAME "TorReader Edit PDF Pro")
+            endif()
             add_test(NAME tr_loi19_navigationPaneRestoresWidth COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunNavigationPaneRegression.py"
                 --app "$<TARGET_FILE:TorReader>"
+                --application-name "${TR_NAVPANE_APPLICATION_NAME}"
                 --scratch-root "${CMAKE_BINARY_DIR}/loi19-navigation-pane")
             set_tests_properties(tr_loi19_navigationPaneRestoresWidth PROPERTIES
                 TIMEOUT 300 RUN_SERIAL TRUE

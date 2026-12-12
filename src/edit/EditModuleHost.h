@@ -1,5 +1,6 @@
 #pragma once
 
+#include "EditLibraryHooks.h"
 #include "EditSelectionUi.h"
 #include <QCoreApplication>
 #include <QDir>
@@ -8,13 +9,6 @@
 #include <QMutex>
 
 namespace tr::edit {
-
-// Host-owned PDFium lifetime and lock; no document/view crosses into a worker.
-struct SelectionLibraryHooks {
-    void (*addRef)() = nullptr;
-    void (*release)() = nullptr;
-    QMutex* mutex = nullptr;
-};
 
 // This small host adapter links only Qt. The engine and UI live in the optional
 // module, including the default loader and its worker-owned editing session.

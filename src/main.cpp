@@ -813,6 +813,16 @@ static int trMainImpl(int argc, char* argv[]) {
     app.setOrganizationName("Loc Nguyen Huy");
     app.setOrganizationDomain("torreader.cloud");
     trstartup::configureAuditProfile();
+    const QStringList uiArguments = QCoreApplication::arguments();
+    if (UiAutomation::requested(uiArguments)) {
+        const int settingsOption = uiArguments.indexOf(QStringLiteral("--ui-settings-dir"));
+        const QString settingsDirectory = uiArguments.value(settingsOption + 1);
+        if (settingsOption >= 0 && !settingsDirectory.isEmpty()) {
+            if (!QDir().mkpath(settingsDirectory)) return 3;
+            QSettings::setDefaultFormat(QSettings::IniFormat);
+            QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDirectory);
+        }
+    }
     installTextLog();
     trstartup::mark("text-log-ready");
 #ifndef TORREADER_NO_PDFIUM

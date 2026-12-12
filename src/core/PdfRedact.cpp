@@ -8,7 +8,7 @@
 #include "PdfRedact.h"
 #include "PdfDocument.h"
 #include "PdfiumLock.h"
-#include "edit/EditRedact.h"
+#include "edit/EditRedactHost.h"
 
 #include <QFileInfo>
 
@@ -102,15 +102,8 @@ int textCharsIn(const QString& path, int pageIndex, const QRectF& rectPt, QStrin
 
 bool apply(const QString& src, const QVector<Box>& boxes, bool drawBlack, const QString& out,
            Report* rep, QString* err) {
-    QMutexLocker lock(&s_pdfiumMutex);
-    auto session = tr::edit::EditDocument::openCopy(src, err);
-    if (!session) return false;
-    auto operation = std::make_unique<tr::edit::Redact>(boxes, drawBlack);
-    const auto* result = operation.get();
-    if (!session->opLog().execute(std::move(operation), err)
-        || !session->saveAs(out, tr::edit::SaveMode::NewFile, err)) return false;
-    if (rep) *rep = result->report();
-    return true;
+    return tr::edit::applyRedactModule(src, boxes, drawBlack, out, rep,
+        {&PdfDocument::libAddRef, &PdfDocument::libRelease, &s_pdfiumMutex}, err);
 }
 
 }  // namespace pdfredact
