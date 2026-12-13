@@ -6,6 +6,7 @@
 #  define WIN32_LEAN_AND_MEAN
 #endif
 #include "PdfRedact.h"
+#include "PdfiumLock.h"
 #include "PdfDocument.h"
 #include "PdfiumLock.h"
 #include "edit/EditRedactHost.h"
@@ -29,6 +30,7 @@ QVector<Hit> findText(const QString& path, const QString& query, bool matchCase,
         return hits;
     }
     QMutexLocker lk(&s_pdfiumMutex);
+    TR_HOLDER_TAG();
     for (int p = 0; p < doc.pageCount() && hits.size() < maxHits; ++p) {
         FPDF_PAGE page = FPDF_LoadPage(doc.raw(), p);
         if (!page) continue;
@@ -81,6 +83,7 @@ int textCharsIn(const QString& path, int pageIndex, const QRectF& rectPt, QStrin
     if (pageIndex < 0 || pageIndex >= doc.pageCount()) return -1;
     int inside = 0;
     QMutexLocker lk(&s_pdfiumMutex);
+    TR_HOLDER_TAG();
     FPDF_PAGE page = FPDF_LoadPage(doc.raw(), pageIndex);
     if (!page) return -1;
     FPDF_TEXTPAGE tp = FPDFText_LoadPage(page);

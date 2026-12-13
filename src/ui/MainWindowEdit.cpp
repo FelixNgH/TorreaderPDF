@@ -6,6 +6,7 @@
 #include "edit/EditLicenseUi.h"
 #include "edit/EditModuleHost.h"
 #include "core/EditPhaseAudit.h"
+#include "ui/SharpDirtyRegion.h"
 #include <QFileInfo>
 #include <QDateTime>
 #include <QDebug>
@@ -31,16 +32,18 @@ void MainWindow::setupContentEditing() {
         if(auto* layout=bindings.mainToolbar->layout())layout->setContentsMargins(1,1,1,1);
     }
     bindings.editMenu=findChild<QMenu*>(QStringLiteral("mainEditMenu"));
-    const auto preparePage=[this](DocTab* tab,int page){
+    // dropContinuous=false: duong va Continuous se tu quyet (patch bbox hoac invalidate sau khi ghi noi dung).
+    const auto preparePage=[this](DocTab* tab,int page,bool dropContinuous=true,bool keepSharp=false){
         tr::editphase::Scope phase("prepare-page",tab?tab->serial:0,0,page);
         if(!tab || !tab->renderer || page<0 || tab->renderer->isContentEditingPage(page))return;
         tab->renderer->setContentEditingPage(page);
         tab->forceRasterPages.insert(page);tab->vecLayers.remove(page);
         tab->vecGen->fetch_add(1);tab->torvecDirty.insert(page);
         if(tab->view && tab->view->currentPage()==page){
-            tab->view->setVectorLayer({});tab->view->invalidateSharp();tab->view->invalidateTiles();
+            tab->view->setVectorLayer({});if(!keepSharp)tab->view->invalidateSharp();tab->view->invalidateTiles();
         }
-        if(m_continuousView && m_continuousView->document()==tab->doc.get())
+        // BETA-109: lan sua dau tien cua trang KHONG duoc xoa anh net Continuous truoc khi vá (xem contentChanged).
+        if(dropContinuous && m_continuousView && m_continuousView->document()==tab->doc.get())
             m_continuousView->invalidatePage(page);
         if(tab==currentTab() && m_fastMode && m_continuousView && m_continuousView->isVisible()){
             m_continuousView->datLaiLenhVeTrang(page);
@@ -83,6 +86,15 @@ void MainWindow::setupContentEditing() {
         auto* tab=currentTab();
         return tab && tab->view?tab->view->currentPage():-1;
     };
+    // Comments/markup stay selectable under Edit: a press on a markup hit with no
+    // nearer PDF content is handed back to the viewer. Paged view only; the
+    // continuous fast mode keeps Edit-owned pointer handling for now.
+    bindings.markupAt=[this](const QPoint& point) {
+        if(m_fastMode && m_continuousView && m_continuousView->isVisible()) return false;
+        auto* tab=currentTab();
+        if(!tab || !tab->view || tab->view->currentPage()<0) return false;
+        return markupHitAt(tab,tab->view->currentPage(),tab->view->widgetToPdf(QPointF(point)));
+    };
     bindings.activate=[this,preparePage] {
         tr::editphase::Scope phase("activate");
         if(m_handAct) m_handAct->trigger();
@@ -90,23 +102,64 @@ void MainWindow::setupContentEditing() {
         if(m_continuousView) {m_continuousView->clearSelectionRects();m_continuousView->clearSelectedAnnot();}
         if(auto* tab=currentTab())preparePage(tab,m_fastMode && m_continuousView && m_continuousView->isVisible()?m_continuousView->currentPage():tab->currentPage);
     };
-    bindings.contentChanged=[this,preparePage](const SelectionViewState& source,const QHash<int,QByteArray>& pages,bool discard){
+    bindings.contentChanged=[this,preparePage](const SelectionViewState& source,const QHash<int,QByteArray>& pages,bool discard,const QVector<QRectF>& removedBoundsPt,const EditDirtyPatch& dirty){
         DocTab* tab=nullptr;for(auto* candidate:m_openDocs)if(candidate && candidate->serial==source.documentId){tab=candidate;break;}
         if(!tab || !tab->renderer || !tab->doc || tab->doc->filePath()!=source.path)return;
         const auto changed=discard?tab->renderer->editedPages():pages.keys();
         for(int page:changed){
-            preparePage(tab,page);
+            // BETA-89: Delete tren trang dang xem co anh net phu vung bbox ⇒ chi ve lai vung bbox
+            // va dan vao anh net (giu anh net). Con lai van theo duong cu.
+            QRect patch;
+            if(!discard && !removedBoundsPt.isEmpty() && tab->view && tab->view->currentPage()==page){
+                const QSizeF pt=tab->view->pageSizePt();const double z=tab->view->zoom();
+                const QSize pagePx(qRound(pt.width()*z),qRound(pt.height()*z));
+                for(const auto& b:removedBoundsPt){
+                    const QRect r=tr::ui::pdfBoundsToPixels(b,pt.height(),z,pagePx);
+                    if(!r.isEmpty())patch=patch.isNull()?r:patch.united(r);
+                }
+                if(!patch.isNull() && !tab->view->sharpCovers(page,patch))patch=QRect();
+            }
+            // BETA-128 step 1 (UI): Delete's dirty rectangle was rendered by the edit worker from the live
+            // page at this view's zoom. Paste it into the sharp image; the renderer is not asked to re-render it.
+            const bool dirtyApplied=!discard && dirty.page==page && !dirty.image.isNull() && tab->view
+                && tab->view->currentPage()==page && qAbs(dirty.zoom-tab->view->zoom())<1e-6
+                && tab->view->sharpCovers(page,dirty.px);
+            if(dirtyApplied)patch=dirty.px;
+            // BETA-109: Continuous se vá bbox (hoac tu invalidate neu khong vá duoc) ⇒ khong de preparePage xoa anh net truoc.
+            const bool continuousPatch=!discard && !removedBoundsPt.isEmpty() && changed.size()==1 && m_fastMode
+                && m_continuousView && m_continuousView->isVisible() && tab==currentTab()
+                && m_continuousView->document()==tab->doc.get();
+            preparePage(tab,page,!continuousPatch,dirtyApplied);
             tab->renderer->setPageContent(page,discard?QByteArray():pages.value(page));
+            // DE renderer-bytes contract step 2: bytes applied synchronously here, so acknowledge the
+            // revision just set. An async byte job will acknowledge the revision it was built for.
+            tab->renderer->acknowledgeContentBytes(page,tab->renderer->contentRevision(page));
             tab->vecLayers.remove(page);tab->forceRasterPages.insert(page);tab->torvecDirty.insert(page);
             tab->vecGen->fetch_add(1);
             if(tab->view && tab->view->currentPage()==page){
-                tab->view->setVectorLayer({});tab->view->invalidateSharp();tab->view->invalidateTiles();
+                tab->view->setVectorLayer({});
+                // BETA-90: nhanh patch KHONG goi invalidateTiles(): tile khong duoc ve, nhung
+                // scheduleTiles() se yeu cau render ca khung nhin va setRegion thay ca anh net.
+                if(patch.isNull()){tab->view->invalidateSharp();tab->view->invalidateTiles();}
+                else if(dirtyApplied){
+                    tab->view->applySharpPatch(page,tab->view->zoom(),patch,dirty.image);
+                }
+                else{
+                    tab->view->expectSharpPatch(patch);
+                    tab->renderer->requestRegion(page,tab->view->zoom(),patch);
+                }
             }
             // Continuous keeps its page/sharp caches across Single mode. Drop
             // the old revision even while hidden; otherwise returning to it
             // can show the pixels from before an edit/Undo in Single mode.
-            if(m_continuousView && m_continuousView->document()==tab->doc.get())
-                m_continuousView->invalidatePage(page);
+            // BETA-95: Delete o Continuous (mac dinh) dang xem: giu anh net + anh trang, chi ve lai
+            // bbox vua xoa roi dan vao anh net. Khong vuot duoc (khong co anh net) thi moi ha xuong.
+            if(m_continuousView && m_continuousView->document()==tab->doc.get()) {
+                bool contPatched=false;
+                if(!discard && changed.size()==1 && !removedBoundsPt.isEmpty() && m_fastMode && m_continuousView->isVisible() && tab==currentTab())
+                    contPatched=m_continuousView->patchPageBounds(page,removedBoundsPt);
+                if(!contPatched)m_continuousView->invalidatePage(page);
+            }
             if(tab==currentTab() && m_fastMode && m_continuousView && m_continuousView->isVisible()){
                 m_continuousView->datLaiLenhVeTrang(page);m_continuousView->viewport()->update();
             }else if(tab==currentTab() && tab->view && tab->view->currentPage()==page)
@@ -128,7 +181,8 @@ void MainWindow::setupContentEditing() {
     bindings.activateDocument=[this](quint64 id){for(auto* tab:m_openDocs)if(tab && tab->serial==id){m_docTabs->setCurrentWidget(tab->view);break;}};
     QString error;
     const SelectionLibraryHooks library{&PdfDocument::libAddRef,&PdfDocument::libRelease,
-                                        &PdfDocument::pdfiumGlobalMutex()};
+                                        &PdfDocument::pdfiumGlobalMutex(),
+                                        &PdfDocument::editUrgentBegin,&PdfDocument::editUrgentEnd};
     if(!installSelectionModule(*this,std::move(bindings),true,library,&error))
         qWarning().noquote()<<"[edit]"<<error;
     if(auto* entry=findChild<QAction*>("contentEditEntry")) {

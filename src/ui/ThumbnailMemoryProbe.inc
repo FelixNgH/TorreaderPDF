@@ -28,6 +28,7 @@ if (QCoreApplication::arguments().value(1) == QStringLiteral("--thumbnail-memory
     FPDF_PAGE handle = nullptr;
     {
         QMutexLocker lock(&s_pdfiumMutex);
+        TR_HOLDER_TAG();
         handle = PageCache::acquire(doc.raw(), 0);
     }
     if (!handle) return 1;

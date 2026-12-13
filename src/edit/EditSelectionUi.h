@@ -15,6 +15,13 @@ struct RedactUiSession {
     std::function<bool(const QVector<pdfredact::Box>&,bool,const QString&,
         pdfredact::Report*,QString*)> applyAndSave;
 };
+// BETA-128 step 1: Delete's dirty rectangle rendered by the edit worker (empty when absent).
+struct EditDirtyPatch {
+    int page=-1;
+    QRect px;
+    double zoom=0;
+    QImage image;
+};
 struct SelectionViewState {
     QPointer<QWidget> viewport;
     QString path;
@@ -35,6 +42,10 @@ struct SelectionUiBindings {
     // Keep the preferred page while visible; -1 chooses the current page.
     std::function<SelectionViewState(int preferredPage)> current;
     std::function<int(const QPoint&)> pageAt;
+    // Optional host hit test for comments/markup (viewport coordinates). When it
+    // hits and no PDF content is nearer, Edit passes the press, drag, release and
+    // Delete to the host instead of consuming them.
+    std::function<bool(const QPoint&)> markupAt;
     // Runs on a worker and may outlive the UI. Own its resources; do not capture
     // a host/document pointer. The index returned must be detached from PDFium.
     std::function<std::shared_ptr<SelectionIndex>(const QString&,int,std::atomic_bool&,std::atomic_int&)> load;
@@ -51,7 +62,8 @@ struct SelectionUiBindings {
     std::function<void(quint64)> releaseDocument;
     // Delivered on the UI thread, including edits completed after a tab switch.
     // Empty updates with discard=true restore the document's original pages.
-    std::function<void(const SelectionViewState&,const QHash<int,QByteArray>&,bool discard)> contentChanged;
+    // removedBoundsPt: bbox (pt) cua doi tuong vua xoa, rong neu khong phai Delete.
+    std::function<void(const SelectionViewState&,const QHash<int,QByteArray>&,bool discard,const QVector<QRectF>& removedBoundsPt,const EditDirtyPatch& dirty)> contentChanged;
     std::function<void(const SelectionViewState&,const QString&)> saved;
     QByteArray textFallbackFont;
     // The Qt-only host supplies the same theme-aware icons as its main toolbar.

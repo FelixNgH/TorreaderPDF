@@ -50,6 +50,7 @@ if (QCoreApplication::arguments().value(1) == QStringLiteral("--desktop-ram-prob
         const int page = qBound(0, args[4].toInt(), doc.pageCount() - 1);
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             auto* handle = PageCache::acquire(doc.raw(), page);
             if (!handle) return 2;
             PageCache::PageBorrow borrow(doc.raw(), page, handle);

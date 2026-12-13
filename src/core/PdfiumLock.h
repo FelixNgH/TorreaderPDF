@@ -35,6 +35,13 @@ inline std::atomic<int>& g_pdfiumUrgentCounter() {
     return n;
 }
 inline bool pdfiumUrgentPending() { return g_pdfiumUrgentCounter().load(std::memory_order_acquire) > 0; }
+// BETA-128 step 12b (diagnostic): label of the last code path that took s_pdfiumMutex through a
+// tagged locker. Written only by the lockers below; read by the edit waiter when TR_EDIT_PHASE_AUDIT
+// is set, so a slow PrepareDrag can name the holder. Not a lock; a racy sample is acceptable for diagnosis.
+inline std::atomic<const char*>& g_pdfiumHolderTag() {
+    static std::atomic<const char*> tag{nullptr};
+    return tag;
+}
 
 // 🔴 LƯỢT 33f (mục 1 — reviewer): nhường cho việc khẩn KHÁC, không nhường cho chính
 // mình. Task trang hiển thị tự tăng bộ đếm (UrgentPdfiumScope) rồi loop chờ bộ đếm
@@ -118,14 +125,15 @@ class TimedPdfiumLock {
     int         m_line;
     int         m_page = -1;   // 0928: trang nao dang xin khoa (-1 = khong biet)
     QElapsedTimer m_hold;
+    const char* m_prevTag = nullptr;   // tag of the enclosing holder, restored on release (nested locks)
     bool        m_locked = true;
 public:
     TimedPdfiumLock(const char* file, int line, int page = -1)
         : m_file(file), m_line(line), m_page(page) {
         QElapsedTimer w; w.start();
-        s_pdfiumMutex.lock();
+        s_pdfiumMutex.lock(); m_prevTag = g_pdfiumHolderTag().exchange(m_file, std::memory_order_acq_rel);
         const qint64 waited = w.elapsed();
-        m_hold.start();
+        m_hold.start(); m_prevTag = g_pdfiumHolderTag().exchange(m_file, std::memory_order_acq_rel);
         const bool isMain = (QThread::currentThread() == QCoreApplication::instance()->thread());
         // 🔴 TIEU CHI SO 1 CUA OWNER (31/08): KHONG BAO GIO duoc not-responding.
         // Dinh nghia do duoc: LUONG GIAO DIEN khong duoc di xin khoa pdfium — bat ky lan nao.
@@ -141,7 +149,7 @@ public:
     void unlock() {
         if (!m_locked) return;
         const qint64 held = m_hold.elapsed();
-        s_pdfiumMutex.unlock();
+        g_pdfiumHolderTag().store(m_prevTag, std::memory_order_release); s_pdfiumMutex.unlock();
         m_locked = false;
         logKhoaSlice(held, m_file, m_page);
         if (held > 300)
@@ -163,6 +171,7 @@ class TryPdfiumLock {
     int         m_page = -1;
     bool        m_held = false;
     QElapsedTimer m_hold;
+    const char* m_prevTag = nullptr;   // tag of the enclosing holder, restored on release (nested locks)
 public:
     TryPdfiumLock(const char* file, int line, int page = -1)
         : m_file(file), m_line(line), m_page(page) {
@@ -172,18 +181,18 @@ public:
             m_held = s_pdfiumMutex.tryLock(0);
             if (kGuiLockAudit)
                 qDebug().noquote() << "[guilock] cho= 0 ms at" << m_file << ":" << m_line;
-            if (m_held) m_hold.start();
+            if (m_held) { m_hold.start(); m_prevTag = g_pdfiumHolderTag().exchange(m_file, std::memory_order_acq_rel); }
         } else {
             s_pdfiumMutex.lock();
             m_held = true;
-            m_hold.start();
+            m_hold.start(); m_prevTag = g_pdfiumHolderTag().exchange(m_file, std::memory_order_acq_rel);
         }
     }
     bool held() const { return m_held; }
     void unlock() {
         if (!m_held) return;
         const qint64 held = m_hold.elapsed();
-        s_pdfiumMutex.unlock();
+        g_pdfiumHolderTag().store(m_prevTag, std::memory_order_release); s_pdfiumMutex.unlock();
         m_held = false;
         logKhoaSlice(held, m_file, m_page);
         if (held > 300)
@@ -206,6 +215,7 @@ class BoundedPdfiumLock {
     int         m_page = -1;
     bool        m_held = false;
     QElapsedTimer m_hold;
+    const char* m_prevTag = nullptr;   // tag of the enclosing holder, restored on release (nested locks)
 public:
     BoundedPdfiumLock(const char* file, int line, int maxRetries = 25, int page = -1)
         : m_file(file), m_line(line), m_page(page) {
@@ -224,18 +234,18 @@ public:
                 s_pdfiumMutex.lock();
                 m_held = true;
             }
-            if (m_held) m_hold.start();
+            if (m_held) { m_hold.start(); m_prevTag = g_pdfiumHolderTag().exchange(m_file, std::memory_order_acq_rel); }
         } else {
             s_pdfiumMutex.lock();
             m_held = true;
-            m_hold.start();
+            m_hold.start(); m_prevTag = g_pdfiumHolderTag().exchange(m_file, std::memory_order_acq_rel);
         }
     }
     bool held() const { return m_held; }
     void unlock() {
         if (!m_held) return;
         const qint64 held = m_hold.elapsed();
-        s_pdfiumMutex.unlock();
+        g_pdfiumHolderTag().store(m_prevTag, std::memory_order_release); s_pdfiumMutex.unlock();
         m_held = false;
         logKhoaSlice(held, m_file, m_page);
         if (held > 300)
@@ -257,13 +267,14 @@ class TimeoutPdfiumLock {
     int         m_page = -1;
     bool        m_held = false;
     QElapsedTimer m_hold;
+    const char* m_prevTag = nullptr;   // tag of the enclosing holder, restored on release (nested locks)
 public:
     TimeoutPdfiumLock(const char* file, int line, int timeoutMs, int page = -1)
         : m_file(file), m_line(line), m_page(page) {
         QElapsedTimer w; w.start();
         m_held = s_pdfiumMutex.tryLock(timeoutMs);
         if (m_held) {
-            m_hold.start();
+            m_hold.start(); m_prevTag = g_pdfiumHolderTag().exchange(m_file, std::memory_order_acq_rel);
         } else {
             qDebug().noquote() << "[locktimeout] bo qua sau" << w.elapsed() << "ms at"
                                << m_file << ":" << m_line;
@@ -273,7 +284,7 @@ public:
     void unlock() {
         if (!m_held) return;
         const qint64 held = m_hold.elapsed();
-        s_pdfiumMutex.unlock();
+        g_pdfiumHolderTag().store(m_prevTag, std::memory_order_release); s_pdfiumMutex.unlock();
         m_held = false;
         logKhoaSlice(held, m_file, m_page);
         if (held > 300)
@@ -338,3 +349,21 @@ public:
     MaybePdfiumLock(const MaybePdfiumLock&) = delete;
     MaybePdfiumLock& operator=(const MaybePdfiumLock&) = delete;
 };
+
+// BETA-128 step 12b: RAII holder label (diagnostic). Declare AFTER the QMutexLocker it describes so
+// the tag clears before that locker releases the mutex.
+namespace tr::editphase {
+struct HolderTag {
+    explicit HolderTag(const char* label) : m_prev(g_pdfiumHolderTag().exchange(label, std::memory_order_acq_rel)) {}
+    ~HolderTag() { g_pdfiumHolderTag().store(m_prev, std::memory_order_release); }
+    const char* m_prev;
+    HolderTag(const HolderTag&) = delete;
+    HolderTag& operator=(const HolderTag&) = delete;
+};
+}
+// One tag per source line, named by __LINE__ so several per scope do not clash.
+#define TR_HOLDER_CAT2(a,b) a##b
+#define TR_HOLDER_CAT(a,b) TR_HOLDER_CAT2(a,b)
+#define TR_HOLDER_STR2(x) #x
+#define TR_HOLDER_STR(x) TR_HOLDER_STR2(x)
+#define TR_HOLDER_TAG() tr::editphase::HolderTag TR_HOLDER_CAT(_trHolder_, __LINE__)(__FILE__ ":" TR_HOLDER_STR(__LINE__))

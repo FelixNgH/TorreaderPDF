@@ -702,6 +702,12 @@ if(BUILD_TESTS)
         set_tests_properties(tr_edit_gl_capture PROPERTIES TIMEOUT 60
             SKIP_RETURN_CODE 77 SKIP_REGULAR_EXPRESSION "SKIP"
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+        add_executable(TestEditSharpDirty tests/edit/TestEditSharpDirty.cpp)
+        target_include_directories(TestEditSharpDirty PRIVATE src)
+        target_link_libraries(TestEditSharpDirty PRIVATE Qt6::Gui Qt6::Test)
+        add_test(NAME tr_edit_sharp_dirty COMMAND TestEditSharpDirty)
+        set_tests_properties(tr_edit_sharp_dirty PROPERTIES TIMEOUT 60
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
         add_executable(TestEditSharpRegion tests/edit/TestEditSharpRegion.cpp)
         target_include_directories(TestEditSharpRegion PRIVATE src)
         target_link_libraries(TestEditSharpRegion PRIVATE Qt6::Gui Qt6::Test pdfium)
@@ -748,6 +754,16 @@ if(BUILD_TESTS)
             target_compile_definitions(TestEditL3 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
         endif()
         target_link_libraries(TestEditL3 PRIVATE tr_edit Qt6::Test pdfium ${QPDF_TARGET})
+        if(WIN32)
+            add_test(NAME tr_edit_l3_textPreparationKeepsScheduling COMMAND ${CMAKE_COMMAND}
+                "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditL3>"
+                "-DTEST_CASE=textPreparationKeepsScheduling"
+                "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_l3_textPreparationKeepsScheduling.txt"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+            set_tests_properties(tr_edit_l3_textPreparationKeepsScheduling PROPERTIES TIMEOUT 120
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;PATH=path_list_prepend:C:/vcpkg/installed/x64-windows/bin")
+        endif()
         add_executable(TestEditL6 tests/edit/TestEditL6.cpp tests/edit_fixtures/EditFixtures.cpp)
         target_include_directories(TestEditL6 PRIVATE tests)
         target_compile_definitions(TestEditL6 PRIVATE
@@ -797,7 +813,7 @@ if(BUILD_TESTS)
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
         # Exercise the production PDF widgets, including their mouse handlers.
         add_executable(TestEditCursor
-            tests/edit/TestEditCursor.cpp tests/edit_fixtures/EditFixtures.cpp
+            tests/edit/TestEditCursor.cpp tests/edit_fixtures/EditFixtures.cpp tests/edit_fixtures/ArchitecturalDrawing.cpp
             src/ui/PdfGpuView.cpp src/ui/ContinuousView.cpp src/ui/BrandTheme.cpp
             src/core/PdfDocument.cpp src/core/PdfRenderer.cpp src/core/PdfViewRotate.cpp
             src/core/PageCache.cpp src/core/TileCacheFile.cpp src/core/TextSelection.cpp
@@ -821,6 +837,27 @@ if(BUILD_TESTS)
                 "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_cursor_${cursor_case}.txt"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
             set_tests_properties(tr_edit_cursor_${cursor_case} PROPERTIES TIMEOUT 60
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
+        endforeach()
+        # BETA-108: ca do thoi gian chay moi ca trong tien trinh rieng (khong nhieu tu ca khac).
+        foreach(case continuousA1ClickDeleteDragUndo continuousEditActivateReadyA1 continuousHoverFrameTime continuousDragTextMovesOnce continuousDeleteTextRealPath)
+            add_test(NAME tr_edit_perf_${case} COMMAND ${CMAKE_COMMAND}
+                "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditCursor>"
+                "-DTEST_CASE=${case}"
+                "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_perf_${case}.txt"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+            set_tests_properties(tr_edit_perf_${case} PROPERTIES TIMEOUT 120
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
+        endforeach()
+        foreach(case publishesCompleteOpen downsampledImageScale zoomedHeaderPixels addTextPreviewGeometry addTextPreviewBudget pdfiumTasksProgressUnderCpuLoad)
+            add_test(NAME tr_edit_open_${case} COMMAND ${CMAKE_COMMAND}
+                "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditCursor>"
+                "-DTEST_CASE=${case}"
+                "-DTEST_LOG=${CMAKE_BINARY_DIR}/tr_edit_open_${case}.txt"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunTest.cmake")
+            set_tests_properties(tr_edit_open_${case} PROPERTIES TIMEOUT 60
                 ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
                 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
         endforeach()
@@ -906,6 +943,12 @@ if(BUILD_TESTS)
         add_dependencies(TestEditL1Ui tr_edit_module)
         add_executable(TestEditL2Ui tests/edit/TestEditL2Ui.cpp tests/edit_fixtures/EditFixtures.cpp)
         target_include_directories(TestEditL2Ui PRIVATE tests)
+        target_compile_definitions(TestEditL2Ui PRIVATE
+            "TR_EDIT_VIETNAMESE_FONT=\"${CMAKE_CURRENT_SOURCE_DIR}/resources/brand/fonts/BeVietnamPro-400.ttf\"")
+        add_test(NAME tr_edit_l2_ui_drawingActions COMMAND TestEditL2Ui drawingActions)
+        set_tests_properties(tr_edit_l2_ui_drawingActions PROPERTIES TIMEOUT 90
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;PATH=path_list_prepend:C:/vcpkg/installed/x64-windows/bin")
         target_link_libraries(TestEditL2Ui PRIVATE tr_edit_ui Qt6::Widgets Qt6::Test pdfium ${QPDF_TARGET})
         if(WIN32)
             target_compile_definitions(TestEditL2Ui PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -1008,7 +1051,7 @@ if(BUILD_TESTS)
                 ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
                 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
         endforeach()
-        foreach(case commands dragFrames documentSessions documentClose saveOriginalHistory signaturePromptDoesNotReenter signatureEditPromptKeepsSource)
+        foreach(case commands dragFrames documentSessions documentClose saveOriginalHistory saveFileWorkAllowsPdfium documentLifetimeEndsDuringSave destinationLocksDuringSave signaturePromptDoesNotReenter signatureEditPromptKeepsSource)
             add_test(NAME tr_edit_l2_ui_${case} COMMAND ${CMAKE_COMMAND}
                 "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditL2Ui>"
                 "-DTEST_CASE=${case}"

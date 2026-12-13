@@ -1229,6 +1229,7 @@ static int trMainImpl(int argc, char* argv[]) {
         QString oldText;
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE p = FPDF_LoadPage(doc.raw(), pageIndex);
             FPDF_ANNOTATION a = FPDFPage_GetAnnot(p, annotIndex);
             unsigned long n = FPDFAnnot_GetStringValue(a, "Contents", nullptr, 0);
@@ -1622,6 +1623,7 @@ static int trMainImpl(int argc, char* argv[]) {
         if (!doc.open(inPath)) { out << "APDUMP: FAIL open\n"; out.flush(); PdfDocument::libRelease(); return 1; }
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE p = FPDF_LoadPage(doc.raw(), pageIndex);
             FPDF_ANNOTATION a = FPDFPage_GetAnnot(p, annotIndex);
             if (!a || !p) { out << "APDUMP: FAIL annot\n"; out.flush(); FPDF_ClosePage(p); PdfDocument::libRelease(); return 1; }
@@ -2023,6 +2025,7 @@ static int trMainImpl(int argc, char* argv[]) {
         QRectF stampRect;
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE p = FPDF_LoadPage(doc2, 0);
             if (!p) { out << "[imgstamp] FAIL load page\n"; out.flush(); FPDF_CloseDocument(doc2); PdfDocument::libRelease(); return 1; }
             const int n = FPDFPage_GetAnnotCount(p);
@@ -2075,6 +2078,7 @@ static int trMainImpl(int argc, char* argv[]) {
         bool hasAlphaInVisual = false;
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             QImage limited(rw, rh, QImage::Format_ARGB32); limited.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
             QImage full(rw, rh, QImage::Format_ARGB32);       full.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
             FPDF_PAGE p = FPDF_LoadPage(doc2, 0);
@@ -2158,6 +2162,7 @@ static int trMainImpl(int argc, char* argv[]) {
         int pageRot = 0;
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE tmpPage = FPDF_LoadPage(doc.raw(), 0);
             if (!tmpPage) {
                 out << "[mtest] FAIL cannot load page 0\n";
@@ -2178,6 +2183,7 @@ static int trMainImpl(int argc, char* argv[]) {
 
         auto renderPage0 = [&]() -> QImage {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE p = FPDF_LoadPage(doc.raw(), 0);
             if (!p) return QImage();
             QImage image(imgW, imgH, QImage::Format_ARGB32);
@@ -2228,6 +2234,7 @@ static int trMainImpl(int argc, char* argv[]) {
 
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE p = FPDF_LoadPage(doc.raw(), 0);
             if (p) {
                 int rot = FPDFPage_GetRotation(p);
@@ -2308,6 +2315,7 @@ static int trMainImpl(int argc, char* argv[]) {
 
         auto renderPage0Progressive = [&]() -> QImage {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE p = FPDF_LoadPage(doc.raw(), 0);
             if (!p) return QImage();
             QImage image(imgW, imgH, QImage::Format_ARGB32);
@@ -2440,6 +2448,7 @@ static int trMainImpl(int argc, char* argv[]) {
         // Helper: render page 0 to QImage (one-shot, like the app's progressive path)
         auto renderPage0 = [&](PdfDocument& doc, int w, int h) -> QImage {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE p = FPDF_LoadPage(doc.raw(), 0);
             if (!p) return {};
             QImage image(w, h, QImage::Format_ARGB32);
@@ -2485,6 +2494,7 @@ static int trMainImpl(int argc, char* argv[]) {
             double pageW = 0, pageH = 0;
             {
                 QMutexLocker lock(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 FPDF_PAGE tp = FPDF_LoadPage(docA.raw(), 0);
                 if (tp) { pageW = FPDF_GetPageWidth(tp); pageH = FPDF_GetPageHeight(tp); FPDF_ClosePage(tp); }
             }
@@ -2525,6 +2535,7 @@ static int trMainImpl(int argc, char* argv[]) {
             double pageW = 0, pageH = 0;
             {
                 QMutexLocker lock(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 FPDF_PAGE tp = FPDF_LoadPage(docB.raw(), 0);
                 if (tp) { pageW = FPDF_GetPageWidth(tp); pageH = FPDF_GetPageHeight(tp); FPDF_ClosePage(tp); }
             }
@@ -2562,6 +2573,7 @@ static int trMainImpl(int argc, char* argv[]) {
             // Extra loadPage (mimics app's annotMgr->loadPage after commit)
             {
                 QMutexLocker lock(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 FPDF_PAGE lp = FPDF_LoadPage(docB.raw(), 0);
                 if (lp) {
                     int cnt = FPDFPage_GetAnnotCount(lp);
@@ -2618,6 +2630,7 @@ static int trMainImpl(int argc, char* argv[]) {
             double pageW = 0, pageH = 0;
             {
                 QMutexLocker lock(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 FPDF_PAGE tp = FPDF_LoadPage(docC.raw(), 0);
                 if (tp) { pageW = FPDF_GetPageWidth(tp); pageH = FPDF_GetPageHeight(tp); FPDF_ClosePage(tp); }
             }
@@ -2708,6 +2721,7 @@ static int trMainImpl(int argc, char* argv[]) {
         if (!doc) { out << "[fs] FAIL create doc\n"; out.flush(); PdfDocument::libRelease(); return 1; }
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE np = FPDFPage_New(doc, 0, pageW, pageH);
             if (!np) { out << "[fs] FAIL create page\n"; out.flush(); FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1; }
             int rot = FPDFPage_GetRotation(np);
@@ -2723,6 +2737,7 @@ static int trMainImpl(int argc, char* argv[]) {
 
         auto renderPage0 = [&]() -> QImage {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE p = FPDF_LoadPage(doc, 0);
             if (!p) return QImage();
             QImage image(imgW, imgH, QImage::Format_ARGB32);
@@ -2759,6 +2774,7 @@ static int trMainImpl(int argc, char* argv[]) {
         }
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE p = FPDF_LoadPage(doc, 0);
             if (p) {
                 annotCountAfterCreate = FPDFPage_GetAnnotCount(p);
@@ -2787,6 +2803,7 @@ static int trMainImpl(int argc, char* argv[]) {
         }
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE p = FPDF_LoadPage(doc, 0);
             if (p) {
                 annotCountAfterRebuild = FPDFPage_GetAnnotCount(p);
@@ -2936,6 +2953,7 @@ static int trMainImpl(int argc, char* argv[]) {
         if (!doc) { out << "VNFONT: FAIL create doc\n"; out.flush(); PdfDocument::libRelease(); return 1; }
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE np = FPDFPage_New(doc, 0, pageW, pageH);
             if (!np) { out << "VNFONT: FAIL create page\n"; out.flush(); FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1; }
             FPDFPage_GenerateContent(np);
@@ -2982,6 +3000,7 @@ static int trMainImpl(int argc, char* argv[]) {
             fw.base.version = 1;
             fw.base.WriteBlock = TRFileWriter::WriteBlock;
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             if (!FPDF_SaveAsCopy(doc, &fw.base, 0)) {
                 out << "VNFONT: FAIL save\n"; out.flush();
                 FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1;
@@ -2991,6 +3010,7 @@ static int trMainImpl(int argc, char* argv[]) {
         // Re-open and extract text via FPDFText
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_DOCUMENT doc2 = FPDF_LoadDocument(testPath.toUtf8().constData(), nullptr);
             if (!doc2) {
                 out << "VNFONT: FAIL reopen doc\n"; out.flush();
@@ -3060,6 +3080,7 @@ static int trMainImpl(int argc, char* argv[]) {
             }
             {
                 QMutexLocker lock(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 FPDF_PAGE nfcPage = FPDFPage_New(nfcDoc, 0, pageW, pageH);
                 if (!nfcPage) {
                     out << "VNFONT: FAIL nfc create page\n";
@@ -3095,6 +3116,7 @@ static int trMainImpl(int argc, char* argv[]) {
                 fw.base.version = 1;
                 fw.base.WriteBlock = TRFileWriter::WriteBlock;
                 QMutexLocker lock(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 if (!FPDF_SaveAsCopy(nfcDoc, &fw.base, 0)) {
                     out << "VNFONT: FAIL nfc save\n";
                     out.flush();
@@ -3108,6 +3130,7 @@ static int trMainImpl(int argc, char* argv[]) {
             // Reopen and extract text via FPDFText
             {
                 QMutexLocker lock(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 FPDF_DOCUMENT nfcDoc2 = FPDF_LoadDocument(nfcPath.toUtf8().constData(), nullptr);
                 if (!nfcDoc2) {
                     out << "VNFONT: FAIL nfc reopen doc\n";
@@ -3187,6 +3210,7 @@ static int trMainImpl(int argc, char* argv[]) {
             PageCache::documentOpened(editDoc);
             {
                 QMutexLocker lock(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 FPDF_PAGE editPage = FPDFPage_New(editDoc, 0, pageW, pageH);
                 if (!editPage) {
                     out << "VNFONT: FAIL edit create page\n"; out.flush();
@@ -3220,6 +3244,7 @@ static int trMainImpl(int argc, char* argv[]) {
                 fw.base.version = 1;
                 fw.base.WriteBlock = TRFileWriter::WriteBlock;
                 QMutexLocker lock(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 if (!FPDF_SaveAsCopy(editDoc, &fw.base, 0)) {
                     out << "VNFONT: FAIL edit save\n"; out.flush();
                     FPDF_CloseDocument(editDoc); FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1;
@@ -3227,6 +3252,7 @@ static int trMainImpl(int argc, char* argv[]) {
             }
             {
                 QMutexLocker lock(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 FPDF_DOCUMENT reopenDoc = FPDF_LoadDocument(editPath.toUtf8().constData(), nullptr);
                 FPDF_PAGE reopenPage = reopenDoc ? FPDF_LoadPage(reopenDoc, 0) : nullptr;
                 FPDF_TEXTPAGE textPage = reopenPage ? FPDFText_LoadPage(reopenPage) : nullptr;
@@ -3283,6 +3309,7 @@ static int trMainImpl(int argc, char* argv[]) {
                 fw.base.version = 1;
                 fw.base.WriteBlock = TRFileWriter::WriteBlock;
                 QMutexLocker lock(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 if (!FPDF_SaveAsCopy(doc, &fw.base, 0)) {
                     out << "VNFONT: FAIL bloat save\n"; out.flush();
                     FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1;
@@ -3333,6 +3360,7 @@ static int trMainImpl(int argc, char* argv[]) {
 
             for (int pi = 0; pi < pageCount; ++pi) {
                 QMutexLocker lock(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 FPDF_PAGE page = FPDF_LoadPage(doc.raw(), pi);
                 if (!page) continue;
 
@@ -3539,6 +3567,7 @@ static int trMainImpl(int argc, char* argv[]) {
 
         auto countAnnots = [&](int pi) -> int {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE p = FPDF_LoadPage(doc, pi);
             int n = p ? FPDFPage_GetAnnotCount(p) : -1;
             if (p) FPDF_ClosePage(p);
@@ -3546,6 +3575,7 @@ static int trMainImpl(int argc, char* argv[]) {
         };
         auto countObjs = [&](int pi) -> int {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE p = FPDF_LoadPage(doc, pi);
             int n = p ? FPDFPage_CountObjects(p) : -1;
             if (p) FPDF_ClosePage(p);
@@ -3719,6 +3749,7 @@ static int trMainImpl(int argc, char* argv[]) {
         int pageRot = 0, pageObjCount = 0;
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE p = FPDF_LoadPage(doc, pageIndex);
             if (p) {
                 pageW = FPDF_GetPageWidth(p);
@@ -3759,6 +3790,7 @@ static int trMainImpl(int argc, char* argv[]) {
         int annotCount = 0;
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE p = FPDF_LoadPage(doc, pageIndex);
             if (p) { annotCount = FPDFPage_GetAnnotCount(p); FPDF_ClosePage(p); }
         }
@@ -3772,6 +3804,7 @@ static int trMainImpl(int argc, char* argv[]) {
             moveTotal += moveTimes[i];
             {
                 QMutexLocker lock(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 FPDF_PAGE p = FPDF_LoadPage(doc, pageIndex);
                 if (p) { annotCount = FPDFPage_GetAnnotCount(p); FPDF_ClosePage(p); }
             }
@@ -3785,6 +3818,7 @@ static int trMainImpl(int argc, char* argv[]) {
         qint64 renderTimes[2];
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE p = FPDF_LoadPage(doc, pageIndex);
             if (p) {
                 int w = qMax(1, static_cast<int>(pageW * 1.5));
@@ -4023,6 +4057,7 @@ static int trMainImpl(int argc, char* argv[]) {
 
         auto hashPages = [](const QString& p, QList<QByteArray>& outHashes, QString& err) -> bool {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_DOCUMENT d = FPDF_LoadDocument(p.toUtf8().constData(), nullptr);
             if (!d) { err = "cannot open " + p; return false; }
             const int n = FPDF_GetPageCount(d);
@@ -4106,6 +4141,7 @@ static int trMainImpl(int argc, char* argv[]) {
         FPDF_DOCUMENT doc = nullptr;
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             doc = FPDF_LoadDocument(inputPath.toUtf8().constData(), nullptr);
         }
         if (!doc) {
@@ -4117,12 +4153,14 @@ static int trMainImpl(int argc, char* argv[]) {
             out << "RENDERNOTE: FAIL pageIndex " << pageIndex << " out of range (pages=" << pageCount << ")\n";
             out.flush();
             { QMutexLocker lock(&s_pdfiumMutex); FPDF_CloseDocument(doc); }
+            TR_HOLDER_TAG();
             PdfDocument::libRelease(); return 1;
         }
 
         double pageW = 0, pageH = 0;
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE tp = FPDF_LoadPage(doc, pageIndex);
             if (tp) { pageW = FPDF_GetPageWidth(tp); pageH = FPDF_GetPageHeight(tp); FPDF_ClosePage(tp); }
         }
@@ -4134,6 +4172,7 @@ static int trMainImpl(int argc, char* argv[]) {
 
         auto renderAndHash = [&]() -> QByteArray {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE p = FPDF_LoadPage(doc, pageIndex);
             if (!p) return {};
             QImage image(imgW, imgH, QImage::Format_ARGB32);
@@ -4152,12 +4191,14 @@ static int trMainImpl(int argc, char* argv[]) {
         if (hashTruoc.isEmpty()) {
             out << "RENDERNOTE: FAIL render before\n"; out.flush();
             { QMutexLocker lock(&s_pdfiumMutex); FPDF_CloseDocument(doc); }
+            TR_HOLDER_TAG();
             PdfDocument::libRelease(); return 1;
         }
 
         int objBefore = 0;
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE p = FPDF_LoadPage(doc, pageIndex);
             if (p) { objBefore = FPDFPage_CountObjects(p); FPDF_ClosePage(p); }
         }
@@ -4175,6 +4216,7 @@ static int trMainImpl(int argc, char* argv[]) {
         int objAfter = 0;
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE p = FPDF_LoadPage(doc, pageIndex);
             if (p) { objAfter = FPDFPage_CountObjects(p); FPDF_ClosePage(p); }
         }
@@ -4183,6 +4225,7 @@ static int trMainImpl(int argc, char* argv[]) {
         if (hashSau.isEmpty()) {
             out << "RENDERNOTE: FAIL render after\n"; out.flush();
             { QMutexLocker lock(&s_pdfiumMutex); FPDF_CloseDocument(doc); }
+            TR_HOLDER_TAG();
             PdfDocument::libRelease(); return 1;
         }
 
@@ -4209,6 +4252,7 @@ static int trMainImpl(int argc, char* argv[]) {
                 out.flush();
             }
             { QMutexLocker lock(&s_pdfiumMutex); FPDF_CloseDocument(doc); }
+            TR_HOLDER_TAG();
             PdfDocument::libRelease();
             return 1;
         }
@@ -4216,6 +4260,7 @@ static int trMainImpl(int argc, char* argv[]) {
         out << "RENDERNOTE: PASS chu da xuat hien tren trang\n";
         out.flush();
         { QMutexLocker lock(&s_pdfiumMutex); FPDF_CloseDocument(doc); }
+        TR_HOLDER_TAG();
         PdfDocument::libRelease();
         return 0;
     }
@@ -4243,6 +4288,7 @@ static int trMainImpl(int argc, char* argv[]) {
         int k = 0;
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE page = FPDF_LoadPage(doc.raw(), pageIndex);
             if (!page) {
                 out << "ANNOTVIS: FAIL cannot load page " << pageIndex << "\n";
@@ -4276,6 +4322,7 @@ static int trMainImpl(int argc, char* argv[]) {
             double pageW = 0, pageH = 0;
             {
                 QMutexLocker lock(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 FPDF_PAGE p = FPDF_LoadPage(doc.raw(), pageIndex);
                 if (p) { pageW = FPDF_GetPageWidth(p); pageH = FPDF_GetPageHeight(p); FPDF_ClosePage(p); }
             }
@@ -4284,6 +4331,7 @@ static int trMainImpl(int argc, char* argv[]) {
 
             auto renderAndHash = [&](int flags) -> QByteArray {
                 QMutexLocker lock(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 FPDF_PAGE p = FPDF_LoadPage(doc.raw(), pageIndex);
                 if (!p) return {};
                 QImage image(w, h, QImage::Format_ARGB32);
@@ -4350,6 +4398,7 @@ static int trMainImpl(int argc, char* argv[]) {
         double pageW = 0, pageH = 0;
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE p = FPDF_LoadPage(doc, pageIndex);
             if (p) { pageW = FPDF_GetPageWidth(p); pageH = FPDF_GetPageHeight(p); FPDF_ClosePage(p); }
         }
@@ -4362,6 +4411,7 @@ static int trMainImpl(int argc, char* argv[]) {
         int truidHiddenBefore = 0;
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE p = FPDF_LoadPage(doc, pageIndex);
             if (p) {
                 int n = FPDFPage_GetAnnotCount(p);
@@ -4400,6 +4450,7 @@ static int trMainImpl(int argc, char* argv[]) {
             int truidHiddenAfter = 0;
             {
                 QMutexLocker lock(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 FPDF_PAGE p = FPDF_LoadPage(doc, pageIndex);
                 if (p) {
                     int n = FPDFPage_GetAnnotCount(p);
@@ -4487,6 +4538,7 @@ static int trMainImpl(int argc, char* argv[]) {
         int annotNgoaiCoAP = 0, trongDoObjCount0 = 0;
         for (int p : scan) {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE page = FPDF_LoadPage(doc, p - 1);
             if (!page) { out << "[fgnobj] page=" << p << " FAIL cannot load page\n"; out.flush(); continue; }
             int n = FPDFPage_GetAnnotCount(page);
@@ -4557,6 +4609,7 @@ static int trMainImpl(int argc, char* argv[]) {
             qint64 loadPageMs = 0;
             {
                 QMutexLocker lock(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 QElapsedTimer timer;
                 timer.start();
                 // R1 (SPEC_PERF_HEAVYPAGE): di qua PageCache de dem FPDF_LoadPage bang
@@ -4575,6 +4628,7 @@ static int trMainImpl(int argc, char* argv[]) {
             double pageW = 0, pageH = 0;
             {
                 QMutexLocker lock(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 pageW = FPDF_GetPageWidth(page);
                 pageH = FPDF_GetPageHeight(page);
             }
@@ -4623,6 +4677,7 @@ static int trMainImpl(int argc, char* argv[]) {
                 timer.start();
                 {
                     QMutexLocker lock(&s_pdfiumMutex);
+                    TR_HOLDER_TAG();
                     FPDF_BITMAP bmp = FPDFBitmap_CreateEx(w, h, FPDFBitmap_BGRA,
                                                            image.bits(), image.bytesPerLine());
                     FPDF_RenderPageBitmap(bmp, page, 0, 0, w, h, 0,
@@ -4664,6 +4719,7 @@ static int trMainImpl(int argc, char* argv[]) {
                 timer.start();
                 {
                     QMutexLocker lock(&s_pdfiumMutex);
+                    TR_HOLDER_TAG();
                     FPDF_BITMAP bmp = FPDFBitmap_CreateEx(w, h, FPDFBitmap_BGRA,
                                                            image.bits(), image.bytesPerLine());
                     FPDF_RenderPageBitmap(bmp, page, 0, 0, w, h, 0,
@@ -4721,6 +4777,7 @@ static int trMainImpl(int argc, char* argv[]) {
         PdfDocument::libAddRef();
         FPDF_DOCUMENT doc = nullptr;
         { QMutexLocker lock(&s_pdfiumMutex);
+        TR_HOLDER_TAG();
           doc = FPDF_LoadDocument(pdfPath.toUtf8().constData(), nullptr); }
         if (!doc) {
             out << "[roibench] FAIL cannot open " << pdfPath << "\n"; out.flush();
@@ -4730,6 +4787,7 @@ static int trMainImpl(int argc, char* argv[]) {
         double pageW = 0, pageH = 0;
         int nAnnot = 0;
         { QMutexLocker lock(&s_pdfiumMutex);
+        TR_HOLDER_TAG();
           if (pageIndex < 0 || pageIndex >= FPDF_GetPageCount(doc)) {
               out << "[roibench] FAIL page " << pageIndex << " out of range\n"; out.flush();
               FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1;
@@ -4777,6 +4835,7 @@ static int trMainImpl(int argc, char* argv[]) {
             int sub = FPDF_ANNOT_UNKNOWN;
             bool ok = false;
             { QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
               FPDF_ANNOTATION a = FPDFPage_GetAnnot(page, i);
               if (a) {
                   sub = FPDFAnnot_GetSubtype(a);
@@ -4798,6 +4857,7 @@ static int trMainImpl(int argc, char* argv[]) {
             FS_RECTF clip{ 0.f, 0.f, (float)bw, (float)bh };
             qint64 ms = 0;
             { QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
               QImage img(bw, bh, QImage::Format_ARGB32); img.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
               FPDF_BITMAP bmp = FPDFBitmap_CreateEx(bw, bh, FPDFBitmap_BGRA,
                                                     img.bits(), img.bytesPerLine());
@@ -4822,6 +4882,7 @@ static int trMainImpl(int argc, char* argv[]) {
             FS_RECTF fc{ 0.f, 0.f, (float)fw, (float)fh };
             qint64 ms = 0;
             { QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
               QImage img(fw, fh, QImage::Format_ARGB32); img.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
               FPDF_BITMAP bmp = FPDFBitmap_CreateEx(fw, fh, FPDFBitmap_BGRA,
                                                     img.bits(), img.bytesPerLine());
@@ -4834,6 +4895,7 @@ static int trMainImpl(int argc, char* argv[]) {
         }
 
         { QMutexLocker lock(&s_pdfiumMutex); FPDF_ClosePage(page); FPDF_CloseDocument(doc); }
+        TR_HOLDER_TAG();
         PdfDocument::libRelease();
         return 0;
     }
@@ -4864,6 +4926,7 @@ static int trMainImpl(int argc, char* argv[]) {
             qint64 loadPageUs = 0;
             {
                 QMutexLocker lock(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 QElapsedTimer timer;
                 timer.start();
                 page = FPDF_LoadPage(doc.raw(), pageNum - 1);
@@ -4939,6 +5002,7 @@ static int trMainImpl(int argc, char* argv[]) {
             qint64 traverseUs = 0;
             {
                 QMutexLocker lock(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 QElapsedTimer timer;
                 timer.start();
                 counter.countPage(page);
@@ -5025,6 +5089,7 @@ static int trMainImpl(int argc, char* argv[]) {
             qint64 stateUs = 0;
             {
                 QMutexLocker lock(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 QElapsedTimer timer2;
                 timer2.start();
                 std::function<void(FPDF_PAGEOBJECT)> collectState;
@@ -5224,6 +5289,7 @@ static int trMainImpl(int argc, char* argv[]) {
             out.flush();
 
             { QMutexLocker lock(&s_pdfiumMutex); FPDF_ClosePage(page); }
+            TR_HOLDER_TAG();
         }
         PdfDocument::libRelease();
         return 0;
@@ -5258,6 +5324,7 @@ static int trMainImpl(int argc, char* argv[]) {
             QElapsedTimer t;
             t.start();
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             page = FPDF_LoadPage(doc.raw(), pageNum - 1);
             loadPageMs = t.elapsed();
         }
@@ -5314,6 +5381,7 @@ static int trMainImpl(int argc, char* argv[]) {
             QElapsedTimer t;
             t.start();
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
 
             int nObj = FPDFPage_CountObjects(page);
             for (int oi = 0; oi < nObj; ++oi) {
@@ -5797,6 +5865,7 @@ static int trMainImpl(int argc, char* argv[]) {
         out.flush();
 
         { QMutexLocker lock(&s_pdfiumMutex); FPDF_ClosePage(page); }
+        TR_HOLDER_TAG();
         PdfDocument::libRelease();
         return glOk ? 0 : 1;
     }
@@ -9311,6 +9380,7 @@ static int trMainImpl(int argc, char* argv[]) {
                 fw.base.version = 1;
                 fw.base.WriteBlock = TRFileWriter::WriteBlock;
                 QMutexLocker lock(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 FPDF_SaveAsCopy(tdoc, &fw.base, 0);
             }
             FPDF_CloseDocument(tdoc);
@@ -9330,6 +9400,7 @@ static int trMainImpl(int argc, char* argv[]) {
         // co duoc giu nguyen trong PDF that hay khong.
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE pg = FPDF_LoadPage(doc.raw(), 0);
             if (pg) {
                 FPDF_TEXTPAGE tp = FPDFText_LoadPage(pg);
@@ -9597,6 +9668,7 @@ static int trMainImpl(int argc, char* argv[]) {
         if (!doc) { out << "LAYER FAIL create doc\n"; out.flush(); PdfDocument::libRelease(); return 1; }
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE np = FPDFPage_New(doc, 0, 300, 200);
             if (!np) { out << "LAYER FAIL create page\n"; out.flush(); FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1; }
             FPDFPage_GenerateContent(np);
@@ -9606,6 +9678,7 @@ static int trMainImpl(int argc, char* argv[]) {
           if (!f.open(QIODevice::WriteOnly)) { out << "LAYER FAIL write\n"; out.flush(); FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1; }
           TRFileWriter fw; fw.file = &f; fw.base.version = 1; fw.base.WriteBlock = TRFileWriter::WriteBlock;
           bool ok = false; { QMutexLocker lock(&s_pdfiumMutex); ok = FPDF_SaveAsCopy(doc, &fw.base, 0) != 0; }
+          TR_HOLDER_TAG();
           f.close();
           if (!ok) { out << "LAYER FAIL save base\n"; out.flush(); FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1; }
         }
@@ -9644,6 +9717,7 @@ static int trMainImpl(int argc, char* argv[]) {
         QVector<QRectF> gotBoxes;
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE pg = FPDF_LoadPage(doc, 0);
             if (!pg) { out << "LAYER FAIL load page\n"; out.flush(); FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1; }
             FPDF_TEXTPAGE tp = FPDFText_LoadPage(pg);
@@ -9692,6 +9766,7 @@ static int trMainImpl(int argc, char* argv[]) {
           if (f.open(QIODevice::WriteOnly)) {
               TRFileWriter fw; fw.file = &f; fw.base.version = 1; fw.base.WriteBlock = TRFileWriter::WriteBlock;
               { QMutexLocker lock(&s_pdfiumMutex); FPDF_SaveAsCopy(doc, &fw.base, 0); }
+              TR_HOLDER_TAG();
               f.close();
           }
         }
@@ -9726,6 +9801,7 @@ static int trMainImpl(int argc, char* argv[]) {
         FPDF_FONT font = nullptr;
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE np = FPDFPage_New(doc, 0, PW, PH);
             if (!np) { out << "PIXDIFF FAIL create page\n"; out.flush(); FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1; }
             FPDFPage_GenerateContent(np);
@@ -9746,6 +9822,7 @@ static int trMainImpl(int argc, char* argv[]) {
         const int nWords = 2005;
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE page = FPDF_LoadPage(doc, 0);
             if (!page) { out << "PIXDIFF FAIL load page\n"; out.flush(); FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1; }
             for (int i = 0; i < nWords; ++i) {
@@ -9777,6 +9854,7 @@ static int trMainImpl(int argc, char* argv[]) {
         VectorLayer vl;
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             const bool built = vl.build(doc, 0);
             if (!built) { out << "PIXDIFF FAIL vector build (nObj<=2000?)\n"; out.flush(); FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1; }
         }
@@ -9806,6 +9884,7 @@ static int trMainImpl(int argc, char* argv[]) {
         refImg.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE pg = FPDF_LoadPage(doc, 0);
             if (!pg) { out << "PIXDIFF FAIL load page\n"; out.flush(); FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1; }
             FPDF_BITMAP bmp = FPDFBitmap_CreateEx(wPx, hPx, FPDFBitmap_BGRA,
@@ -9874,11 +9953,14 @@ static int trMainImpl(int argc, char* argv[]) {
         {
             FPDF_DOCUMENT sdoc = nullptr;
             { QMutexLocker lock(&s_pdfiumMutex); sdoc = FPDF_LoadDocument(srcPath.toUtf8().constData(), nullptr); }
+            TR_HOLDER_TAG();
             if (!sdoc) { out << "OCR_ACCEPT FAIL cannot open " << srcPath << "\n"; out.flush(); PdfDocument::libRelease(); return 1; }
             FPDF_PAGE sp = nullptr;
             { QMutexLocker lock(&s_pdfiumMutex); sp = FPDF_LoadPage(sdoc, srcPage); }
+            TR_HOLDER_TAG();
             if (!sp) { out << "OCR_ACCEPT FAIL cannot load source page\n"; out.flush(); FPDF_CloseDocument(sdoc); PdfDocument::libRelease(); return 1; }
             { QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
               srcW = FPDF_GetPageWidth(sp);
               srcH = FPDF_GetPageHeight(sp);
             }
@@ -9892,6 +9974,7 @@ static int trMainImpl(int argc, char* argv[]) {
             std::vector<unsigned char> px((size_t)wPx * hPx, 255);
             FPDF_BITMAP bmp = nullptr;
             { QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
               bmp = FPDFBitmap_CreateEx(wPx, hPx, FPDFBitmap_Gray, px.data(), wPx);
               if (bmp) { FPDFBitmap_FillRect(bmp, 0, 0, wPx, hPx, 0xFFFFFFFF);
                          FPDF_RenderPageBitmap(bmp, sp, 0, 0, wPx, hPx, 0, 0); }
@@ -9931,6 +10014,7 @@ static int trMainImpl(int argc, char* argv[]) {
 
         auto countChars = [&](FPDF_DOCUMENT d, int p) -> int {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE pg = FPDF_LoadPage(d, p);
             if (!pg) return -1;
             FPDF_TEXTPAGE tp = FPDFText_LoadPage(pg);
@@ -10122,6 +10206,7 @@ static int trMainImpl(int argc, char* argv[]) {
 
         FPDF_DOCUMENT doc = nullptr;
         { QMutexLocker lock(&s_pdfiumMutex); doc = FPDF_LoadDocument(inPath.toUtf8().constData(), nullptr); }
+        TR_HOLDER_TAG();
         if (!doc) { out << "FOREIGNBENCH: FAIL cannot open " << inPath << "\n"; out.flush(); PdfDocument::libRelease(); return 1; }
 
         // 2.1 Scan up to 30 pages, pick the one with most foreign annots
@@ -10131,6 +10216,7 @@ static int trMainImpl(int argc, char* argv[]) {
         double bestW = 0, bestH = 0;
         for (int i = 0; i < limit; ++i) {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             FPDF_PAGE pg = FPDF_LoadPage(doc, i);
             if (!pg) continue;
             double w = FPDF_GetPageWidth(pg), h = FPDF_GetPageHeight(pg);
@@ -10196,6 +10282,7 @@ static int trMainImpl(int argc, char* argv[]) {
             // Method A: current approach — double render + diff
             {
                 QMutexLocker lock(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 FPDF_PAGE page = FPDF_LoadPage(doc, bestPage);
                 if (!page) { out << "FOREIGNBENCH: FAIL load page\n"; out.flush(); FPDF_CloseDocument(doc); PdfDocument::libRelease(); return 1; }
                 QElapsedTimer t; t.start();
@@ -10223,6 +10310,7 @@ static int trMainImpl(int argc, char* argv[]) {
             // Method B: FFLDraw on transparent bitmap (no page render)
             {
                 QMutexLocker lock(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 FPDF_PAGE page = FPDF_LoadPage(doc, bestPage);
                 if (!page) continue;
                 QImage img(wPx, hPx, QImage::Format_ARGB32);
@@ -10255,6 +10343,7 @@ static int trMainImpl(int argc, char* argv[]) {
             // Method C: single render with FPDF_ANNOT (TRUID hidden) + measure plain overhead
             {
                 QMutexLocker lock(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 FPDF_PAGE page = FPDF_LoadPage(doc, bestPage);
                 if (!page) continue;
                 auto hid = hideOurs(page);
@@ -10340,6 +10429,7 @@ static int trMainImpl(int argc, char* argv[]) {
 
         // Load page ONCE, reuse for all renders
         QMutexLocker lock(&s_pdfiumMutex);
+        TR_HOLDER_TAG();
         FPDF_PAGE page = FPDF_LoadPage(doc, pageIdx);
         if (!page) {
             out << "FLAGBENCH: FAIL cannot load page " << (pageIdx + 1) << "\n"; out.flush();
@@ -10374,6 +10464,7 @@ static int trMainImpl(int argc, char* argv[]) {
                 QImage img(W, H, QImage::Format_ARGB32);
                 img.fill(Qt::white);  // bb-ok: mau du lieu/overlay/test
                 QMutexLocker lk(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 FPDF_BITMAP bmp = FPDFBitmap_CreateEx(W, H, FPDFBitmap_BGRA,
                                                       img.bits(), img.bytesPerLine());
                 QElapsedTimer t; t.start();
@@ -10665,6 +10756,7 @@ static int trMainImpl(int argc, char* argv[]) {
             if (!doc.open(path)) { PdfDocument::libRelease(); return -1; }
             {
                 QMutexLocker lock(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 FPDF_PAGE p = FPDF_LoadPage(doc.raw(), pageIndex);
                 if (p) {
                     // annotIndex < 0 ⇒ tự dò annot FreeText đầu tiên trên trang
@@ -11040,6 +11132,7 @@ static int trMainImpl(int argc, char* argv[]) {
             PdfDocument d2;
             if (d2.open(savePath)) {
                 QMutexLocker lk(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 FPDF_PAGE p2 = FPDF_LoadPage(d2.raw(), 0);
                 if (p2) {
                     // 🔴 0927 LƯỢT 3: tự dò annot FreeText, không hard-code 0 —
@@ -11127,6 +11220,7 @@ static int trMainImpl(int argc, char* argv[]) {
             PdfDocument d0;
             if (d0.open(inPath)) {
                 QMutexLocker lk(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 FPDF_PAGE p0 = FPDF_LoadPage(d0.raw(), pageIndex);
                 if (p0) {
                     FPDF_ANNOTATION a0 = FPDFPage_GetAnnot(p0, listIndex);
@@ -11190,6 +11284,7 @@ static int trMainImpl(int argc, char* argv[]) {
             PdfDocument d2;
             if (d2.open(outPath)) {
                 QMutexLocker lk(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 FPDF_PAGE p2 = FPDF_LoadPage(d2.raw(), pageIndex);
                 if (p2) {
                     const int n2 = FPDFPage_GetAnnotCount(p2);
@@ -11242,6 +11337,7 @@ static int trMainImpl(int argc, char* argv[]) {
             PdfDocument d0m;
             if (d0m.open(inPath)) {
                 QMutexLocker lk(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 FPDF_PAGE p0m = FPDF_LoadPage(d0m.raw(), pageIndex);
                 if (p0m) {
                     FPDF_ANNOTATION a0m = FPDFPage_GetAnnot(p0m, listIndex);
@@ -11441,6 +11537,7 @@ static int trMainImpl(int argc, char* argv[]) {
             PdfDocument d2;
             if (d2.open(outPath)) {
                 QMutexLocker lk(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 FPDF_PAGE p2 = FPDF_LoadPage(d2.raw(), 0);
                 if (p2) {
                     const int n2 = FPDFPage_GetAnnotCount(p2);
@@ -12625,6 +12722,7 @@ static int trMainImpl(int argc, char* argv[]) {
             const QString stem = QFileInfo(file).completeBaseName();
             for (int pg : pages) {
                 QMutexLocker lk(&s_pdfiumMutex);
+                TR_HOLDER_TAG();
                 FPDF_PAGE page = FPDF_LoadPage(doc.raw(), pg);
                 if (!page) continue;
                 const double wpt = FPDF_GetPageWidth(page), hpt = FPDF_GetPageHeight(page);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-BBCreations-Proprietary
 // Copyright (c) 2026 B&B Creations. All rights reserved.
 #include "UiAutomation.h"
+#include "../core/PdfiumLock.h"
 #include "MainWindow.h"
 #include "ConvertDialogs.h"
 #include "RedactGeometry.h"
@@ -174,6 +175,7 @@ struct RedactHistorySnapshot {
 bool readRedactHistorySnapshot(const QString& path, RedactHistorySnapshot* snapshot)
 {
     QMutexLocker lock(&PdfDocument::pdfiumGlobalMutex());
+    TR_HOLDER_TAG();
     auto document = FPDF_LoadDocument(path.toUtf8().constData(), nullptr);
     if (!document) return false;
     const auto closeDocument = qScopeGuard([&] { FPDF_CloseDocument(document); });
@@ -227,6 +229,7 @@ QJsonObject verifyRedactedImagePixels(const QString& source, const QString& outp
         return result;
     };
     QMutexLocker lock(&PdfDocument::pdfiumGlobalMutex());
+    TR_HOLDER_TAG();
     const auto beforeDoc = FPDF_LoadDocument(source.toUtf8().constData(), nullptr);
     if (!beforeDoc) return fail(QStringLiteral("Cannot open source for image-pixel verification"));
     const auto closeBefore = qScopeGuard([&] { FPDF_CloseDocument(beforeDoc); });

@@ -25,6 +25,7 @@ if (QCoreApplication::arguments().value(1) == QStringLiteral("--markup-pending-p
     QSemaphore locked;
     auto* blocker = QThread::create([&] {
         QMutexLocker lock(&s_pdfiumMutex);
+        TR_HOLDER_TAG();
         locked.release();
         QThread::msleep(3200);
     });

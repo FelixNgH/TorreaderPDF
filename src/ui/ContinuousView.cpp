@@ -5,6 +5,7 @@
 #include "annotations/MarqueeSelect.h"
 #include "ImageDown.h"
 #include "SharpRenderRegion.h"
+#include "SharpDirtyRegion.h"
 #include "core/EarlyOpen.h"
 #include "PageSizeBadge.h"
 #include "LoadingBadge.h"
@@ -497,13 +498,14 @@ void ContinuousView::settlePrimaryPage()
     auto zit = m_pageImageZoom.constFind(m_primaryPage);
     if (zit != m_pageImageZoom.constEnd()
         && m_pageImages.contains(m_primaryPage)
+        && pageImageMatchesZoom(m_primaryPage)
         && zit.value() >= m_zoom - 1e-9 && zit.value() <= m_zoom * 1.6) {
         qDebug() << "[perf] cont settle SKIP reason=anhDungZoom page=" << m_primaryPage
                  << "scale=" << zit.value() << "zoom=" << m_zoom;
         requestNeighborPages();
         return;
     }
-    if (zit != m_pageImageZoom.constEnd()) {
+    if (zit != m_pageImageZoom.constEnd() && pageImageMatchesZoom(m_primaryPage)) {
         double maxDim = qMax(m_pageSizePt[m_primaryPage].width(), m_pageSizePt[m_primaryPage].height());
         double maxResZoom = m_renderer->fullQCapPx(m_primaryPage, maxDim) / qMax(maxDim, 1.0);
         // 🔴 LƯỢT 31b: so voi scale THẬT (so nguyen px/longSide) nen dung dung sai
@@ -649,6 +651,7 @@ if (m_vgrInit) {
     m_contConversions.clear();
     m_pageImages.clear();
     m_pageImageZoom.clear();
+    m_pageImageViewZoom.clear();
     m_continuousRequested.clear();
     m_pendingRenderScale.clear();
     // LÁT B 09/02: bo `m_vecStore->clear()` — do la kho cua tai lieu (DocTab), khong phai
@@ -728,6 +731,26 @@ void ContinuousView::requestFullRegionNow()
 
 void ContinuousView::onRegionReady(int pageIndex, double scale, QRect regionPx, QImage img)
 {
+    // BETA-95: vung ve lai sau Delete ⇒ dan dung mieng do vao anh net dang giu, khong thay ca anh.
+    if (pageIndex == m_pendingSharpPatchPage && regionPx == m_pendingSharpPatch) {
+        m_pendingSharpPatch = QRect();
+        m_pendingSharpPatchPage = -1;
+        if (img.isNull()) {
+            // Ve loi: khong con anh net dung ⇒ bo anh net cu, xin lai theo duong thuong.
+            m_sharpPage = -1;
+            m_sharpPixmap = {};
+            m_sharpTimer->start();
+            return;
+        }
+        if (m_sharpPage == pageIndex && qAbs(scale - m_sharpScale) < 1e-9 && !m_sharpPixmap.isNull()) {
+            QImage sharp = m_sharpPixmap.toImage();
+            if (tr::ui::pasteSharpPatch(sharp, m_sharpRegion, img, regionPx)) {
+                m_sharpPixmap = QPixmap::fromImage(sharp);
+                viewport()->update();
+            }
+        }
+        return;
+    }
     if (img.isNull()) {
         qDebug() << "[perf] cont SKIP regionReady page=" << pageIndex << "reason=nullImage";
         // Loi giua tra rong (loi/huy do luot khac) nhung van la loi dang cho ⇒ xin ca vung nhin ngay.
@@ -947,6 +970,7 @@ void ContinuousView::acceptContinuousImage(int idx, QImage img, double renderedS
     m_contConversions.remove(idx);
     if (!phaiNho && !nang) {
         m_pageImages[idx] = QPixmap::fromImage(img);
+        m_pageImageViewZoom[idx] = m_zoom;
         setPageLowRes(idx, img);
         if (idx == 0) trstartup::mark("page-zero-raster-installed");
         if (pageVisible(idx))
@@ -967,7 +991,8 @@ void ContinuousView::acceptContinuousImage(int idx, QImage img, double renderedS
     m_contConversionJobs.append(progress);
     m_contConversions.insert(idx, {img.cacheKey(), outputWidth, renderedScale, docGen, gen});
     ++m_contDownscaleInFlight;   // LƯỢT 37 bước O: probe biết có thu nhỏ đang bay để đổi tab ĐÚNG LÚC
-    connect(w, &QFutureWatcher<QPair<QImage,QImage>>::finished, this, [this, w, idx, gen, docGen, renderedScale, progress] {
+    const double viewZoom = m_zoom;
+    connect(w, &QFutureWatcher<QPair<QImage,QImage>>::finished, this, [this, w, idx, gen, docGen, renderedScale, viewZoom, progress] {
         const QPair<QImage,QImage> res = w->result();
         w->deleteLater();
         --m_contDownscaleInFlight;
@@ -985,7 +1010,12 @@ void ContinuousView::acceptContinuousImage(int idx, QImage img, double renderedS
         }
         if (!res.first.isNull()) {
             m_pageImages[idx] = QPixmap::fromImage(res.first);
-            m_pageImageZoom[idx] = renderedScale;          // ghi nhan CUNG LUC voi anh (xem canh o tren)
+            const auto size = pageSizePt(idx);
+            m_pageImageZoom[idx] = size.width() > 0 && size.height() > 0
+                ? qMin(renderedScale, qMin(res.first.width() / size.width(),
+                                          res.first.height() / size.height()))
+                : renderedScale;
+            m_pageImageViewZoom[idx] = viewZoom;
             // The view owns its display pixels; release the oversized source bitmap.
             if (m_renderer) m_renderer->releasePageImage(idx);
         }
@@ -995,6 +1025,7 @@ void ContinuousView::acceptContinuousImage(int idx, QImage img, double renderedS
         qDebug().noquote() << "[cont] downscale-xong page=" << idx
                            << "to=" << res.first.width();
         if (idx == 0 && !res.first.isNull()) trstartup::mark("page-zero-raster-installed");
+        if (!pageImageMatchesZoom(idx)) m_contSettleTimer->start();
         if (pageVisible(idx))
             viewport()->update();
     });
@@ -2030,10 +2061,11 @@ if (primaryChanged) {
                             double maxDim = qMax(m_pageSizePt[primary].width(), m_pageSizePt[primary].height());
                             double maxResZoom = (m_renderer ? m_renderer->fullQCapPx(primary, maxDim)
                                                              : PdfRenderer::kFullRenderMaxPx) / qMax(maxDim, 1.0);
-                            if (qAbs(storedZoom - m_zoom) < 1e-9
-                                || (maxDim > 0 && storedZoom >= maxResZoom * 0.9)) {   // L31b: dung sai 0,9
-                                // Already have a good-enough pixmap: exact zoom match or
-                                // full-quality render usable at any zoom.
+                            if (pageImageMatchesZoom(primary)
+                                && (qAbs(storedZoom - m_zoom) < 1e-9
+                                    || (maxDim > 0 && storedZoom >= maxResZoom * 0.9))) {   // L31b: dung sai 0,9
+                                // Reuse only sampling prepared for this display zoom,
+                                // at the requested scale or the renderer's quality cap.
                                 m_continuousRequested.remove(primary);
 { QElapsedTimer _q; _q.start(); requestNeighborPages(); const qint64 _n=_q.elapsed(); if(_n>15) qDebug().noquote()<<"[scrollms] requestNeighborPages ms="<<_n; }
                                 goto evict;
@@ -2121,6 +2153,7 @@ if (primaryChanged) {
                         m_continuousRequested.remove(it.key());
                         m_pendingRenderScale.remove(it.key());
                         m_pageImageZoom.remove(it.key());
+                        m_pageImageViewZoom.remove(it.key());
                         ++m_contStoreGen[it.key()];   // LƯỢT 37: trang bi don kho ⇒ thu nhỏ nền đang
                                                       // bay cho no khong duoc ghi nguoc lai (cung
                                                       // nguyên nhân như doi tai lieu).
@@ -2220,6 +2253,13 @@ void ContinuousView::syncUrgentPrimary()
     if (waiting) return;
     int expect = m_primaryPage;
     g.compare_exchange_strong(expect, -1, std::memory_order_acq_rel);
+}
+
+bool ContinuousView::pageImageMatchesZoom(int page) const
+{
+    // A display-sized raster is only a placeholder after zoom changes. Having
+    // enough pixels does not preserve text sampling when it is scaled again.
+    return qAbs(m_pageImageViewZoom.value(page, -1.0) - m_zoom) < 1e-9;
 }
 
 void ContinuousView::requestContinuousRender(int page, double scale)
@@ -2845,9 +2885,47 @@ void ContinuousView::datLaiLenhVeTrang(int page) {
     requestContinuousRender(page, m_zoom);
 }
 
+bool ContinuousView::patchPageBounds(int page, const QVector<QRectF>& boundsPt)
+{
+    // BETA-95: chi vá khi trang dang co anh net cung zoom. Khong co thi tra false (goi invalidatePage).
+    if (!m_renderer || !m_doc || page < 0 || page >= m_pageCount || boundsPt.isEmpty()) return false;
+    if (m_sharpPage != page || m_sharpPixmap.isNull() || qAbs(m_sharpScale - m_zoom) > 1e-9) return false;
+    const QSizeF pt = pageSizePt(page);
+    if (pt.isEmpty()) return false;
+    const QSize pagePx(pageW(page), pageH(page));
+    const double marginPt = 2.0 / qMax(m_zoom, 1e-6);   // le net ~2 px
+    QRect patch;
+    for (const QRectF& b : boundsPt) {
+        const QRect r = tr::ui::pdfBoundsToPixels(b.adjusted(-marginPt, -marginPt, marginPt, marginPt),
+                                                  pt.height(), m_zoom, pagePx);
+        if (!r.isEmpty()) patch = patch.isNull() ? r : patch.united(r);
+    }
+    if (patch.isEmpty() || !m_sharpRegion.intersects(patch)) {
+        // DE 13/12 16h55 muc 1: bbox nam ngoai anh net ⇒ anh net KHONG co noi dung cu can thay;
+        // giu nguyen anh net (khong ha xuong ban mo), chi bo yeu cau cu cua trang.
+        ++m_contStoreGen[page];
+        m_continuousRequested.remove(page);
+        m_pendingRenderScale.remove(page);
+        qDebug() << "[patch] cont sharp kept page=" << page << "bbox outside sharp region";
+        return true;
+    }
+    // Chi ve lai phan bbox nam trong anh net; phan con lai cua anh net khong doi.
+    patch = patch.intersected(m_sharpRegion);
+    // Bo cac yeu cau cu cua trang (co the mang noi dung truoc Delete); anh trang/anh net GIU NGUYEN.
+    ++m_contStoreGen[page];
+    m_continuousRequested.remove(page);
+    m_pendingRenderScale.remove(page);
+    m_pendingSharpPatch = patch;
+    m_pendingSharpPatchPage = page;
+    qDebug() << "[patch] cont sharp patch page=" << page << "region=" << patch;
+    emit regionNeeded(page, m_zoom, patch);
+    return true;
+}
+
 void ContinuousView::invalidatePage(int pageIndex) {
     m_pageImages.remove(pageIndex);
     m_pageImageZoom.remove(pageIndex);
+    m_pageImageViewZoom.remove(pageIndex);
     m_continuousRequested.remove(pageIndex);
     m_pendingRenderScale.remove(pageIndex);
     ++m_contStoreGen[pageIndex];   // LƯỢT 37: trang bi vo hieu hoa (noi dung doi) ⇒ thu nhỏ nen
@@ -2862,6 +2940,7 @@ void ContinuousView::invalidatePage(int pageIndex) {
         m_sharpPage = -1;
         m_sharpPixmap = {};
     }
+    if (m_pendingSharpPatchPage == pageIndex) { m_pendingSharpPatchPage = -1; m_pendingSharpPatch = QRect(); }
     if (m_pendFullPage == pageIndex) {
         m_fullRegionTimer->stop();
         m_pendFullPage = -1;
@@ -4108,6 +4187,7 @@ void ContinuousView::mouseReleaseEvent(QMouseEvent* event)
             if (rot < 0) {
                 rot = 0;
                 if (m_doc && m_doc->raw() && s_pdfiumMutex.tryLock(50)) {
+                    TR_HOLDER_TAG();
                     FPDF_PAGE pg = FPDF_LoadPage(m_doc->raw(), foundPage);
                     if (pg) {
                         rot = FPDFPage_GetRotation(pg) & 3;

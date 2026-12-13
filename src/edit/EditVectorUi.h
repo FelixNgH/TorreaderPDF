@@ -10,6 +10,8 @@ struct VectorEditRequest {
     enum class Kind {Properties,Transform,Delete,Copy,Paste,Undo,Redo,Save,PrepareDrag,Discard,ReadText,ReplaceText,AddText,Cut,Watermark,RemoveWatermark,Snapshot,Redact};
     Kind kind=Kind::PrepareDrag;
     QVector<ObjectId> ids;
+    // Delete only: the current page index, immutable, shared with the UI thread.
+    std::shared_ptr<SelectionIndex> baseIndex;
     StrokeProperties properties;
     QTransform transform;
     QByteArray clipboard;
@@ -23,6 +25,8 @@ struct VectorEditRequest {
     bool saveAs=false;
     bool saveCurrent=false;
     double pixelsPerPoint=1;
+    // BETA-128 step 1 (UI): view zoom (device-independent). Delete renders its dirty patch at this scale.
+    double viewZoom=0;
     QRectF dragDisplayBounds;
     bool acknowledgeSignature=false;
     WatermarkSpec watermark;
@@ -46,6 +50,13 @@ struct VectorEditResult {
     QImage dragBackground,dragForeground;
     QRectF dragDisplayBounds;
     QHash<int,QByteArray> renderPages;
+    // BETA-128 step 1 (UI): Delete's dirty rectangle rendered from the live page at viewZoom (px, page dirtyPage).
+    QImage dirtyImage;
+    QRect dirtyPx;
+    double dirtyZoom=0;
+    int dirtyPage=-1;
+    // BETA-85: bbox (pt, PDF) cua doi tuong vua bi xoa; de ve lai dung vung ban thay vi ca trang.
+    QVector<QRectF> removedBoundsPt;
     QSizeF pageSize;
     size_t undoCount=0,redoCount=0;
     bool dirty=false,changed=false;

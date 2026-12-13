@@ -1,4 +1,5 @@
 #include "PdfDocument.h"
+#include "PdfiumLock.h"
 #include "StartupTiming.h"
 #include "OcrTextLayer.h"
 #include "PageCache.h"
@@ -109,6 +110,8 @@ static void ensureDestroy() {
 
 void PdfDocument::libAddRef()  { ensureInit(); }
 void PdfDocument::libRelease() { ensureDestroy(); }
+void PdfDocument::editUrgentBegin() { g_pdfiumUrgentCounter().fetch_add(1, std::memory_order_acq_rel); }
+void PdfDocument::editUrgentEnd()   { g_pdfiumUrgentCounter().fetch_sub(1, std::memory_order_acq_rel); }
 
 // 0928 LƯỢT 25 — THÍ NGHIỆM (TORREADER_REINIT_IDLE=1, mac dinh TAT):
 // Hủy + khởi động lại PDFium khi khong con tai lieu nao mo, de do xem state toan
@@ -121,6 +124,7 @@ void PdfDocument::libRelease() { ensureDestroy(); }
 // van chay hang ngay, nay chi la chay som khi rảnh.
 bool PdfDocument::libReinitIdle() {
     QMutexLocker pdfium(&s_pdfiumMutex);
+    TR_HOLDER_TAG();
     QMutexLocker lock(&s_initMutex);
     // refCount==0 => thu vien DA bi ensureDestroy huy (khong co gi de do).
     // >0 => van con song (day la truong hop GUI: luon con 1 vo PdfDocument dong
@@ -210,6 +214,7 @@ bool PdfDocument::open(const QString& filePath, const QString& password) {
             m_shadowPath.clear();
         }
     }
+    m_openReady.store(ok, std::memory_order_release);
     return ok;
 }
 
@@ -367,6 +372,7 @@ void PdfDocument::close() {
             return;
         }
     }
+    m_openReady.store(false, std::memory_order_release);
     BoundedPdfiumLock lock(__FILE__, __LINE__);
     if (m_doc) {
         OcrTextLayer::forgetDocument(m_doc);

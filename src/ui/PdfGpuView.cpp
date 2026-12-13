@@ -1319,6 +1319,11 @@ void PdfGpuView::setRegion(int page, double scale, QRect regionPx, const QImage&
     if (img.isNull()) return;
     if (page != m_pageIndex) return;
     if (qAbs(scale - m_zoom) > 1e-6) return;
+    // BETA-88: vung dang cho dan -> chi dan vao anh net hien co, khong thay ca anh.
+    if (!m_pendingPatch.isNull() && regionPx == m_pendingPatch) {
+        m_pendingPatch = QRect();
+        if (applySharpPatch(page, scale, regionPx, img)) return;
+    }
     m_sharpPage   = page;
     m_sharpScale  = scale;
     m_sharpRegion = regionPx;
@@ -1329,6 +1334,7 @@ void PdfGpuView::setRegion(int page, double scale, QRect regionPx, const QImage&
 void PdfGpuView::invalidateSharp() {
     m_sharpPage  = -1;
     m_sharpImage = {};
+    m_pendingPatch = QRect();   // BETA-91: yeu cau dan cu khong duoc khop voi lan render sau
     update();
     scheduleTiles();
 }

@@ -6,6 +6,7 @@
 #include <QOpenGLBuffer>
 #include <QOpenGLFramebufferObject>
 #include <QImage>
+#include "ui/SharpDirtyRegion.h"
 #include <QPointF>
 #include <QList>
 #include <QRectF>
@@ -307,6 +308,26 @@ private:
     // La dich den cho cac dieu kien hien thi dang hoi thang m_hasImage (xem
     // REPORT_WELCOME_0901.md muc 4 — danh sach 17 cho chuyen dan, KHONG doi loat).
     bool hasVisibleContent() const { return hasPageContent() || !m_sharpImage.isNull(); }
+public:
+    // BETA-81: trang dang xem con anh net (sharp region) hay khong. Dung de kiem
+    // "sau sua/Delete khong duoc ha xuong ban mo" (test QTest).
+    bool hasSharpRegion(int page) const { return m_sharpPage == page && !m_sharpImage.isNull(); }
+    // BETA-89: anh net hien co phu kin vung pixel r (cung scale = zoom) hay khong.
+    bool sharpCovers(int page, QRect r) const {
+        return m_sharpPage == page && !m_sharpImage.isNull() && qAbs(m_sharpScale - m_zoom) < 1e-6 && m_sharpRegion.contains(r);
+    }
+    // BETA-86: dan mot mieng da ve lai (regionPx, cung do phan giai) vao anh net dang giu,
+    // khong thay ca anh. Tra false (khong doi gi) neu page/scale/vung khong khop anh net hien co.
+    bool applySharpPatch(int page, double scale, QRect regionPx, const QImage& img) {
+        if (page != m_sharpPage || qAbs(scale - m_sharpScale) > 1e-6 || m_sharpImage.isNull()) return false;
+        if (!tr::ui::pasteSharpPatch(m_sharpImage, m_sharpRegion, img, regionPx)) return false;
+        update();
+        return true;
+    }
+    // BETA-88: yeu cau "dan" truoc khi render: vung pixel nay se duoc dan vao anh net
+    // thay vi thay ca anh (setRegion). Xoa bang QRect() khi khong can nua.
+    void expectSharpPatch(QRect regionPx) { m_pendingPatch = regionPx; }
+private:
     // R3: ve lop vector hien tai ra anh co thumbnail bang GPU (KHONG dung PDFium).
     // Tra QImage rong neu chua co lop vector day du cho trang hien tai.
     // 🔴 PHAI goi tren LUONG GIAO DIEN — can GL context cua widget.
@@ -468,6 +489,7 @@ private:
     int     m_sharpPage    = -1;
     double  m_sharpScale   = 0.0;
     QRect   m_sharpRegion;
+    QRect   m_pendingPatch;
     QImage  m_sharpImage;
     void requestTiles();
     void scheduleTiles();

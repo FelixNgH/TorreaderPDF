@@ -27,6 +27,7 @@ if (QCoreApplication::arguments().value(1) == QStringLiteral("--p1-recovery-prob
         spin(50);
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             view.setDocument(&doc, &renderer);
             spin(250);
             if (!renderer.isContinuousPageActive(0)) return 2;
@@ -47,6 +48,7 @@ if (QCoreApplication::arguments().value(1) == QStringLiteral("--p1-recovery-prob
         const QRect region(0, 0, 320, 240);
         {
             QMutexLocker lock(&s_pdfiumMutex);
+            TR_HOLDER_TAG();
             for (int p = 0; p < 4; ++p) {
                 renderer.requestPageForContinuous(p, 0.5);
                 QThread::msleep(20);

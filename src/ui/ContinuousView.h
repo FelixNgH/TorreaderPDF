@@ -156,6 +156,15 @@ public:
     void setSelectionRects(const QHash<int, QList<QRectF>>& byPage);
     void clearSelectionRects();
     void invalidatePage(int pageIndex);
+    // BETA-95: trang co anh net (sharp) cung zoom hien tai hay khong (kiem thu / quyet dinh vá).
+    bool hasSharpRegion(int page) const { return m_sharpPage == page && !m_sharpPixmap.isNull(); }
+    // BETA-95: Delete tren trang dang xem: giu anh net + anh trang, chi ve lai bbox (pt) roi dan vao
+    // anh net. Tra false neu khong ap dung duoc (khong co anh net cung zoom) — goi invalidatePage.
+    bool patchPageBounds(int page, const QVector<QRectF>& boundsPt);
+    // BETA-95 probe: anh net hien tai (copy) va co con yeu cau vá dang cho hay khong.
+    QImage probeSharpImage() const { return m_sharpPixmap.toImage(); }
+    bool sharpPatchPending() const { return m_pendingSharpPatchPage >= 0; }
+    QRect probeSharpRegion() const { return m_sharpRegion; }
     void setVectorAnnotSafe(int page, bool safe);
     // 🔴🔴 2026-09-01: sau khi bo anh cu vi chu thich doi, PHAI dat lai lenh ve.
     // ⚠️ KHONG dung `requestVisiblePages()` — toan bo than ham do nam trong `if (primaryChanged)`,
@@ -398,6 +407,7 @@ private:
     // instead of stacking a duplicate. All continuous render requests must
     // route through here (settle timer, retry timer, neighbor pages).
     void requestContinuousRender(int page, double scale);
+    bool pageImageMatchesZoom(int page) const;
 
     // ── Coordinate helpers ────────────────────────────────────────────────────
     // Canvas Y of the top edge of page i (before scrolling).
@@ -476,6 +486,7 @@ private:
     int   m_contDownscaleInFlight = 0;
     qint64 m_contStaleDrops = 0;
     QHash<int, double>  m_pageImageZoom; // zoom level when each image was rendered
+    QHash<int, double>  m_pageImageViewZoom; // display zoom whose sampling produced the bitmap
     QSet<int>           m_continuousRequested; // pages currently being rendered
     // Yeu cau render dang bay theo cap (page, scale): lan chong bom viec trung —
     // trang 2,54 trieu path render lau, setDocument/scroll retry hoi lai lien tuc
@@ -617,6 +628,8 @@ private:
     int     m_sharpPage    = -1;
     double  m_sharpScale   = 0.0;
     QRect   m_sharpRegion;
+    QRect   m_pendingSharpPatch;          // BETA-95: vung ve lai (px) cho Delete, dan vao anh net
+    int     m_pendingSharpPatchPage = -1;
     QPixmap m_sharpPixmap;
     // DB-ZOOMNET (D): vung nhin xin 2 buoc — LOI GIUA (~38% dien tich, ve nhanh) roi ca vung. Buoc 2 chi
     // phat khi loi ve xong (hoac het 450 ms), vi moi yeu cau region moi huy yeu cau region truoc.

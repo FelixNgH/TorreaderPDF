@@ -15,6 +15,7 @@
 
 #include "PdfToolKit.h"
 #include "PdfiumLock.h"
+#include "PdfiumLock.h"
 
 #include <QColor>
 #include <QDate>
@@ -276,6 +277,7 @@ bool buildOverlay(const QString& outPath, const QVector<PageBox>& boxes,
     for (int i = 0; i < boxes.size(); ++i) perPage.append(make(i, boxes[i]));
 
     QMutexLocker lk(&s_pdfiumMutex);
+    TR_HOLDER_TAG();
     FPDF_DOCUMENT doc = FPDF_CreateNewDocument();
     if (!doc) {
         if (err) *err = QStringLiteral("PDFium could not create a document");
@@ -789,6 +791,7 @@ Result run(const QString& srcPath, const QString& opId, const QVariantMap& param
         QVector<double> ink(n, -1.0);
         {
             QMutexLocker lk(&s_pdfiumMutex);
+    TR_HOLDER_TAG();
             FPDF_DOCUMENT doc = FPDF_LoadDocument(srcPath.toUtf8().constData(),
                                                   pwd.isEmpty() ? nullptr : pwd.constData());
             if (!doc) { r.message = QStringLiteral("Cannot open the PDF in the renderer."); return r; }

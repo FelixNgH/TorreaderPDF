@@ -1,4 +1,6 @@
 #include "PdfEditor.h"
+#include "PdfiumLock.h"
+#include "PdfiumLock.h"
 #include "PdfDocument.h"
 #include "PageOrderPdf.h"   // TR-TH1: one implementation of page reorder (also linked by the QTest)
 
@@ -360,6 +362,8 @@ PdfEditor::~PdfEditor() {
 // ── merge ──────────────────────────────────────────────────────────────────────
 bool PdfEditor::merge(const QStringList& inputFiles, const QString& outputPath) {
     QMutexLocker lock(&PdfDocument::pdfiumGlobalMutex());
+    TR_HOLDER_TAG();
+    TR_HOLDER_TAG();
 
     FPDF_DOCUMENT output = FPDF_CreateNewDocument();
     if (!output) { m_lastError = "Failed to create output document"; return false; }
@@ -406,6 +410,8 @@ bool PdfEditor::merge(const QStringList& inputFiles, const QString& outputPath) 
 bool PdfEditor::extractPages(const QString& inputFile, int firstPage, int lastPage,
                               const QString& outputPath) {
     QMutexLocker lock(&PdfDocument::pdfiumGlobalMutex());
+    TR_HOLDER_TAG();
+    TR_HOLDER_TAG();
     LoadedDoc ld = loadPdf(inputFile, m_lastError);
     if (!ld.doc) return false;
 
@@ -437,6 +443,8 @@ bool PdfEditor::extractPageList(const QString& inputFile, const QList<int>& page
                                  const QString& outputPath) {
     if (pageIndices.isEmpty()) { m_lastError = "No pages selected"; return false; }
     QMutexLocker lock(&PdfDocument::pdfiumGlobalMutex());
+    TR_HOLDER_TAG();
+    TR_HOLDER_TAG();
     LoadedDoc ld = loadPdf(inputFile, m_lastError);
     if (!ld.doc) return false;
 
@@ -480,6 +488,8 @@ bool PdfEditor::extractPageList(const QString& inputFile, const QList<int>& page
 bool PdfEditor::splitBySize(const QString& inputFile, int chunkSize,
                              const QString& outputDir) {
     QMutexLocker lock(&PdfDocument::pdfiumGlobalMutex());
+    TR_HOLDER_TAG();
+    TR_HOLDER_TAG();
     LoadedDoc ld = loadPdf(inputFile, m_lastError);
     if (!ld.doc) return false;
 
@@ -515,6 +525,8 @@ bool PdfEditor::splitBySize(const QString& inputFile, int chunkSize,
 int PdfEditor::extractAllPages(const QString& inputFile, const QStringList& baseNames,
                                 const QString& outputDir) {
     QMutexLocker lock(&PdfDocument::pdfiumGlobalMutex());
+    TR_HOLDER_TAG();
+    TR_HOLDER_TAG();
     LoadedDoc ld = loadPdf(inputFile, m_lastError);
     if (!ld.doc) return -1;
 
@@ -557,6 +569,8 @@ int PdfEditor::extractAllPages(const QString& inputFile, const QStringList& base
 bool PdfEditor::rotatePages(const QString& inputFile, const QList<int>& pageIndices,
                              int angle, const QString& outputPath) {
     QMutexLocker lock(&PdfDocument::pdfiumGlobalMutex());
+    TR_HOLDER_TAG();
+    TR_HOLDER_TAG();
     LoadedDoc ld = loadPdf(inputFile, m_lastError);
     if (!ld.doc) return false;
 
@@ -580,6 +594,8 @@ bool PdfEditor::rotatePages(const QString& inputFile, const QList<int>& pageIndi
 bool PdfEditor::deletePages(const QString& inputFile, const QList<int>& pageIndices,
                              const QString& outputPath) {
     QMutexLocker lock(&PdfDocument::pdfiumGlobalMutex());
+    TR_HOLDER_TAG();
+    TR_HOLDER_TAG();
     LoadedDoc ld = loadPdf(inputFile, m_lastError);
     if (!ld.doc) return false;
 
@@ -604,6 +620,8 @@ bool PdfEditor::reorderPages(const QString& inputFile, const QList<int>& newOrde
     // out-of-range/duplicate indices, lost outlines/metadata/links and cost one
     // page-import per page (the 300-page freeze).
     QMutexLocker lock(&PdfDocument::pdfiumGlobalMutex());
+    TR_HOLDER_TAG();
+    TR_HOLDER_TAG();
     QString err;
     const bool ok = trApplyPageOrder(inputFile, newOrder, outputPath, &err);
     if (!ok) m_lastError = err.isEmpty() ? QStringLiteral("Failed to reorder pages") : err;
@@ -615,6 +633,8 @@ bool PdfEditor::reorderBookmarks(const QString& inputFile, const QList<int>& new
                                   const QString& outputPath) {
     // PDFium has no bookmark-manipulation API. Keep QPDF for this outline-only op.
     QMutexLocker lock(&PdfDocument::pdfiumGlobalMutex());
+    TR_HOLDER_TAG();
+    TR_HOLDER_TAG();
     // Release mutex before QPDF access, re-acquire after.
     lock.unlock();
 
@@ -685,6 +705,8 @@ bool PdfEditor::insertPageFrom(const QString& targetFile, int targetInsertBefore
                                 const QString& sourceFile, int sourcePageIndex,
                                 const QString& outputPath) {
     QMutexLocker lock(&PdfDocument::pdfiumGlobalMutex());
+    TR_HOLDER_TAG();
+    TR_HOLDER_TAG();
 
     LoadedDoc ldSrc = loadPdf(sourceFile, m_lastError);
     if (!ldSrc.doc) return false;
@@ -766,6 +788,8 @@ bool PdfEditor::insertPageFrom(const QString& targetFile, int targetInsertBefore
 bool PdfEditor::insertPdf(const QString& targetFile, int insertBefore,
                           const QString& sourceFile, const QString& outputPath) {
     QMutexLocker lock(&PdfDocument::pdfiumGlobalMutex());
+    TR_HOLDER_TAG();
+    TR_HOLDER_TAG();
 
     LoadedDoc ldSrc = loadPdf(sourceFile, m_lastError);
     if (!ldSrc.doc) return false;

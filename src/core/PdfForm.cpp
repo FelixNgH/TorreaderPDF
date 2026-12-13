@@ -6,6 +6,7 @@
 #  define WIN32_LEAN_AND_MEAN
 #endif
 #include "PdfForm.h"
+#include "PdfiumLock.h"
 #include "PdfDocument.h"
 #include "PdfiumLock.h"
 
@@ -203,6 +204,7 @@ QImage renderPageWithFields(const QString& path, int pageIndex, int dpi, QString
     if (pageIndex < 0 || pageIndex >= doc.pageCount()) return QImage();
 
     QMutexLocker lk(&s_pdfiumMutex);
+    TR_HOLDER_TAG();
     FPDF_FORMFILLINFO fi = makeFormInfo();
     FPDF_FORMHANDLE fh = FPDFDOC_InitFormFillEnvironment(doc.raw(), &fi);
     FPDF_PAGE page = FPDF_LoadPage(doc.raw(), pageIndex);
@@ -260,6 +262,7 @@ QVector<Field> listFields(const QString& path, QString* err) {
     }
 
     QMutexLocker lk(&s_pdfiumMutex);
+    TR_HOLDER_TAG();
     FPDF_FORMFILLINFO fi = makeFormInfo();
     FPDF_FORMHANDLE fh = FPDFDOC_InitFormFillEnvironment(doc.raw(), &fi);
     if (!fh) {

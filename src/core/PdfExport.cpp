@@ -6,6 +6,7 @@
 #  define WIN32_LEAN_AND_MEAN
 #endif
 #include "PdfConvert.h"
+#include "PdfiumLock.h"
 #include "PdfCompare.h"     // pdfcmp::renderPage — dùng lại đường render đã kiểm
 #include "PdfDocument.h"
 #include "PdfiumLock.h"
@@ -200,6 +201,7 @@ bool pdfToText(const QString& src, const QVector<int>& pages, bool pageMarkers,
         QString pageText;
         {
             QMutexLocker lk(&s_pdfiumMutex);
+    TR_HOLDER_TAG();
             FPDF_PAGE page = FPDF_LoadPage(doc.raw(), p);
             if (page) {
                 FPDF_TEXTPAGE tp = FPDFText_LoadPage(page);
@@ -250,6 +252,7 @@ bool pdfToSvg(const QString& src, int pageIndex, const QString& out, QString* er
     int nPaths = 0, nTexts = 0;
     {
         QMutexLocker lk(&s_pdfiumMutex);
+    TR_HOLDER_TAG();
         FPDF_PAGE page = FPDF_LoadPage(doc.raw(), pageIndex);
         if (!page) {
             if (err) *err = QStringLiteral("cannot load page %1").arg(pageIndex + 1);

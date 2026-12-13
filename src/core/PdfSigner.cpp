@@ -1,4 +1,6 @@
 #include "PdfSigner.h"
+#include "PdfiumLock.h"
+#include "PdfiumLock.h"
 #include "PdfDocument.h"
 
 #include <QFile>
@@ -69,6 +71,8 @@ static int getBlockCallback(void* param, unsigned long position,
 static bool checkExistingSignatures(const QString& path, QString& errorMsg)
 {
     QMutexLocker lock(&PdfDocument::pdfiumGlobalMutex());
+    TR_HOLDER_TAG();
+    TR_HOLDER_TAG();
 
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) {
@@ -753,6 +757,8 @@ bool PdfSigner::signDocument(const QString& inputPath, const QString& outputPath
     // Step 4 — self-verify
     // ════════════════════════════════════════════════════════════════════════
     QMutexLocker lock(&PdfDocument::pdfiumGlobalMutex());
+    TR_HOLDER_TAG();
+    TR_HOLDER_TAG();
 
     QFile verifyFile(outputPath);
     if (!verifyFile.open(QIODevice::ReadOnly)) {

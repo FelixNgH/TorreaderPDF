@@ -48,7 +48,7 @@ std::shared_ptr<RenderPageContent> RenderPageContent::create(QByteArray pdf) {
     }};
 }
 RenderPageContent::~RenderPageContent() {
-    { QMutexLocker lock(&s_pdfiumMutex);
+    { QMutexLocker lock(&s_pdfiumMutex); TR_HOLDER_TAG();
       if(m_page)FPDF_ClosePage(m_page);
       if(m_document){formEnvForgetDocument(m_document);FPDF_CloseDocument(m_document);} }
     PdfDocument::libRelease();
@@ -69,10 +69,11 @@ class TimedMutexLocker {
     QMutex&       m_m;
     const char*   m_label;
     QElapsedTimer m_hold;
+    const char* m_prevTag = nullptr;
 public:
     TimedMutexLocker(QMutex& m, const char* label) : m_m(m), m_label(label) {
         QElapsedTimer w; w.start();
-        m_m.lock();
+        m_m.lock(); if (&m_m == &s_pdfiumMutex) m_prevTag = g_pdfiumHolderTag().exchange(m_label, std::memory_order_acq_rel);
         const qint64 waited = w.elapsed();
         m_hold.start();
         if (waited > 300) {
@@ -83,7 +84,7 @@ public:
     }
     ~TimedMutexLocker() {
         const qint64 e = m_hold.elapsed();
-        m_m.unlock();
+        if (&m_m == &s_pdfiumMutex) g_pdfiumHolderTag().store(m_prevTag, std::memory_order_release); m_m.unlock();
         if (e > 300)
             qDebug().noquote() << "[lockhold] ms=" << e << "at" << m_label;
     }
@@ -1726,7 +1727,10 @@ PdfRenderer::PdfRenderer(QObject* parent)
     // ranh khi UI nghi.
     // DB-ZOOMNET2: historic T4 A/B (db_150c192 x3) used Idle + 2 workers for UI headroom.
     if (cpus <= 4) m_mainPool.setMaxThreadCount(2);   // shortcut: nguong 4 nhan theo T4; may it nhan hon van 2, nhieu nhan giu cu
-    QThreadPool::globalInstance()->setThreadPriority(QThread::IdlePriority);
+    // Global jobs include visible-page vectors and prefetch holding PDFium's
+    // shared mutex. Idle can starve those owners under CPU load and stall raster
+    // work behind them; Low still leaves the GUI at a higher priority.
+    QThreadPool::globalInstance()->setThreadPriority(QThread::LowPriority);
     m_thumbPool.setThreadPriority(QThread::IdlePriority);
     // Raster admission at Idle can leave the first page ready but unscheduled
     // for seconds. Low preserves GUI headroom and the existing worker limits.
@@ -3132,6 +3136,8 @@ void PdfRenderer::invalidatePage(int pageIndex) {
 
 void PdfRenderer::setPageContent(int pageIndex,QByteArray pdf) {
     setContentEditingPage(pageIndex);
+    ++m_contentRevisions[pageIndex];
+    m_contentPending.insert(pageIndex);
     if(pdf.isEmpty())m_pageContents.remove(pageIndex);
     else m_pageContents.insert(pageIndex,RenderPageContent::create(std::move(pdf)));
     m_contentChangedPages.insert(pageIndex);

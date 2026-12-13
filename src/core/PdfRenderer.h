@@ -303,6 +303,14 @@ void cancelPending();
     void setPageContent(int pageIndex,QByteArray pdf);
     std::shared_ptr<RenderPageContent> pageContent(int pageIndex) const { return m_pageContents.value(pageIndex); }
     QList<int> editedPages() const { return m_pageContents.keys(); }
+    // DE 22h45 item 1 (contract step 1): every setPageContent bumps the page's content revision.
+    // Monotonic per page; a byte job carries the revision it was built for.
+    quint64 contentRevision(int pageIndex) const { return m_contentRevisions.value(pageIndex); }
+    // Contract step 2: pending until a byte job built for the current revision is acknowledged.
+    bool contentBytesPending(int pageIndex) const { return m_contentPending.contains(pageIndex); }
+    void acknowledgeContentBytes(int pageIndex, quint64 revision) {
+        if (revision == contentRevision(pageIndex)) m_contentPending.remove(pageIndex);
+    }
     void setContentEditingPage(int pageIndex) { m_contentRenderPages.insert(pageIndex);m_suppressedFullQuality.remove(pageIndex); }
     bool isContentEditingPage(int pageIndex) const { return m_contentRenderPages.contains(pageIndex); }
     void setCurrentPage(int page);
@@ -501,6 +509,8 @@ private:
     PdfDocument*                m_doc = nullptr;
     QHash<int,std::shared_ptr<RenderPageContent>> m_pageContents; // UI thread only; tasks capture at dispatch.
     QSet<int> m_contentChangedPages; // Never read/write original-file disk pixels after an edit.
+    QHash<int,quint64> m_contentRevisions; // UI thread only.
+    QSet<int> m_contentPending;
     QSet<int> m_contentRenderPages;
     QHash<int, QImage>          m_cache;             // key = pageIndex
     QHash<qint64, qint64>       m_pendingRequests;  // compositeKey(pageIndex,fullQuality) → timestamp (ms)

@@ -7,6 +7,7 @@
 #include <QMutex>
 #include <QByteArray>
 #include <fpdfview.h>
+#include <atomic>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -39,7 +40,9 @@ public:
     void setViewRotation(int quarter, const QString& contentSrcOnce = QString()) { m_viewRot = quarter & 3; m_viewSrcOnce = contentSrcOnce; }
     int  viewRotation() const { return m_viewRot; }
     void close();
-    bool isOpen() const { return m_doc != nullptr; }
+    // EarlyOpen publishes this object before its worker finishes. A PDFium
+    // handle alone does not make page geometry, identity or Edit access ready.
+    bool isOpen() const { return m_openReady.load(std::memory_order_acquire); }
     bool needsPassword() const { return m_needPassword; }
     // Cached during open; the UI must never lock PDFium to refresh Edit access.
     bool contentEditingAllowed() const { return m_doc && m_contentEditingAllowed; }
@@ -77,6 +80,10 @@ public:
     // New reference-counting helpers for library initialization
     static void libAddRef();
     static void libRelease();
+    // BETA-128 step 9: edit worker (module DLL) announces urgent PDFium work through these.
+    // The counter lives in the host, so background renders in this process see it.
+    static void editUrgentBegin();
+    static void editUrgentEnd();
     // 0928 LƯỢT 25 THÍ NGHIỆM (TORREADER_REINIT_IDLE): Destroy+Init lại PDFium khi
     // rảnh. CHI khi refCount==1 (khong con tai lieu/pool song). Tra ve false neu
     // refCount khong dung 1 — khong pha giua chung.
@@ -88,6 +95,7 @@ private:
     QString         m_viewSrcOnce;
     QString         m_shadowPath;   // ban sao tam da xoay (xoa luc close)
     FPDF_DOCUMENT   m_doc       = nullptr;
+    std::atomic<bool> m_openReady{false};
     QString         m_filePath;
     QByteArray      m_password;
     bool            m_needPassword = false;   // open() that bai vi can mat khau

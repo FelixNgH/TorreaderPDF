@@ -9,6 +9,7 @@
 #endif
 
 #include "PdfT3.h"
+#include "PdfiumLock.h"
 
 #include "OcrEngine.h"
 #include "PdfCompare.h"      // pdfcmp::renderPage (đường render đã kiểm)
@@ -316,6 +317,7 @@ struct Mark {
 bool buildMarksPdf(const QString& outPath, const QVector<PageBox>& boxes,
                    const QVector<QList<Mark>>& perPage, QString* err) {
     QMutexLocker lk(&s_pdfiumMutex);
+    TR_HOLDER_TAG();
     FPDF_DOCUMENT doc = FPDF_CreateNewDocument();
     if (!doc) {
         if (err) *err = QStringLiteral("PDFium could not create a document");
@@ -541,6 +543,7 @@ bool composeCustom(const QString& src, const QByteArray& pwd, const QVector<Plac
 bool imagesToPdfPdfium(const QVector<QImage>& imgs, const QVector<QSizeF>& sizes,
                        const QString& out, QString* err) {
     QMutexLocker lk(&s_pdfiumMutex);
+    TR_HOLDER_TAG();
     FPDF_DOCUMENT doc = FPDF_CreateNewDocument();
     if (!doc) {
         if (err) *err = QStringLiteral("PDFium could not create a document");
@@ -994,6 +997,7 @@ QVector<SignatureInfo3> validateSignatures(const QString& path, QString* err) {
     FPDF_DOCUMENT doc = nullptr;
     {
         QMutexLocker lk(&s_pdfiumMutex);
+    TR_HOLDER_TAG();
         doc = FPDF_LoadMemDocument(bytes.constData(), int(bytes.size()), nullptr);
     }
     if (!doc) {
@@ -1004,6 +1008,7 @@ QVector<SignatureInfo3> validateSignatures(const QString& path, QString* err) {
     QList<SignatureInfo> sigs;
     {
         QMutexLocker lk(&s_pdfiumMutex);
+    TR_HOLDER_TAG();
         sigs = PdfSigner::readAndVerify(doc, path);
         FPDF_CloseDocument(doc);
     }
@@ -1466,6 +1471,7 @@ Result run(const QString& srcPath, const QString& opId, const QVariantMap& param
                 const QByteArray bytes = f.readAll();
                 f.close();
                 QMutexLocker lk(&s_pdfiumMutex);
+    TR_HOLDER_TAG();
                 FPDF_DOCUMENT doc = FPDF_LoadMemDocument(bytes.constData(), int(bytes.size()), nullptr);
                 if (doc) {
                     for (int i = 0; i < n && i < maxEntries; ++i) {
@@ -1990,11 +1996,13 @@ Result run(const QString& srcPath, const QString& opId, const QVariantMap& param
                         // Chỉ giữ khoá trong lúc NẠP; recognizePage tự khoá từng
                         // lời gọi PDFium — giữ khoá bao ngoài sẽ tự deadlock.
                         QMutexLocker lk(&s_pdfiumMutex);
+    TR_HOLDER_TAG();
                         doc = FPDF_LoadMemDocument(bytes.constData(), int(bytes.size()), nullptr);
                     }
                     if (doc) {
                         words = OcrEngine::recognizePage(doc, idx, langs, dpi, nullptr, 0.0f);
                         QMutexLocker lk(&s_pdfiumMutex);
+    TR_HOLDER_TAG();
                         FPDF_CloseDocument(doc);
                     }
                 }
@@ -2131,6 +2139,7 @@ Result run(const QString& srcPath, const QString& opId, const QVariantMap& param
             const QByteArray bytes = f.readAll();
             f.close();
             QMutexLocker lk(&s_pdfiumMutex);
+    TR_HOLDER_TAG();
             FPDF_DOCUMENT doc = FPDF_LoadMemDocument(bytes.constData(), int(bytes.size()), nullptr);
             if (!doc) {
                 PdfDocument::libRelease();
