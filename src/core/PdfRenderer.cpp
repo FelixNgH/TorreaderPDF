@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include "EditPhaseAudit.h"
 #include "PdfRenderer.h"
 #include <QTimer>
 #include <malloc.h>
@@ -22,6 +23,7 @@
 #include <QThread>
 #include <QDebug>
 #include <QtConcurrent>
+#include <QPointer>
 #include <QFutureWatcher>
 #include <fpdf_annot.h>
 #include <fpdf_formfill.h>
@@ -73,6 +75,10 @@ class TimedMutexLocker {
 public:
     TimedMutexLocker(QMutex& m, const char* label) : m_m(m), m_label(label) {
         QElapsedTimer w; w.start();
+        // BETA-128 audit (TR_EDIT_PHASE_AUDIT): mot luong lay mau duy nhat (khong tao thread moi lan khoa),
+        // de cho biet ai giu khoa trong khoang cho >300 ms. Khong doi cach khoa.
+        const qint64 t0 = QDateTime::currentMSecsSinceEpoch();
+        if (&m_m == &s_pdfiumMutex) tr::pdfiumaudit::ensureSampler();
         m_m.lock(); if (&m_m == &s_pdfiumMutex) m_prevTag = g_pdfiumHolderTag().exchange(m_label, std::memory_order_acq_rel);
         const qint64 waited = w.elapsed();
         m_hold.start();
@@ -80,6 +86,11 @@ public:
             const bool isMain = (QThread::currentThread() == QCoreApplication::instance()->thread());
             qDebug().noquote() << "[lockwait] ms=" << waited << "at" << m_label
                                << "main=" << (isMain ? 1 : 0);
+            if (&m_m == &s_pdfiumMutex && tr::pdfiumaudit::samplerOn()) {
+                const auto hist = tr::pdfiumaudit::histogram(t0, QDateTime::currentMSecsSinceEpoch());
+                for (auto it = hist.constBegin(); it != hist.constEnd(); ++it)
+                    qDebug().noquote() << "[lockwait-holder]" << it.key() << "samples=" << it.value();
+            }
         }
     }
     ~TimedMutexLocker() {
@@ -2238,6 +2249,7 @@ static qint64 pendingCacheKey(int pageIndex, bool fullQuality) {
 
 void PdfRenderer::requestPage(int pageIndex, double scale) {
     if (!m_doc || !m_doc->isOpen()) return;
+    if (deferStaleRequest(pageIndex, [this,pageIndex,scale]{ requestPage(pageIndex,scale); })) return;
     const auto content=pageContent(pageIndex);
 
     // These callers display pages; thumbnails use ThumbnailRenderPool, not display zoom.
@@ -2494,6 +2506,7 @@ void PdfRenderer::requestRegion(int pageIndex, double scale, QRect regionPx) {
     qDebug().noquote() << "[region] YEU CAU page=" << pageIndex << "scale=" << scale
                        << "vung=" << regionPx << "docMo=" << (m_doc && m_doc->isOpen());
     if (!m_doc || !m_doc->isOpen()) return;
+    if (deferStaleRequest(pageIndex, [this,pageIndex,scale,regionPx]{ requestRegion(pageIndex,scale,regionPx); })) return;
 
     // 2.2 Cache HIT — must be BEFORE m_regionInFlightPage and m_regionGeneration
     {
@@ -2664,6 +2677,7 @@ void PdfRenderer::requestPageForContinuous(int pageIndex, double scale, int prio
         qDebug() << "[perf] cont SKIP page=" << pageIndex << "reason=noDoc";
         return;
     }
+    if (deferStaleRequest(pageIndex, [this,pageIndex,scale,priority]{ requestPageForContinuous(pageIndex,scale,priority); })) return;
 
     // 0902: `scale` day = zoom * devicePixelRatio = kich thuoc hien thi THAT cua khung nhin
     // (chinh la so `canCo` in ra o "cont sharp request"). Bom vao renderer de fullQCapPx
@@ -3134,8 +3148,18 @@ void PdfRenderer::invalidatePage(int pageIndex) {
     if (m_tileCache) m_tileCache->invalidatePage(pageIndex);
 }
 
+void PdfRenderer::markPageContentLive(int pageIndex) {
+    setContentEditingPage(pageIndex);
+    ++m_contentRevisions[pageIndex];
+    m_contentPending.insert(pageIndex);
+    m_contentChangedPages.insert(pageIndex);
+    m_contentStale.insert(pageIndex);
+    m_suppressedFullQuality.remove(pageIndex);
+}
+
 void PdfRenderer::setPageContent(int pageIndex,QByteArray pdf) {
     setContentEditingPage(pageIndex);
+    m_contentStale.remove(pageIndex);
     ++m_contentRevisions[pageIndex];
     m_contentPending.insert(pageIndex);
     if(pdf.isEmpty())m_pageContents.remove(pageIndex);
@@ -3143,6 +3167,65 @@ void PdfRenderer::setPageContent(int pageIndex,QByteArray pdf) {
     m_contentChangedPages.insert(pageIndex);
     m_suppressedFullQuality.remove(pageIndex);
     invalidatePage(pageIndex);
+}
+
+bool PdfRenderer::deferStaleRequest(int pageIndex, std::function<void()> replay) {
+    // Without a builder nothing would ever apply bytes: keep the old display path (no deferral).
+    if (!m_pageContentBuilder || !m_contentStale.contains(pageIndex)) return false;
+    m_staleReplay.insert(pageIndex, std::move(replay));
+    requestPageContentBuild(pageIndex);
+    return true;
+}
+
+void PdfRenderer::setPageContentBuilder(PageContentBuilder builder) {
+    if (!builder) { m_pageContentBuilder = nullptr; return; }
+    // Synchronous builders keep their contract: wrap them so the async path runs them inline on the pool.
+    m_pageContentBuilder = [builder=std::move(builder)](int page, std::function<void(QByteArray)> done) {
+        (void)QtConcurrent::run([builder,page,done]{ done(builder(page)); });
+    };
+}
+
+static constexpr int kMaxContentBuildTries = 20;   // E6 2o: refused builds retried this many times
+static constexpr int kContentBuildRetryMs = 50;
+
+bool PdfRenderer::requestPageContentBuild(int pageIndex) {
+    if (!m_pageContentBuilder) return false;
+    if (m_contentBuildRunning.contains(pageIndex)) return true;
+    m_contentBuildRunning.insert(pageIndex);
+    // Builder runs on the global pool. The result comes back as a queued call on this renderer's thread;
+    // a renderer destroyed meanwhile is detected by the QPointer and the bytes are dropped.
+    QPointer<PdfRenderer> self(this);
+    const auto builder = m_pageContentBuilder;
+    auto finish = [self, pageIndex](QByteArray bytes) {
+        if (!self) return;
+        QMetaObject::invokeMethod(self.data(), [self, pageIndex, bytes] {
+            if (!self) return;
+            self->m_contentBuildRunning.remove(pageIndex);
+            // E6 step 2o: an empty result is a refused/failed build (e.g. the edit worker was busy). Keep the
+            // deferred request and retry a bounded number of times; only then give up (page stays stale).
+            if (bytes.isEmpty()) {
+                const int tries = ++self->m_contentBuildTries[pageIndex];
+                if (tries < kMaxContentBuildTries && self->m_staleReplay.contains(pageIndex)) {
+                    QTimer::singleShot(kContentBuildRetryMs, self.data(), [self, pageIndex] {
+                        if (self && self->m_staleReplay.contains(pageIndex)) self->requestPageContentBuild(pageIndex);
+                    });
+                } else {
+                    self->m_staleReplay.remove(pageIndex);
+                    self->m_contentBuildTries.remove(pageIndex);
+                }
+                return;
+            }
+            self->m_contentBuildTries.remove(pageIndex);
+            self->setPageContent(pageIndex, bytes);
+            // E6 step 3: bytes applied here synchronously; acknowledge the revision just set (as MainWindow does).
+            self->acknowledgeContentBytes(pageIndex, self->contentRevision(pageIndex));
+            emit self->pageContentApplied(pageIndex);
+            if (auto replay = self->m_staleReplay.take(pageIndex)) replay();
+        }, Qt::QueuedConnection);
+    };
+    // E6 step 2m: the async builder is started on this (UI) thread; it must return quickly and report via finish.
+    builder(pageIndex, finish);
+    return true;
 }
 
 void PdfRenderer::setCurrentPage(int page) {

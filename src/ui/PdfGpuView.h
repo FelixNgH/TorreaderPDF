@@ -312,6 +312,9 @@ public:
     // BETA-81: trang dang xem con anh net (sharp region) hay khong. Dung de kiem
     // "sau sua/Delete khong duoc ha xuong ban mo" (test QTest).
     bool hasSharpRegion(int page) const { return m_sharpPage == page && !m_sharpImage.isNull(); }
+    // Probe (test): anh net hien tai (copy) va vung no phu.
+    QImage probeSharpImage() const { return m_sharpImage; }
+    QRect probeSharpRegion() const { return m_sharpRegion; }
     // BETA-89: anh net hien co phu kin vung pixel r (cung scale = zoom) hay khong.
     bool sharpCovers(int page, QRect r) const {
         return m_sharpPage == page && !m_sharpImage.isNull() && qAbs(m_sharpScale - m_zoom) < 1e-6 && m_sharpRegion.contains(r);

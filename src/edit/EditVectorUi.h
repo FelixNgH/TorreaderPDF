@@ -7,7 +7,7 @@
 
 namespace tr::edit {
 struct VectorEditRequest {
-    enum class Kind {Properties,Transform,Delete,Copy,Paste,Undo,Redo,Save,PrepareDrag,Discard,ReadText,ReplaceText,AddText,Cut,Watermark,RemoveWatermark,Snapshot,Redact};
+    enum class Kind {Properties,Transform,Delete,Copy,Paste,Undo,Redo,Save,PrepareDrag,Discard,ReadText,ReplaceText,AddText,Cut,Watermark,RemoveWatermark,Snapshot,Redact,BuildPageBytes};
     Kind kind=Kind::PrepareDrag;
     QVector<ObjectId> ids;
     // Delete only: the current page index, immutable, shared with the UI thread.

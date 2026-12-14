@@ -93,6 +93,8 @@ public:
     bool saveAs();
     bool saveAsTo(const QString&,SaveMode mode=SaveMode::NewFile);
     bool discardChanges();
+    // E6 step 2k: page bytes for the lazy renderer builder; done(bytes) exactly once (empty = refused/failed).
+    void requestPageBytes(int page,std::function<void(QByteArray)> done);
     bool runAutomationWorkflow(const QJsonArray& steps,int timeoutMs,QJsonArray* results,
                                QString* error=nullptr);
 protected:

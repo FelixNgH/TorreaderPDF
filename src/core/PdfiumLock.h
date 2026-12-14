@@ -7,6 +7,13 @@
 #include <QAtomicInteger>
 #include <atomic>
 #include <optional>
+#include <chrono>
+#include <deque>
+#include <thread>
+#include <QDateTime>
+#include <QMap>
+#include <QMutexLocker>
+#include <QString>
 
 extern QMutex s_pdfiumMutex;
 
@@ -116,6 +123,48 @@ extern QAtomicInteger<int> g_pdfiumPageOpen, g_pdfiumPageClose;
 // KHONG xuat hien trong bo dem nao cua app nhung CO tinh vao RSS tien trinh.
 extern QAtomicInteger<qint64> g_gpuTexBytes;
 extern QAtomicInteger<int>    g_gpuTexAlive;
+
+// BETA-128 audit: MOT luong lay mau tag nguoi giu khoa PDFium (chi khi TR_EDIT_PHASE_AUDIT).
+// Khong tao thread theo tung lan khoa (cach cu lam mo so do). Dung khi cho >300 ms de dem tag trong khoang cho.
+namespace tr::pdfiumaudit {
+struct HolderSample { qint64 ms; const char* tag; };
+inline bool samplerOn() {
+    static const bool on = qEnvironmentVariableIsSet("TR_EDIT_PHASE_AUDIT");
+    return on;
+}
+inline QMutex& ringMutex() { static QMutex m; return m; }
+inline std::deque<HolderSample>& ring() { static std::deque<HolderSample> r; return r; }
+// Dem tag nguoi giu khoa trong khoang [t0,t1] (ms). Chi co y nghia khi samplerOn().
+inline QMap<QString,int> histogram(qint64 t0, qint64 t1) {
+    QMap<QString,int> out;
+    QMutexLocker lk(&ringMutex());
+    for (const auto& s : ring()) {
+        if (s.ms < t0 || s.ms > t1) continue;
+        ++out[s.tag ? QString::fromUtf8(s.tag) : QStringLiteral("none")];
+    }
+    return out;
+}
+inline void ensureSampler() {
+    static const bool started = [] {
+        if (!samplerOn()) return false;
+        std::thread([] {
+            for (;;) {
+                const qint64 now = QDateTime::currentMSecsSinceEpoch();
+                const char* tag = g_pdfiumHolderTag().load(std::memory_order_acquire);
+                {
+                    QMutexLocker lk(&ringMutex());
+                    auto& r = ring();
+                    r.push_back({now, tag});
+                    while (r.size() > 20000) r.pop_front();
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }).detach();
+        return true;
+    }();
+    (void)started;
+}
+}
 
 // Do CA hai phia cua khoa pdfium: thoi gian CHO lay khoa va thoi gian GIU khoa.
 // Nguong 300 ms cho [lockwait]. Danh dau ro luot nao chay tren LUONG CHINH (main=1) vi do la

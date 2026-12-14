@@ -723,6 +723,7 @@ if(BUILD_TESTS)
         add_executable(TestEditL1 tests/edit/TestEditL1.cpp tests/edit_fixtures/EditFixtures.cpp)
         target_include_directories(TestEditL1 PRIVATE tests)
         target_link_libraries(TestEditL1 PRIVATE tr_edit Qt6::Test pdfium ${QPDF_TARGET})
+        add_dependencies(TestEditL1 tr_edit_module)
         add_executable(TestEditL2 tests/edit/TestEditL2.cpp tests/edit_fixtures/EditFixtures.cpp)
         target_include_directories(TestEditL2 PRIVATE tests)
         target_link_libraries(TestEditL2 PRIVATE tr_edit Qt6::Test pdfium ${QPDF_TARGET})
@@ -841,7 +842,7 @@ if(BUILD_TESTS)
                 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
         endforeach()
         # BETA-108: ca do thoi gian chay moi ca trong tien trinh rieng (khong nhieu tu ca khac).
-        foreach(case continuousA1ClickDeleteDragUndo continuousEditActivateReadyA1 continuousHoverFrameTime continuousDragTextMovesOnce continuousDeleteTextRealPath)
+        foreach(case continuousA1ClickDeleteDragUndo continuousEditActivateReadyA1 continuousHoverFrameTime continuousDragTextMovesOnce continuousDeleteTextRealPath continuousDeleteTextA1Heavy)
             add_test(NAME tr_edit_perf_${case} COMMAND ${CMAKE_COMMAND}
                 "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditCursor>"
                 "-DTEST_CASE=${case}"
@@ -911,7 +912,7 @@ if(BUILD_TESTS)
         if(WIN32)
             target_compile_definitions(TestEditL2 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
         endif()
-        foreach(case batchProperties transforms copyPasteResources inlineImageResources textSubset ocg randomUndo atomicValidation tokenFilter mixedTransforms heavyVector clippingState textState textPositioning textTransformPrecision)
+        foreach(case batchProperties dragSelection1000Fps transforms copyPasteResources inlineImageResources textSubset ocg randomUndo atomicValidation tokenFilter mixedTransforms heavyVector heavyBatchProperties heavyDragSelection1000Fps clippingState textState textPositioning textTransformPrecision)
             add_test(NAME tr_edit_l2_${case} COMMAND ${CMAKE_COMMAND}
                 "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditL2>"
                 "-DTEST_CASE=${case}"
@@ -931,7 +932,7 @@ if(BUILD_TESTS)
         endforeach()
         set_tests_properties(tr_edit_l3_heavyTextSave tr_edit_l3_heavyTextSaveNewFile tr_edit_l3_heavyTextSaveAfterUndo PROPERTIES
             SKIP_RETURN_CODE 77 SKIP_REGULAR_EXPRESSION "SKIP")
-        set_tests_properties(tr_edit_l2_heavyVector PROPERTIES TIMEOUT 1800
+        set_tests_properties(tr_edit_l2_heavyVector tr_edit_l2_heavyBatchProperties tr_edit_l2_heavyDragSelection1000Fps PROPERTIES TIMEOUT 1800
             SKIP_RETURN_CODE 77 SKIP_REGULAR_EXPRESSION "SKIP")
         # Qt 6.10 distributions provide the private headers as a separate package.
         if(NOT TARGET Qt6::CorePrivate)
@@ -1621,6 +1622,78 @@ if(BUILD_TESTS)
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
             TIMEOUT 15
         )
+    endif()
+
+    # O8: bản đồ giữ ảnh nhỏ sidebar khi chèn trang (thuần, không GUI).
+    add_executable(TestThumbKeepMap tests/edit/TestThumbKeepMap.cpp)
+    target_include_directories(TestThumbKeepMap PRIVATE src)
+    target_link_libraries(TestThumbKeepMap PRIVATE Qt6::Core Qt6::Test)
+    add_test(NAME tr_o8_thumb_keep_map COMMAND TestThumbKeepMap)
+    set_tests_properties(tr_o8_thumb_keep_map PROPERTIES TIMEOUT 60)
+    # O8: chèn trang qua ThumbnailPanel + ThumbnailRenderPool thật (không GUI cửa sổ chính).
+    if(NOT TORREADER_NO_PDFIUM)
+        add_executable(TestO8ThumbInsert
+            tests/edit/TestO8ThumbInsert.cpp
+            src/ui/ThumbnailPanel.cpp src/ui/SearchPanel.cpp src/ui/OcrPanel.cpp
+            src/ui/ToolsSidebar.cpp src/ui/ToolsPanel.cpp src/core/PdfSigner.cpp
+            src/ui/BrandTheme.cpp src/ui/PageThumbListWidget.cpp src/ui/SignaturePanel.cpp
+            src/ui/NoteInputDialog.cpp src/ui/ToolCatalog.cpp
+            src/core/OcrEngine.cpp src/core/PageOrderPdf.cpp src/core/PdfViewRotate.cpp src/core/VirtualPrinter.cpp
+            src/annotations/AnnotationManager.cpp
+            src/core/PdfDocument.cpp src/core/PdfRenderer.cpp src/core/PdfEditor.cpp
+            src/core/ThumbnailRenderPool.cpp src/core/PageCache.cpp src/core/TileCacheFile.cpp
+            src/core/PdfLinks.cpp src/core/VectorLayer.cpp src/core/VectorCacheFile.cpp
+            src/core/VectorGpuRenderer.cpp src/core/ForeignAnnotLayer.cpp
+            src/core/GeomSimplify.cpp src/core/EarlyOpen.cpp src/core/EarlyPreview.cpp
+            src/core/OcrTextLayer.cpp src/annotations/AnnotationManager.cpp
+            src/core/AtomicFileReplace.cpp
+            resources/resources.qrc)
+        target_include_directories(TestO8ThumbInsert PRIVATE src tests)
+        target_link_libraries(TestO8ThumbInsert PRIVATE tr_edit_ui Qt6::Test Qt6::Widgets
+            Qt6::OpenGLWidgets Qt6::Svg Qt6::Concurrent pdfium ${QPDF_TARGET} OpenSSL::Crypto)
+        if(WIN32)
+            target_compile_definitions(TestO8ThumbInsert PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        endif()
+        add_test(NAME tr_o8_thumb_insert COMMAND TestO8ThumbInsert)
+        set_tests_properties(tr_o8_thumb_insert PROPERTIES TIMEOUT 180
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")
+        # CEO 14/12 18h15 muc 3: comment chua luu xoa (Delete) + Ctrl+Z qua phim that, Continuous va Single.
+        if(TARGET TorReader)
+            add_test(NAME tr_note_delete_undo_exe
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/note_delete_selftest_exe.py
+                        $<TARGET_FILE:TorReader> ${CMAKE_BINARY_DIR}/note_delete_selftest)
+            set_tests_properties(tr_note_delete_undo_exe PROPERTIES TIMEOUT 600)
+        endif()
+        # O8 exe thật: TorReader.exe --tr-selftest-o8 (chèn 2 trang vào tệp 200 trang, ngưỡng CEO 14/12).
+        if(TARGET TorReader)
+            add_test(NAME tr_o8_selftest_exe
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/o8_selftest_exe.py
+                        $<TARGET_FILE:TorReader> ${CMAKE_BINARY_DIR}/o8_selftest)
+            set_tests_properties(tr_o8_selftest_exe PROPERTIES TIMEOUT 900)
+            # O8 đỏ-thật: cùng exe, tắt giữ ảnh nhỏ ⇒ phải ĐỎ (WILL_FAIL = ctest xanh khi kiểm tra đỏ).
+            add_test(NAME tr_o8_selftest_exe_red_control
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/o8_selftest_exe.py
+                        $<TARGET_FILE:TorReader> ${CMAKE_BINARY_DIR}/o8_selftest_red)
+            set_tests_properties(tr_o8_selftest_exe_red_control PROPERTIES TIMEOUT 900 WILL_FAIL TRUE
+                ENVIRONMENT "TR_O8_DISABLE_KEEPMAP=1")
+        endif()
+        # E3 exe thật (DE 14/12): hit-test trang 108 H (673.797 đối tượng) max ≤ 15 ms.
+        set(TR_EDIT_E3_PDF "D:/_e2/H.pdf" CACHE FILEPATH "PDF H (chỉ đọc) cho tr_e3_hit_exe")
+        if(TARGET TorReader AND EXISTS "${TR_EDIT_E3_PDF}")
+            add_test(NAME tr_e3_hit_exe
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/E3_measure_exe.py
+                        $<TARGET_FILE:TorReader> ${TR_EDIT_E3_PDF} ${CMAKE_BINARY_DIR}/e3_hit_exe.json)
+            set_tests_properties(tr_e3_hit_exe PROPERTIES TIMEOUT 1200)
+        endif()
+        # E6 exe thật (DE 14/12 14h06): đổi thuộc tính 2.000 nét ≤ 50 ms. ĐỎ hiện tại (đo ~5,6 s).
+        set(TR_EDIT_E6_PDF "D:/_e2/H.pdf" CACHE FILEPATH "PDF H (chỉ đọc) cho tr_e6_props_exe")
+        if(TARGET TorReader AND EXISTS "${TR_EDIT_E6_PDF}")
+            add_test(NAME tr_e6_props_exe
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/E6_measure_exe.py
+                        $<TARGET_FILE:TorReader> ${TR_EDIT_E6_PDF} ${CMAKE_BINARY_DIR}/e6_props.json)
+            set_tests_properties(tr_e6_props_exe PROPERTIES TIMEOUT 1600)
+        endif()
     endif()
 
     if(NOT TORREADER_NO_PDFIUM)

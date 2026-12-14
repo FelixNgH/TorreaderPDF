@@ -1,6 +1,7 @@
 #include <QPainter>
 #include <QRadialGradient>
 #include "MainWindow.h"
+#include "ui/AnnotDeletePolicy.h"
 #include "core/AtomicFileReplace.h"
 #include "core/BonUiTiming.h"
 #include "core/StartupTiming.h"
@@ -75,6 +76,7 @@ void MainWindow::placeOpenBusy() {
 #include "WelcomePage.h"
 #include "PdfGpuView.h"
 #include "ThumbnailPanel.h"
+#include "ThumbKeepMap.h"
 #include "ContinuousView.h"
 #include "FindBar.h"
 #include "ToastChip.h"
@@ -406,13 +408,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     scDelete->setShortcut(QKeySequence(Qt::Key_Delete));
     addAction(scDelete);
     connect(scDelete, &QAction::triggered, this, [this]{
-        // LUOT 41 (30/09): Continuous chi-xem markup — Delete khong xoa khi
-        // dang o Continuous (owner chot 30/09). Single (PdfGpuView) giu nguyen.
-        if (probeContinuousVisible()) {
-            showToast(
-                "Continuous mode is view-only — switch to Single page to edit markups", 2500);
-            return;
-        }
+        // CEO 14/12: Delete xoa duoc ca o Continuous (comment them duoc thi xoa duoc).
         if (groupActive()) deleteSelectedGroup();
         else if (m_selPage >= 0 && m_selIdx >= 0) deleteSelectedAnnot(m_selPage, m_selIdx);
     });
@@ -794,6 +790,10 @@ const int page = (m_fastMode && m_continuousView)
         });
     }
     connect(m_thumbPanel, &ThumbnailPanel::commentActivated, this, &MainWindow::onCommentActivated);
+    // CEO 14/12: Delete tu hang Comments (chuot phai / phim Delete) ⇒ cung duong xoa markup.
+    connect(m_thumbPanel, &ThumbnailPanel::commentDeleteRequested, this, [this](int page, int idx) {
+        deleteSelectedAnnot(page, idx);
+    });
     connect(m_thumbPanel, &ThumbnailPanel::commentTextEdited, this,
             [this](int page, int idx, const QString& text) {
         auto* t = currentTab();
@@ -3385,7 +3385,8 @@ void MainWindow::setupMenuBar() {
             auto* a = new QAction(title, this);
             TrCmd::bindAction(a, QString::fromLatin1(id), "menu, contextmenu.page");
             connect(a, &QAction::triggered, this, [this, run] {
-                if (probeContinuousVisible() || m_selPage < 0 || m_selIdx < 0) return;
+                if (!AnnotDeletePolicy::actionAllowed(probeContinuousVisible(),
+                        property("contentEditActive").toBool(), m_selPage >= 0 && m_selIdx >= 0)) return;
                 run(m_selPage, m_selIdx);
             });
             a->setEnabled(false);
@@ -3401,7 +3402,9 @@ void MainWindow::setupMenuBar() {
         connect(markupMenu, &QMenu::aboutToShow, this, [this, editMarkup, propertiesMarkup, deleteMarkup] {
             bool selected = false;
             QString type;
-            if (auto* t = currentTab(); t && t->annotMgr && !probeContinuousVisible() && m_selPage >= 0 && m_selIdx >= 0) {
+            const bool markupActionOk = AnnotDeletePolicy::actionAllowed(probeContinuousVisible(),
+                property("contentEditActive").toBool(), m_selPage >= 0 && m_selIdx >= 0);
+            if (auto* t = currentTab(); t && t->annotMgr && markupActionOk) {
                 bool ok = false;
                 const auto& list = annotsForPage(t, m_selPage, &ok);
                 selected = ok && m_selIdx < list.size();
@@ -6341,6 +6344,7 @@ bool MainWindow::undoOneEntry() {
     t->redoStack.append(e);
     m_selPage = -1; m_selIdx = -1;
     if (t->view) t->view->clearSelectedAnnot();
+    if (m_continuousView) m_continuousView->clearSelectedAnnot();
     applyMarkupRefresh(t, e.page, touchedPO);
     if (foreignMove) {
         if (t->renderer) { t->renderer->invalidatePage(e.page); if (!m_fastMode) t->renderer->requestPage(e.page, t->zoom); }
@@ -6570,6 +6574,7 @@ bool MainWindow::redoOneEntry() {
     t->undoStack.append(e);
     m_selPage = -1; m_selIdx = -1;
     if (t->view) t->view->clearSelectedAnnot();
+    if (m_continuousView) m_continuousView->clearSelectedAnnot();
     applyMarkupRefresh(t, e.page, touchedPO);
     if (foreignMove) {
         if (t->renderer) { t->renderer->invalidatePage(e.page); if (!m_fastMode) t->renderer->requestPage(e.page, t->zoom); }
@@ -7060,14 +7065,9 @@ void MainWindow::onAnnotContext(DocTab* t, int page, const QPointF& pt, const QP
     m_selPage = page; m_selIdx = idx;
     setMarkupSelectionViews(t, page, ctxRect, ctxUid, ctxType, ctxOwn);
     m_thumbPanel->selectCommentFor(page, idx);
-    // LUOT 41 (30/09): Continuous chi-xem markup — chuot phai trung markup trong
-    // Continuous chi CHON (nhu tren), KHONG hien menu Edit/Properties/Delete.
-    // Vung trong van la menu OCR nhu cu (nhanh idx<0 o tren, khong dung toi day).
-    if (probeContinuousVisible()) {
-        showToast(
-            "Continuous mode is view-only — switch to Single page to edit markups", 2500);
-        return;
-    }
+    // CEO 14/12: o Continuous menu chuot phai markup chi con Delete (Edit text/Properties
+    // van cho Single page). Vung trong van la menu OCR nhu cu.
+    const bool contReadOnly = probeContinuousVisible();
     QMenu menu(this);
     // Muc copy chu la muc DAU TIEN khi dang co vung chon (SPEC_TEXTSEL_ADOBE).
     if (t->textSel.active) {
@@ -7078,10 +7078,11 @@ void MainWindow::onAnnotContext(DocTab* t, int page, const QPointF& pt, const QP
         });
         menu.addSeparator();
     }
-    const bool canEditText = (ctxType == QLatin1String("FreeText") || ctxType == QLatin1String("Note"));
+    const bool canEditText = !contReadOnly && (ctxType == QLatin1String("FreeText") || ctxType == QLatin1String("Note"));
     for (const char* id : {"markup.edittext", "markup.properties", "markup.delete"}) {
         auto* a = findChild<QAction*>(QStringLiteral("cmd.") + QString::fromLatin1(id));
         if (!a || (qstrcmp(id, "markup.edittext") == 0 && !canEditText)) continue;
+        if (contReadOnly && qstrcmp(id, "markup.properties") == 0) continue;
         a->setEnabled(true);
         menu.addAction(a);
     }
@@ -7465,6 +7466,44 @@ void MainWindow::onAnnotResize(DocTab* t, int page, QRectF newRectDisp) {
     }
 }
 
+QMenu* MainWindow::selftestBuildCommentRowMenu(int row) {
+    return m_thumbPanel ? m_thumbPanel->buildCommentRowMenu(row) : nullptr;
+}
+
+QWidget* MainWindow::selftestCommentsList() const {
+    return m_thumbPanel ? m_thumbPanel->findChild<QWidget*>(QStringLiteral("commentsList")) : nullptr;
+}
+
+int MainWindow::selftestAnnotCount(int page) {
+    auto* t = currentTab();
+    if (!t || !t->annotMgr) return -1;
+    bool ok = false;
+    const auto& list = annotsForPage(t, page, &ok);
+    return ok ? static_cast<int>(list.size()) : -1;
+}
+
+bool MainWindow::selftestAddComment(int page, QPointF pdfPoint) {
+    auto* t = currentTab();
+    if (!t || !t->annotLayer) return false;
+    queueMarkup(t, page, AnnotTool::TextComment, pdfPoint, pdfPoint, {});
+    return true;
+}
+
+QString MainWindow::selftestAnnotUid(int page, int idx) {
+    auto* t = currentTab();
+    if (!t || !t->annotMgr) return {};
+    bool ok = false;
+    const auto& list = annotsForPage(t, page, &ok);
+    return (ok && idx >= 0 && idx < list.size()) ? list[idx].uid : QString();
+}
+
+bool MainWindow::selftestPick(int page, QPointF pdfPoint) {
+    auto* t = currentTab();
+    if (!t) return false;
+    onAnnotPick(t, page, pdfPoint);
+    return true;
+}
+
 void MainWindow::deleteSelectedAnnot(int page, int index) {
     auto* t = currentTab();
     if (!t || !t->annotMgr || index < 0) return;
@@ -7537,6 +7576,8 @@ void MainWindow::deleteSelectedAnnot(int page, int index) {
     invalidateAnnotPage(t, page);
     t->dirty = true; updateTabDirty(t);
     if (t->view) t->view->clearSelectedAnnot();
+    // O2 (14/12): Continuous giu khung chon rieng; xoa markup o Continuous phai bo ca khung do.
+    if (m_continuousView) m_continuousView->clearSelectedAnnot();
     m_selPage = -1; m_selIdx = -1;
     refreshAnnotVisuals(t, page);
     t->pagesNeedGenerate.insert(page);
@@ -7553,6 +7594,8 @@ void MainWindow::deleteSelectedAnnot(int page, int index) {
         if (t->view) t->view->invalidateTiles();
         if (t->view) t->view->invalidateSharp();
     }
+    // CEO 14/12: Continuous ve lai trang tu anh rieng cua ContinuousView — bo anh cu de thay ngay.
+    if (m_continuousView && t == currentTab()) m_continuousView->invalidatePage(page);
     refreshCommentsForPage(t, page);
 }
 
@@ -7599,6 +7642,7 @@ void MainWindow::editSelectedAnnot(int page, int index) {
     invalidateAnnotPage(t, page);
     t->dirty = true; updateTabDirty(t);
     if (t->view) t->view->clearSelectedAnnot();
+    if (m_continuousView) m_continuousView->clearSelectedAnnot();
     m_selPage = -1; m_selIdx = -1;
     refreshAnnotVisuals(t, page);
     t->pagesNeedGenerate.insert(page);
@@ -7973,14 +8017,14 @@ void MainWindow::onPrintFile() {
 
 // ── Sidebar sync ─────────────────────────────────────────────────────────────
 
-void MainWindow::syncSidebarToTab(int docIdx, bool forceRebuild) {
+void MainWindow::syncSidebarToTab(int docIdx, bool forceRebuild, const QList<int>& keepMap) {
     if (docIdx < 0 || docIdx >= m_openDocs.size()) {
         m_thumbPanel->clearThumbnails();
         return;
     }
     auto* t = m_openDocs[docIdx];
     m_thumbPanel->setDocument(t->doc.get(), t->renderer.get(),
-                              t->thumbPool.get(), forceRebuild);
+                              t->thumbPool.get(), forceRebuild, keepMap);
     m_thumbPanel->setCurrentPage(t->currentPage);
     if (t->annotMgr && t->doc && t->doc->isOpen()) {
         m_thumbPanel->setAnnotMgr(t->annotMgr.get(), t->doc->pageCount());
@@ -8163,7 +8207,9 @@ void MainWindow::connectTabPageReady(DocTab* tab) {
         });
 }
 
-void MainWindow::loadTabFile(DocTab* t, const QString& path, bool structureChanged) {
+void MainWindow::loadTabFile(DocTab* t, const QString& path, bool structureChanged, int insertAt) {
+    // O8: số trang trước khi nạp lại (để biết trang nào còn ảnh nhỏ sau khi chèn).
+    const int oldPageCount = (t->doc && t->doc->isOpen()) ? t->doc->pageCount() : 0;
     // 0927 LƯỢT 8: đường "LƯU RỒI NẠP LẠI" dùng CHUNG `shutdownTab()` — trước đây nó
     // tự chế thứ tự riêng và SAI theo đúng kiểu đã gặp: `t->doc->close()` (PageCache
     // forgetDocument + FPDF_CloseDocument + UnmapViewOfFile) chạy TRƯỚC
@@ -8331,7 +8377,14 @@ void MainWindow::loadTabFile(DocTab* t, const QString& path, bool structureChang
     if (t == currentTab()) {
         // File vừa được mở lại (edit/save) trên cùng con trỏ doc → ép sidebar
         // dựng lại thumbnail + bookmark, nếu không panel giữ nội dung cũ.
-        syncSidebarToTab(m_openDocs.indexOf(t), /*forceRebuild=*/structureChanged);
+        // O8: chèn trang ⇒ giữ ảnh nhỏ trang cũ, chỉ vẽ trang mới (không dựng lại cả sidebar).
+        QList<int> keep;
+        const int newPageCount = t->doc->pageCount();
+        // Test seam (O8 đỏ-thật): TR_O8_DISABLE_KEEPMAP tắt giữ ảnh nhỏ để kiểm chứng ctest đỏ.
+        if (insertAt >= 0 && oldPageCount > 0 && newPageCount > oldPageCount
+            && !qEnvironmentVariableIsSet("TR_O8_DISABLE_KEEPMAP"))
+            keep = thumbKeepMapAfterInsert(oldPageCount, insertAt, newPageCount - oldPageCount);
+        syncSidebarToTab(m_openDocs.indexOf(t), /*forceRebuild=*/structureChanged, keep);
         updatePageIndicator();
         if (m_thumbPanel && m_thumbPanel->isCommentsTabVisible())
             onCommentsRequested();
@@ -8365,7 +8418,7 @@ void MainWindow::updateTabDirty(DocTab* t) {
 // Apply an edit result (`tmpPath`) as the tab's in-memory WORKING COPY.
 // The original file on disk is NOT touched — the user must Save to overwrite it.
 // (filePath = the edited input; unused now that we no longer overwrite in place.)
-void MainWindow::reloadTab(DocTab* t, const QString& filePath, const QString& tmpPath) {
+void MainWindow::reloadTab(DocTab* t, const QString& filePath, const QString& tmpPath, int insertAt) {
     Q_UNUSED(filePath);
     if (t->originalPath.isEmpty()) t->originalPath = t->doc->filePath();
 
@@ -8389,7 +8442,7 @@ void MainWindow::reloadTab(DocTab* t, const QString& filePath, const QString& tm
         QFile::remove(tmpPath);
     }
 
-    loadTabFile(t, working);
+    loadTabFile(t, working, /*structureChanged=*/true, insertAt);
 
     if (!oldWorking.isEmpty() && oldWorking != working)
         removeWorkingCopy(oldWorking);
@@ -8629,6 +8682,7 @@ void MainWindow::openFile(const QString& path, bool interactiveErrors) {
     // QTimer/event trên các object này nên không cần deleteLater.
     trstartup::mark("open-view-begin");
     tab->renderer = std::make_unique<PdfRenderer>(nullptr);
+    installPageBytesBuilder(tab->serial, tab->renderer.get());
     tab->annotMgr = std::make_unique<AnnotationManager>(nullptr);
     tab->view     = new PdfGpuView(m_docTabs);
     // LÁT A 09/02: Single view đọc kho chú thích duy nhất của CHÍNH tab này.
@@ -10092,6 +10146,7 @@ void MainWindow::onTabChanged(int) {
     m_selIdx = -1;
     auto* _t = currentTab();
     if (_t && _t->view) _t->view->clearSelectedAnnot();
+    if (m_continuousView) m_continuousView->clearSelectedAnnot();
     // Search state: moi tab giu RIENG ket qua (DocTab::searchResults). Chuyen
     // tab thi nap lai cua tab moi — tab khong co thi sidebar rong, khong tim lai.
     if (m_findBar) m_findBar->reset();
@@ -10631,6 +10686,7 @@ void MainWindow::onPageChanged(int pageIndex) {
     m_selIdx = -1;
     auto* _t = currentTab();
     if (_t && _t->view) _t->view->clearSelectedAnnot();
+    if (m_continuousView) m_continuousView->clearSelectedAnnot();
     // Link noi bo: user tu dieu huong thi huy vi tri center dang cho.
     for (auto* tab : m_openDocs)
         tab->pendingLinkCenterActive = false;
@@ -11207,6 +11263,22 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
 
 // ── Right-click context menu on thumbnail ────────────────────────────────────
 
+// Đường CHUNG chèn trang từ tệp `src` vào tab hiện tại trước trang `insertBefore`.
+// Menu (hộp thoại) và cờ tự thử --tr-selftest-o8 đều gọi hàm này.
+void MainWindow::insertPagesFromFileAt(const QString& src, int insertBefore) {
+    auto* t = currentTab();
+    if (!t || !t->doc || !t->doc->isOpen() || src.isEmpty()) return;
+    insertBefore = qBound(0, insertBefore, t->doc->pageCount());
+    QString path = t->doc->filePath();
+    QString tmp  = makeTmpPath(path);
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    bool ok = m_editor->insertPdf(path, insertBefore, src, tmp);
+    QApplication::restoreOverrideCursor();
+    if (!ok) { QMessageBox::warning(this, "Insert Error", m_editor->lastError()); return; }
+    reloadTab(t, path, tmp, insertBefore);
+    showToast("Pages inserted", 3000);
+}
+
 void MainWindow::pageInsertFromFile(int insertBefore) {
     auto* t = currentTab();
     if (!t || !t->doc || !t->doc->isOpen()) return;
@@ -11218,15 +11290,9 @@ void MainWindow::pageInsertFromFile(int insertBefore) {
     auto proceed = [this, t, serial = t->serial, insertBefore](const QString& src) {
         rememberDialogDir(src);
         if (src.isEmpty() || !tabAlive(t, serial)) return;
-        QString path = t->doc->filePath();
-        QString tmp  = makeTmpPath(path);
-        QApplication::setOverrideCursor(Qt::WaitCursor);
-        bool ok = m_editor->insertPdf(path, insertBefore, src, tmp);
-        QApplication::restoreOverrideCursor();
-        if (!ok) { QMessageBox::warning(this, "Insert Error", m_editor->lastError()); return; }
-        reloadTab(t, path, tmp);
-        showToast("Pages inserted", 3000);
+        insertPagesFromFileAt(src, insertBefore);
     };
+    if (m_insertPickerForTest) { proceed(m_insertPickerForTest()); return; }
 #ifdef Q_OS_WIN
     // UX_THAT: QFileDialog native tao tren luong UI ton 220-350 ms (Pages > Insert Pages from File: stall 256 ms) => luong rieng nhu Open.
     if (m_openDlgBusy) return;

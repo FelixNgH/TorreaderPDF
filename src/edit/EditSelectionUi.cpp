@@ -209,13 +209,17 @@ struct SelectionUi::Impl {
     std::shared_ptr<PickJob> pickJob;
     std::shared_ptr<EditJob> editJob;
     std::optional<std::pair<VectorEditRequest,SelectionViewState>> pendingEdit;
+    QHash<int,std::function<void(QByteArray)>> pageBytesWaiters; // E6 2j: one waiter per page, consumed on completion
     // BETA-128 step 8: the sharp-patch render (bindings.contentChanged) of a finished edit waits until
     // the drag preview that follows it has finished, so both do not contend for the PDFium mutex.
     std::function<void()> deferredContent;
     void flushDeferredContent() {
         if(!deferredContent) return;
         if(editJob && editJob->kind==VectorEditRequest::Kind::PrepareDrag) return;
-        auto run=std::move(deferredContent);deferredContent=nullptr;run();
+        auto run=std::move(deferredContent);deferredContent=nullptr;
+        // E6 diag: time spent publishing the page to the window (contentChanged) is measured separately.
+        tr::editphase::Scope publishPhase("props-content-publish",0,0,-1,0);
+        run();
     }
     std::shared_ptr<SelectionIndex> index;
     SelectionSet selection;
@@ -233,6 +237,10 @@ struct SelectionUi::Impl {
     QPointF dragAnchor;QTransform dragDelta;
     QImage dragBackground,dragForeground;
     QRectF dragDisplayBounds;
+    // E6: a drag preview asked for while a job was running is prepared once the UI is idle again.
+    bool dragPreparePending=false;
+    // E6 (DE b): after a property change no drag preview is built; it is built when a drag actually starts.
+    bool lazyDragPreview=false;
     QHash<quint64,SelectionViewState> dirtyDocuments;
     QHash<quint64,QString> savedPaths;
     QSet<quint64> editedDocuments;
@@ -340,7 +348,11 @@ struct SelectionUi::Impl {
     // BETA-111: ban xem truoc keo (PrepareDrag) la tuy chon. Khi da bi huy (chon/bam moi),
     // no khong con chan thao tac nua.
     bool previewRunning() const{return editJob && editJob->kind==VectorEditRequest::Kind::PrepareDrag && !editJob->cancel;}
-    bool busy() const{return job || pickJob || (editJob && !(editJob->kind==VectorEditRequest::Kind::PrepareDrag && editJob->cancel));}
+    // E6 step 4: a lazy page-byte build is background work for the renderer; it does not make the UI busy or blocking.
+    bool busy() const{return job || pickJob || (editJob && editJob->kind!=VectorEditRequest::Kind::BuildPageBytes && !(editJob->kind==VectorEditRequest::Kind::PrepareDrag && editJob->cancel));}
+    // BETA-130: same 'blocking' rule as SelectionUi::ready(). A running PrepareDrag is only an
+    // optional drag preview and must not disable the edit commands.
+    bool blocking() const{return job || pickJob || (editJob && editJob->kind!=VectorEditRequest::Kind::PrepareDrag && editJob->kind!=VectorEditRequest::Kind::BuildPageBytes);}
     bool dragReady() const{return !busy() && !dragBackground.isNull() && !dragForeground.isNull() && !selection.ids().isEmpty();}
     void styleAction(QAction* action) {
         const auto name=action->property("brandIcon").toString();
@@ -401,7 +413,7 @@ struct SelectionUi::Impl {
         host.setProperty("contentEditSelectionWidgetBounds",transform.mapRect(selectedBounds));
         host.setProperty("contentEditDragPixelSize",dragForeground.size());
         host.setProperty("contentEditDragWidgetBounds",state.displayToWidget.mapRect(dragDisplayBounds));
-        const bool ready=active() && state.editingAllowed && index && !busy();
+        const bool ready=active() && state.editingAllowed && index && !blocking();
         const bool selected=!selection.ids().isEmpty();
         const auto history=historyCounts.value(state.documentId);
         for(auto* action:editActions) {
@@ -431,12 +443,14 @@ struct SelectionUi::Impl {
     }
     void updateBusy() {
         const bool working=busy();progress->setVisible(working);cancelAction->setEnabled(working);publish();
+        if(!working && dragPreparePending){dragPreparePending=false;if(!editJob && !pendingEdit)prepareDrag();}
     }
     void showSelection(bool allowDragPreparation=true) {
         status->setText(QStringLiteral("%1 selected%2").arg(selection.ids().size()).arg(dirtyDocuments.contains(state.documentId)?" · unsaved":""));paint();publish();
         if(allowDragPreparation)prepareDrag();
     }
     void changed(bool allowDragPreparation=true) {
+        lazyDragPreview=false;
         lastClickPdf.reset();
         dragBackground={};dragForeground={};
         selectedBoxes.clear(); selectedBounds={};
@@ -571,7 +585,7 @@ struct SelectionUi::Impl {
         else if(editJob)progress->setValue(editJob->progress.load(std::memory_order_relaxed));
         if(!index && !job && !editJob && !failed && (bindings.loadDocument || bindings.load)) start();
         if(repaint || (overlay && overlay->size()!=state.viewport->size())) paint();
-        if(repaint && !busy())prepareDrag();
+        if(repaint && !busy()) prepareDrag();
     }
     void start() {
         job=std::make_shared<Job>();job->source=state;
@@ -692,6 +706,21 @@ struct SelectionUi::Impl {
         });
         watcher->setFuture(work->future);
     }
+    // E6 step 2g: ask the edit worker for the bytes of one page. Refuses (returns false) while another edit job is
+    // running so that a background build never cancels a user preview or edit; the caller retries later.
+    // E6 step 2j: done(bytes) is called exactly once: with the page bytes on success, with an empty array when
+    // the request is refused or fails. Callers (the lazy renderer builder) must never wait forever.
+    bool requestPageBytes(int page,std::function<void(QByteArray)> done){
+        const auto finish=[&](QByteArray bytes){if(done)done(std::move(bytes));};
+        if(editJob || !state.editingAllowed || page<0 || !bindings.edit){finish({});return false;}
+        auto source=state;source.page=page;
+        VectorEditRequest request;request.kind=VectorEditRequest::Kind::BuildPageBytes;
+        if(pageBytesWaiters.contains(page)){finish({});return false;}
+        pageBytesWaiters.insert(page,std::move(done));
+        if(queueEdit(std::move(request),source))return true;
+        if(auto waiter=pageBytesWaiters.take(page); waiter)waiter({});
+        return false;
+    }
     bool queueEdit(VectorEditRequest request,std::optional<SelectionViewState> target={}) {
         const auto source=target.value_or(state);
         const bool save=request.kind==VectorEditRequest::Kind::Save;
@@ -699,6 +728,11 @@ struct SelectionUi::Impl {
         if(!bindings.edit || source.path.isEmpty() || source.page<0 || closedDocuments.contains(source.documentId))return false;
         if(!source.editingAllowed && !discard)return false;
         if(editJob){
+            // E6 step 4: a user command issued while a page-byte build runs waits for it (one slot, replayed on completion).
+            if(editJob->kind==VectorEditRequest::Kind::BuildPageBytes && request.kind!=VectorEditRequest::Kind::PrepareDrag && !pendingEdit){
+                pendingEdit=std::make_pair(std::move(request),source);
+                return true;
+            }
             // Selecting content starts an optional drag preview. A command the
             // user issues immediately afterwards must survive that background job.
             if(editJob->kind==VectorEditRequest::Kind::Delete && request.kind==VectorEditRequest::Kind::Undo && !pendingEdit){
@@ -729,12 +763,12 @@ struct SelectionUi::Impl {
         if(signatureAcknowledged.contains(source.documentId))request.acknowledgeSignature=true;
         if(request.ids.isEmpty())request.ids=selection.ids().values();
         if(request.kind==VectorEditRequest::Kind::Delete || request.kind==VectorEditRequest::Kind::Undo
-            || request.kind==VectorEditRequest::Kind::Redo || request.kind==VectorEditRequest::Kind::Transform){
+            || request.kind==VectorEditRequest::Kind::Redo || request.kind==VectorEditRequest::Kind::Transform || request.kind==VectorEditRequest::Kind::Properties){
             const double zoom=std::sqrt(std::abs(state.displayToWidget.determinant()));
             if(std::isfinite(zoom) && zoom>0 && zoom<=100)request.viewZoom=zoom;
         }
         if(request.kind==VectorEditRequest::Kind::Delete || request.kind==VectorEditRequest::Kind::Undo || request.kind==VectorEditRequest::Kind::Redo
-            || request.kind==VectorEditRequest::Kind::Transform)request.baseIndex=index;
+            || request.kind==VectorEditRequest::Kind::Transform || request.kind==VectorEditRequest::Kind::Properties)request.baseIndex=index;   // E6: đổi thuộc tính dùng chỉ mục cũ, cập nhật theo lô
         const bool selectionRequired=request.kind==VectorEditRequest::Kind::Properties || request.kind==VectorEditRequest::Kind::Transform ||
             request.kind==VectorEditRequest::Kind::Delete || request.kind==VectorEditRequest::Kind::Copy || request.kind==VectorEditRequest::Kind::Cut || request.kind==VectorEditRequest::Kind::PrepareDrag ||
             request.kind==VectorEditRequest::Kind::ReplaceText;
@@ -753,6 +787,8 @@ struct SelectionUi::Impl {
         updateBusy();
         auto* watcher=new QFutureWatcher<VectorEditResult>(owner);
         QObject::connect(watcher,&QFutureWatcher<VectorEditResult>::finished,owner,[this,watcher,work,request,source,serial,mutation,wasDirty] {
+            if(request.kind==VectorEditRequest::Kind::Properties)
+                tr::editphase::mark("props-finished-ui",source.documentId,source.revision,source.page,serial);
             tr::editphase::Scope savePublish("save-publish",source.documentId,source.revision,source.page,serial,
                 request.kind==VectorEditRequest::Kind::Save);
             auto result=watcher->result();work->error=result.error;work->redactReport=result.redactReport;watcher->deleteLater();
@@ -782,9 +818,26 @@ struct SelectionUi::Impl {
                 return;
             }
             if(editJob==work)editJob.reset();
+            // E6 step 2g: page bytes for the lazy builder. Delivered as renderPages to contentChanged; no change flag.
+            if(request.kind==VectorEditRequest::Kind::BuildPageBytes){
+                updateBusy();
+                auto waiter=pageBytesWaiters.take(source.page);
+                const bool usable=result.error.isEmpty() && !closedDocuments.contains(source.documentId);
+                // E6 step 3: a waiter receives the bytes and the renderer applies them itself (finish ⇒ setPageContent).
+                // Publishing the same bytes again through contentChanged re-invalidates the page (15 ms + blur).
+                // Without a waiter nobody else would apply them, so the old publish stays as the fallback.
+                if(!waiter && usable && bindings.contentChanged && !result.renderPages.isEmpty())
+                    bindings.contentChanged(source,result.renderPages,false,{},EditDirtyPatch{});
+                if(waiter)waiter(usable ? result.renderPages.value(source.page) : QByteArray());
+                // E6 step 4: replay the user command that waited for this build (see queueEdit).
+                if(pendingEdit){auto pending=std::move(*pendingEdit);pendingEdit.reset();queueEdit(std::move(pending.first),pending.second);}
+                refresh();return;
+            }
             if(request.kind==VectorEditRequest::Kind::PrepareDrag && pendingEdit){
                 auto pending=std::move(*pendingEdit);pendingEdit.reset();
                 if(generation==serial && samePage(source,state) && queueEdit(std::move(pending.first),pending.second))return;
+                // E6: the preview that replaced this one was not queued (job still busy/refused). Retry once idle.
+                dragPreparePending=generation==serial && samePage(source,state) && !selection.ids().isEmpty();
                 updateBusy();refresh();return;
             }
             const bool undoDelete=request.kind==VectorEditRequest::Kind::Delete && pendingEdit.has_value();
@@ -795,10 +848,15 @@ struct SelectionUi::Impl {
                 // neither replace an edit's error nor change dirty/history state.
                 if(generation==serial && samePage(source,state) && !work->cancel){
                     dragBackground={};dragForeground={};dragDisplayBounds={};
+                    // E6 diagnostics: a failed preview was silent; keep its reason for the workflow report.
+                    host.setProperty("contentEditPreviewError",result.error);
                     if(result.error.isEmpty() && !result.dragBackground.isNull() && !result.dragForeground.isNull()
                         && source.displayToWidget==state.displayToWidget){
                         dragBackground=result.dragBackground;dragForeground=result.dragForeground;
                         dragDisplayBounds=result.dragDisplayBounds;
+                    }else if(result.error.isEmpty() && !result.dragBackground.isNull() && !selection.ids().isEmpty()){
+                        // E6: the view moved while this preview rendered; redo it once no other job is waiting.
+                        dragPreparePending=!editJob && !pendingEdit;
                     }
                     showSelection(false);
                     const auto operationError=host.property("contentEditError").toString();
@@ -816,7 +874,8 @@ struct SelectionUi::Impl {
             } else if(mutation && !wasDirty)dirtyDocuments.remove(source.documentId);
             if(result.changed){
                 editedDocuments.insert(source.documentId);
-                if(bindings.contentChanged && !result.renderPages.isEmpty()) {
+                // E6 step 2q: a live dirty patch (no page bytes) is published too; the bytes-only consumer ignores it.
+                if(bindings.contentChanged && (!result.renderPages.isEmpty() || !result.dirtyImage.isNull())) {
                     EditDirtyPatch dirty{result.dirtyPage,result.dirtyPx,result.dirtyZoom,result.dirtyImage};
                     deferredContent=[this,source,pages=result.renderPages,removed=result.removedBoundsPt,dirty]{
                         bindings.contentChanged(source,pages,false,removed,dirty);};
@@ -845,12 +904,17 @@ struct SelectionUi::Impl {
                 if(result.index){replaceIndex(result.index);selection=std::move(result.selected);selectedBoxes=std::move(result.selectionBoxes);selectedBounds=result.selectionBounds;dragBackground={};dragForeground={};}
                 if(undoDelete && result.changed){command(VectorEditRequest::Kind::Undo);return;}
                 if(!result.dragBackground.isNull() && source.displayToWidget==state.displayToWidget){dragBackground=result.dragBackground;dragForeground=result.dragForeground;dragDisplayBounds=result.dragDisplayBounds;showSelection();}
+                else if(request.kind==VectorEditRequest::Kind::Properties){lazyDragPreview=true;showSelection(false);}
                 else if(result.changed)showSelection();
                 else showSelection();
                 if(request.kind==VectorEditRequest::Kind::Save)status->setText("Saved: "+QFileInfo(request.output).fileName());
             }
             refresh();publish();
+            if(request.kind==VectorEditRequest::Kind::Properties)
+                tr::editphase::mark("props-handler-end",source.documentId,source.revision,source.page,serial);
         });
+        if(request.kind==VectorEditRequest::Kind::Properties)
+            tr::editphase::mark("props-queued",source.documentId,source.revision,source.page,serial);
         work->future=QtConcurrent::run([work,edit,source,request,serial]{
             tr::editphase::Scope saveWorker("save-worker",source.documentId,source.revision,source.page,serial,
                 request.kind==VectorEditRequest::Kind::Save);
@@ -859,17 +923,26 @@ struct SelectionUi::Impl {
             catch(...){VectorEditResult r;r.error="Content edit failed";return r;}
         });watcher->setFuture(work->future);return true;
     }
-    void prepareDrag(){
-        if(!active() || !bindings.edit || busy() || selection.ids().isEmpty() || !dragBackground.isNull())return;
+    void prepareDrag(bool forced=false){
+        if(lazyDragPreview && !forced)return;
+        // E6 diagnostics: every early return records its reason so a silent skip is visible in the workflow report.
+        const auto skip=[this](const char* why){host.setProperty("contentEditPreviewSkip",QString::fromLatin1(why));};
+        if(busy()){dragPreparePending=!selection.ids().isEmpty();skip("busy");return;}
+        if(!active()){skip("inactive");return;}
+        if(!bindings.edit){skip("noEditBinding");return;}
+        if(selection.ids().isEmpty()){skip("noSelection");return;}
+        if(!dragBackground.isNull()){skip("hasBackground");return;}
         VectorEditRequest request;request.kind=VectorEditRequest::Kind::PrepareDrag;
         const double scale=std::sqrt(std::abs(state.displayToWidget.determinant()));
         // A preview is optional. An incomplete view transform must not turn a
         // successful edit into an error in the following background job.
-        if(!std::isfinite(scale) || scale<=0 || scale>100 || !index || !state.viewport)return;
+        if(!std::isfinite(scale) || scale<=0 || scale>100){skip("scale");return;}
+        if(!index || !state.viewport){skip("noIndexOrViewport");return;}
         request.pixelsPerPoint=scale*state.viewport->devicePixelRatioF();
-        if(!std::isfinite(request.pixelsPerPoint) || request.pixelsPerPoint>100)return;
+        if(!std::isfinite(request.pixelsPerPoint) || request.pixelsPerPoint>100){skip("ppp");return;}
         request.dragDisplayBounds=index->pdfToDisplay().mapRect(selectedBounds).adjusted(-3/scale,-3/scale,3/scale,3/scale);
-        if(request.dragDisplayBounds.isEmpty())return;
+        if(request.dragDisplayBounds.isEmpty()){skip("emptyBounds");return;}
+        skip("queued");
         queueEdit(request);
     }
     void waitForIdle(const QString& label){
@@ -1074,6 +1147,7 @@ struct SelectionUi::Impl {
         queueEdit(request);
     }
     bool beginDrag(const QPointF& point){
+        if(!dragReady() && !busy() && !selection.ids().isEmpty()){prepareDrag(true);return false;}
         if(!dragReady() || !index || shift)return false;
         const auto transform=index->pdfToDisplay()*state.displayToWidget;
         const auto box=transform.mapRect(selectedBounds);const QPointF rotation(box.center().x(),box.top()-20);
@@ -1379,8 +1453,7 @@ SelectionUi::~SelectionUi() {
 void SelectionUi::setActive(bool on){if(!on || d->canEdit(d->currentView()))d->toggle->setChecked(on);}
 // BETA-112: ban xem truoc keo (PrepareDrag) khong chan san sang: no bi huy khi chon/sua/xoa.
 bool SelectionUi::ready() const{
-    const bool blocking=d->job || d->pickJob || (d->editJob && d->editJob->kind!=VectorEditRequest::Kind::PrepareDrag);
-    return d->active() && bool(d->index) && !blocking;
+    return d->active() && bool(d->index) && !d->blocking();
 }
 bool SelectionUi::isBusy() const{return d->busy();}
 bool SelectionUi::dragReady() const{return d->dragReady();}
@@ -1390,6 +1463,7 @@ bool SelectionUi::handlesDocument(quint64 id) const{return d->editedDocuments.co
 bool SelectionUi::saveCurrent(){return d->saveCurrent();}
 bool SelectionUi::saveAs(){return d->chooseSave();}
 bool SelectionUi::saveAsTo(const QString& path,SaveMode mode){VectorEditRequest request;request.kind=VectorEditRequest::Kind::Save;request.output=path;request.saveMode=mode;request.saveAs=true;return d->queueEdit(request,d->currentView(d->state.page));}
+void SelectionUi::requestPageBytes(int page,std::function<void(QByteArray)> done){d->requestPageBytes(page,std::move(done));}
 bool SelectionUi::discardChanges(){VectorEditRequest request;request.kind=VectorEditRequest::Kind::Discard;return d->queueEdit(request);}
 int SelectionUi::selectionCount() const{return int(d->selection.ids().size());}
 bool SelectionUi::runAutomationWorkflow(const QJsonArray& steps,int timeoutMs,QJsonArray* results,QString* error) {
@@ -1401,7 +1475,12 @@ bool SelectionUi::runAutomationWorkflow(const QJsonArray& steps,int timeoutMs,QJ
     auto pump=[&]{QCoreApplication::processEvents(QEventLoop::AllEvents,10);QThread::msleep(2);};
     auto waitFor=[&](const std::function<bool()>& predicate,const QString& operation){
         while(elapsed.elapsed()<timeoutMs && !predicate())pump();
-        return predicate() || fail("Timed out waiting for "+operation);
+        if(predicate())return true;
+        // E6 diagnostics: say why the readiness predicate stayed false (busy, missing previews, edit error).
+        const QString detail=QStringLiteral(" [busy=%1 drag_bg=%2 drag_fg=%3 selected=%4 status=%5 edit_error=%6]")
+            .arg(d->busy()).arg(!d->dragBackground.isNull()).arg(!d->dragForeground.isNull()).arg(d->selection.ids().size())
+            .arg(d->status?d->status->text():QString()).arg(d->host.property("contentEditError").toString()+" preview="+d->host.property("contentEditPreviewError").toString()+" skip="+d->host.property("contentEditPreviewSkip").toString());
+        return fail("Timed out waiting for "+operation+detail);
     };
     // An asynchronous open can publish the page count before the tab attaches
     // its viewport. setActive would refuse that state and never retry, leaving
@@ -1608,12 +1687,203 @@ bool SelectionUi::runAutomationWorkflow(const QJsonArray& steps,int timeoutMs,QJ
                 return fail(QStringLiteral("Save copy requires a path different from the source PDF"));
             QFileInfo destination(path);
             if(!destination.dir().exists())return fail(QStringLiteral("Save-copy directory does not exist"));
+            // E10 (DE 14/12): đo thời gian lưu thật (từ lúc xếp lệnh tới khi tệp có mặt trên đĩa).
+            QElapsedTimer saveClock;saveClock.start();
             if(!saveCopyTo(path,SaveMode::NewFile))return fail(QStringLiteral("Could not queue Save As"));
             if(!waitFor([&]{return !d->busy();},QStringLiteral("Save As copy")))return false;
+            const double saveMs=saveClock.nsecsElapsed()/1e6;
             const QString operationError=d->host.property("contentEditError").toString();
             if(!operationError.isEmpty())return fail(operationError);
             if(!QFileInfo::exists(path))return fail(QStringLiteral("Save As completed without creating the requested copy"));
-            if(!record(step,true,path))return fail(QStringLiteral("Could not record saved copy"));
+            if(!record(step,true,QStringLiteral("%1 saveMs=%2").arg(path).arg(saveMs,0,'f',1)))return fail(QStringLiteral("Could not record saved copy"));
+            continue;
+        }
+        // E5 (CEO 14/12 13h36): chọn N nét đầu tiên trong chỉ mục rồi kéo bằng sự kiện chuột
+        // GỬI VÀO viewport của cửa sổ thật (không SendInput, không QCursor). Đếm khung vẽ thật
+        // = số lần overlay chọn được vẽ (contentEditPaintedFrames) trong đúng khoảng kéo.
+        // E3 (DE 14/12): chuyển sang trang khác (0-based) rồi chờ chỉ mục của trang đó sẵn sàng.
+        // Dùng probeSetPage của cửa sổ thật (đường điều hướng trang người dùng).
+        // E6: grab the real viewport after settling, count stroke-colour pixels (new colour vs black), optionally save PNG.
+        if(op==QStringLiteral("grabView")){
+            const int settleMs=step.value(QStringLiteral("settleMs")).toInt(1500);
+            const QString png=step.value(QStringLiteral("path")).toString();
+            if(settleMs<0 || settleMs>20000)return fail(QStringLiteral("grabView settleMs must be 0..20000"));
+            QElapsedTimer settle;settle.start();
+            while(settle.elapsed()<settleMs) pump();
+            QImage image;
+            QMetaObject::invokeMethod(&d->host,"probeGrabEditView",Qt::DirectConnection,Q_RETURN_ARG(QImage,image));
+            if(image.isNull())return fail(QStringLiteral("grabView returned no image"));
+            if(!png.isEmpty() && !image.save(png))return fail(QStringLiteral("grabView could not save PNG"));
+            const QColor target(18,135,201);
+            int fresh=0,black=0;
+            for(int y=0;y<image.height();y+=2)for(int x=0;x<image.width();x+=2){
+                const QColor c=image.pixelColor(x,y);
+                if(qAbs(c.red()-target.red())<40 && qAbs(c.green()-target.green())<40 && qAbs(c.blue()-target.blue())<40)++fresh;
+                else if(c.red()<80 && c.green()<80 && c.blue()<80)++black;
+            }
+            if(!record(step,true,QStringLiteral("image=%1x%2 newColour=%3 black=%4").arg(image.width()).arg(image.height()).arg(fresh).arg(black)))
+                return fail(QStringLiteral("Could not record grabView"));
+            continue;
+        }
+        // E6: change the display zoom through the window's zoom path, then wait until the page is idle again.
+        if(op==QStringLiteral("setZoom")){
+            const double zoom=step.value(QStringLiteral("zoom")).toDouble(1.0);
+            if(!(zoom>0.05 && zoom<=8.0))return fail(QStringLiteral("setZoom zoom must be 0.05..8"));
+            QMetaObject::invokeMethod(&d->host,"probeSetEditZoom",Qt::DirectConnection,Q_ARG(double,zoom));
+            if(!waitFor([&]{return !d->busy();},QStringLiteral("zoom change")))return false;
+            if(!record(step,true,QStringLiteral("zoom=%1").arg(zoom)))return fail(QStringLiteral("Could not record setZoom"));
+            continue;
+        }
+        if(op==QStringLiteral("gotoPage")){
+            const int page=step.value(QStringLiteral("page")).toInt(-1);
+            if(page<0) return fail(QStringLiteral("gotoPage requires page >= 0"));
+            QMetaObject::invokeMethod(&d->host,"probeSetPage",Qt::DirectConnection,Q_ARG(int,page));
+            if(!waitFor([&]{return d->state.page==page && d->index && !d->busy();},QStringLiteral("page %1 index").arg(page)))return false;
+            if(!record(step,true,QStringLiteral("page=%1 shapes=%2").arg(page).arg(d->index->shapes().size())))return fail(QStringLiteral("Could not record gotoPage"));
+            continue;
+        }
+        if(op==QStringLiteral("selectPaths")){
+            const int count=step.value(QStringLiteral("count")).toInt();
+            if(count<1)return fail(QStringLiteral("selectPaths requires a positive count"));
+            SelectionFilter filter;filter.types={ObjectType::Path};
+            auto ids=d->index->matching(filter);
+            if(ids.size()<count)return fail(QStringLiteral("selectPaths found %1 paths; need %2").arg(ids.size()).arg(count));
+            ids.resize(count);
+            d->selection.replace(ids);
+            d->changed(true);
+            if(!waitFor([&]{return selectionCount()==count && d->dragReady();},QStringLiteral("selected paths drag readiness")))return false;
+            if(!record(step,true,QStringLiteral("count=%1").arg(count)))return fail(QStringLiteral("Could not record path selection"));
+            continue;
+        }
+        if(op==QStringLiteral("dragSelectedFor")){
+            const int durationMs=step.value(QStringLiteral("durationMs")).toInt(3000);
+            const double minFps=step.value(QStringLiteral("minFps")).toDouble(0.0);
+            if(durationMs<100 || durationMs>60000)return fail(QStringLiteral("dragSelectedFor durationMs must be 100..60000"));
+            if(d->selection.ids().isEmpty())return fail(QStringLiteral("dragSelectedFor requires a selection"));
+            d->prepareDrag(true);
+            if(!waitFor([&]{return d->dragReady();},QStringLiteral("selection drag readiness")))return false;
+            auto* viewport=d->state.viewport.data();
+            if(!viewport)return fail(QStringLiteral("Drag requires an editable PDF viewport"));
+            QRectF bounds;
+            for(auto id:d->selection.ids()) if(const auto* o=d->index->object(id))
+                bounds=bounds.isNull()?o->bounds:bounds.united(o->bounds);
+            if(bounds.isNull())return fail(QStringLiteral("Selection has no bounds"));
+            const auto transform=d->index->pdfToDisplay()*d->state.displayToWidget;
+            const QPoint start=transform.map(bounds.center()).toPoint();
+            const auto sendMouse=[&](QEvent::Type type,const QPoint& position,Qt::MouseButtons buttons){
+                QMouseEvent event(type,QPointF(position),QPointF(viewport->mapToGlobal(position)),
+                    type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,buttons,Qt::NoModifier);
+                QCoreApplication::sendEvent(viewport,&event);
+            };
+            const quint64 framesBefore=d->host.property("contentEditPaintedFrames").toULongLong();
+            sendMouse(QEvent::MouseButtonPress,start,Qt::LeftButton);
+            if(!d->pressed || d->drag==Impl::Drag::None)
+                return fail(QStringLiteral("Drag did not enter a move gesture"));
+            QElapsedTimer window;window.start();int moves=0;
+            while(window.elapsed()<durationMs){
+                sendMouse(QEvent::MouseMove,start+QPoint(1+moves%400,30+moves%7),Qt::LeftButton);
+                QCoreApplication::processEvents(QEventLoop::AllEvents,8);
+                ++moves;
+            }
+            const double seconds=window.nsecsElapsed()/1e9;
+            const quint64 frames=d->host.property("contentEditPaintedFrames").toULongLong()-framesBefore;
+            const double fps=seconds>0?frames/seconds:0.0;
+            sendMouse(QEvent::MouseButtonRelease,start+QPoint(40,30),Qt::NoButton);
+            if(!waitFor([&]{return ready() && !d->busy();},QStringLiteral("drag commit")))return false;
+            const QString detail=QStringLiteral("platform=%1 selected=%2 moves=%3 frames=%4 seconds=%5 fps=%6")
+                .arg(QGuiApplication::platformName()).arg(selectionCount()).arg(moves).arg(frames)
+                .arg(seconds,0,'f',3).arg(fps,0,'f',1);
+            if(!record(step,fps>=minFps,detail))return fail(QStringLiteral("Could not record drag measurement"));
+            if(fps<minFps)return fail(QStringLiteral("Drag fps %1 below %2").arg(fps,0,'f',1).arg(minFps,0,'f',1));
+            continue;
+        }
+        // E3/E4/E6 (DE 14/12): đo trên exe thật. Chỉ đọc chỉ mục + đổi thuộc tính đã có đường người dùng.
+        auto percentile=[](QVector<double> v,double p){
+            if(v.isEmpty())return 0.0;
+            std::sort(v.begin(),v.end());
+            return v.at(qBound(0,int(std::ceil(p*v.size()))-1,int(v.size())-1));
+        };
+        if(op==QStringLiteral("benchHit")){
+            const int samples=step.value(QStringLiteral("count")).toInt(512);
+            const double limitMs=step.value(QStringLiteral("maxMs")).toDouble(15.0);
+            const auto& shapes=d->index->shapes();
+            if(samples<1 || shapes.isEmpty())return fail(QStringLiteral("benchHit requires objects and a positive count"));
+            QVector<double> times;int misses=0;
+            for(int i=0;i<samples;++i){
+                const auto& object=shapes.at(int((qint64(i)*shapes.size())/samples)).object;
+                QElapsedTimer t;t.start();
+                const ObjectId hit=d->index->hitTest(object.bounds.center(),1.5);
+                times.append(t.nsecsElapsed()/1e6);
+                if(!hit)++misses;
+            }
+            const double maxMs=*std::max_element(times.cbegin(),times.cend());
+            const int maxAt=int(std::max_element(times.cbegin(),times.cend())-times.cbegin());
+            const auto& slowShape=shapes.at(int((qint64(maxAt)*shapes.size())/samples));
+            // E3 (14/12): số đối tượng trúng tại mẫu chậm nhất (picks>1 ⇒ vòng xếp hạng nearPath chạy).
+            QElapsedTimer tHits;tHits.start();
+            const int slowHits=d->index->hitsAt(slowShape.object.bounds.center(),1.5).size();
+            const double slowHitsMs=tHits.nsecsElapsed()/1e6;
+            QString detail=QStringLiteral("samples=%1 first=%2 p95=%3 max=%4 maxAt=%5 misses=%6 limit=%7 slowId=%8 slowType=%9 slowElements=%10 slowFilled=%11 slowStroked=%12 slowHits=%13 slowHitsMs=%14")
+                .arg(samples).arg(times.at(0),0,'f',3).arg(percentile(times,0.95),0,'f',3).arg(maxMs,0,'f',3).arg(maxAt).arg(misses).arg(limitMs,0,'f',1)
+                .arg(qulonglong(slowShape.object.id)).arg(int(slowShape.object.type)).arg(slowShape.path.elementCount())
+                .arg(slowShape.filled).arg(slowShape.stroked).arg(slowHits).arg(slowHitsMs,0,'f',3);
+            record(step,maxMs<=limitMs,detail);
+            if(maxMs>limitMs)return fail(QStringLiteral("Hit-test max %1 ms above %2 ms").arg(maxMs,0,'f',3).arg(limitMs,0,'f',1));
+            continue;
+        }
+        if(op==QStringLiteral("benchMarquee")){
+            const int target=step.value(QStringLiteral("count")).toInt(10000);
+            const int repeats=step.value(QStringLiteral("repeats")).toInt(5);
+            const double limitMs=step.value(QStringLiteral("maxMs")).toDouble(50.0);
+            if(target<1 || repeats<1)return fail(QStringLiteral("benchMarquee requires positive count and repeats"));
+            QRectF page;
+            for(const auto& s:d->index->shapes()) page=page.isNull()?s.object.bounds:page.united(s.object.bounds);
+            if(page.isNull())return fail(QStringLiteral("benchMarquee requires objects"));
+            // Hình chữ nhật từ đáy trang lên tới tỷ lệ f chiều cao: tìm f sao cho ~target đối tượng nằm trong.
+            auto rectFor=[&](double f){return QRectF(page.left()-1,page.top()-1,page.width()+2,page.height()*f+1);};
+            double lo=0,hi=1;
+            if(d->index->marquee(rectFor(1),MarqueeMode::Inside).size()<target)
+                return fail(QStringLiteral("benchMarquee page has fewer than %1 objects").arg(target));
+            for(int iter=0;iter<40;++iter){
+                const double mid=(lo+hi)/2;
+                if(d->index->marquee(rectFor(mid),MarqueeMode::Inside).size()<target)lo=mid;else hi=mid;
+            }
+            const QRectF region=rectFor(hi);
+            QVector<double> times;int count=0;
+            for(int r=0;r<repeats;++r){
+                QElapsedTimer t;t.start();
+                count=d->index->marquee(region,MarqueeMode::Inside).size();
+                times.append(t.nsecsElapsed()/1e6);
+            }
+            const double maxMs=*std::max_element(times.cbegin(),times.cend());
+            const QString detail=QStringLiteral("objects=%1 repeats=%2 median=%3 max=%4 limit=%5")
+                .arg(count).arg(repeats).arg(percentile(times,0.5),0,'f',3).arg(maxMs,0,'f',3).arg(limitMs,0,'f',1);
+            record(step,maxMs<=limitMs,detail);
+            if(maxMs>limitMs)return fail(QStringLiteral("Marquee max %1 ms above %2 ms").arg(maxMs,0,'f',3).arg(limitMs,0,'f',1));
+            continue;
+        }
+        if(op==QStringLiteral("setStrokeSelected")){
+            const double limitMs=step.value(QStringLiteral("maxMs")).toDouble(50.0);
+            if(d->selection.ids().isEmpty())return fail(QStringLiteral("setStrokeSelected requires a selection"));
+            const auto ids=d->selection.ids();
+            const QRgb color=QColor(18,135,201).rgba();
+            VectorEditRequest request;request.kind=VectorEditRequest::Kind::Properties;
+            request.ids=ids.values();request.properties.strokeColor=color;
+            QElapsedTimer t;t.start();
+            tr::editphase::mark("props-request",d->state.documentId,d->state.revision,d->state.page,d->generation);
+            if(!d->queueEdit(request))return fail(QStringLiteral("Could not queue property change"));
+            if(!waitFor([&]{return !d->busy();},QStringLiteral("property change")))return false;
+            tr::editphase::mark("wf-props-done",d->state.documentId,d->state.revision,d->state.page,d->generation);
+            const double ms=t.nsecsElapsed()/1e6;
+            const QString operationError=d->host.property("contentEditError").toString();
+            if(!operationError.isEmpty())return fail(operationError);
+            int applied=0;
+            for(auto id:ids){const auto* o=d->index->object(id);if(o && o->hasStrokeColor && o->strokeColor==color)++applied;}
+            const QString detail=QStringLiteral("objects=%1 applied=%2 ms=%3 limit=%4")
+                .arg(ids.size()).arg(applied).arg(ms,0,'f',3).arg(limitMs,0,'f',1);
+            const bool ok=ms<=limitMs && applied==ids.size();
+            record(step,ok,detail);
+            if(!ok)return fail(QStringLiteral("Property change: %1").arg(detail));
             continue;
         }
         return fail(QStringLiteral("Unsupported Edit workflow operation: ")+op);

@@ -6,6 +6,7 @@
 #include <QMainWindow>
 
 class SpoolWatcher;
+class QMenu;
 #include <QTabWidget>
 #include <QAction>
 #include <QLineEdit>
@@ -307,6 +308,9 @@ public:
     ~MainWindow() override;
 
     void openFile(const QString& path, bool interactiveErrors = true);
+    // O8: chèn trang từ tệp `src` trước trang `insertBefore` (menu + cờ --tr-selftest-o8 cùng gọi).
+    void insertPagesFromFileAt(const QString& src, int insertBefore);
+
     void prewarmGl();   // DB-ZOOMNET2
     // TR-A1: open (or raise) the Feedback dialog — same path as the toolbar button.
     void openFeedbackDialog();
@@ -382,7 +386,11 @@ public:
     QString probeAddMarkup(int page, const QString& kind, const QRectF& rect, const QColor& color);
     int  probePageCount() const { return currentTab() ? currentTab()->doc->pageCount() : 0; }
     // Probe-only (--viewfast-probe): navigate to a page (0-based) via onPageChanged.
-    void probeSetPage(int page0Based);
+    Q_INVOKABLE void probeSetPage(int page0Based);
+    // E6 harness: set the display zoom through the same path the zoom control uses (workflow op setZoom).
+    Q_INVOKABLE void probeSetEditZoom(double zoom) { probeSetZoom(zoom); }
+    // E6 harness: the grabbed view (same path as probeGrabView) for the edit workflow.
+    Q_INVOKABLE QImage probeGrabEditView() { return probeGrabView(); }
     // Probe-only (--viewfast-probe): trang dang xem o che do hien tai.
     int probeCurrentPage() const;
     ContinuousView* continuousViewForProbe() const { return m_continuousView; }
@@ -639,6 +647,8 @@ signals:
  private:
      void setupActionBar();
      void setupContentEditing();
+     // E6 step 2n: lazy page-bytes builder for a tab's renderer (asks the edit worker through the Edit UI).
+     void installPageBytesBuilder(quint64 serial, PdfRenderer* renderer);
      std::function<bool(quint64)> m_contentEditCloseGuard;
      std::function<bool(quint64,bool)> m_contentEditSaveHandler;
      std::function<bool(quint64)> m_contentEditRedactHandler;
@@ -670,7 +680,7 @@ signals:
      bool m_openDlgBusy = false;   // UX_THAT u7: hop thoai Open dang mo o luong rieng (Windows)
      int m_themeStepNo = 0;
      void applyToolbarIcons();
-    void syncSidebarToTab(int idx, bool forceRebuild = false);
+    void syncSidebarToTab(int idx, bool forceRebuild = false, const QList<int>& keepMap = {});
     DocTab* currentTab() const;
     // Vong 18 (Z4 nhan viec Z2, loi 1): bam the Tools khi tai lieu van mo — quay ve
     // tab tep gan nhat truoc khi chay lenh (currentTab() chi dung tren tab tep).
@@ -683,12 +693,31 @@ signals:
     bool m_initFocusDone = false;
     QList<QAction*> m_needDocActs;   // DB-01: nut toolbar chi dung khi co tai lieu
     QWidget* addWelcomeTab();   // tao + them tab chao, dong bo dark mode hien hanh
-    void pageInsertFromFile(int insertBefore);
+public:
+    // O8 (test seam): thay hop thoai chon tep bang ham tra ve duong dan; rong = tat.
+    // Duong menu van di qua pageInsertFromFile -> insertPagesFromFileAt.
+    void setInsertPagesPickerForTest(std::function<QString()> picker) { m_insertPickerForTest = std::move(picker); }
+    // CEO 14/12 18h15 muc 3: seam cho co tu thu --tr-selftest-note-delete (duong that, khong hop thoai).
+    int     selftestAnnotCount(int page);                     // -1: chua co tab / annot
+    QWidget* selftestCommentsList() const;                    // QListWidget "commentsList" cua sidebar (cho co tu thu)
+    void    selftestOpenComments() { if (m_commentToggleAct && !m_commentToggleAct->isChecked()) m_commentToggleAct->trigger(); }   // duong nut Comments that
+    QMenu*  selftestBuildCommentRowMenu(int row);   // menu chuot phai hang Comments (ham san pham, chua exec)
+    void    selftestSaveAs(const QString& dest) { if (auto* t = currentTab()) saveAsContinue(t, dest); }   // hop thoai Save As bo qua, cung ham
+    QString selftestFilePath() const { auto* t = const_cast<MainWindow*>(this)->currentTab(); return (t && t->doc) ? t->doc->filePath() : QString(); }
+    bool    selftestAddComment(int page, QPointF pdfPoint);   // TextComment qua hang doi markup (nhu cong cu)
+    QString selftestAnnotUid(int page, int idx);
+    bool    selftestPick(int page, QPointF pdfPoint);         // onAnnotPick (duong chon that)
+    int     selftestSelIdx() const { return m_selIdx; }
+    void    selftestSetViewMode(bool fastMode) { setViewMode(fastMode); }   // true=Continuous, false=Single
+    void pageInsertFromFile(int insertBefore);   // cung ham menu "Insert Pages from File" goi
+private:
+    std::function<QString()> m_insertPickerForTest;
     void pageDeleteAt(int pageIndex);
     void pageExtractAt(int pageIndex);
     void showThumbnailContextMenu(int pageIndex, QPoint globalPos);
-    void reloadTab(DocTab* t, const QString& filePath, const QString& tmpPath);
-    void loadTabFile(DocTab* t, const QString& path, bool structureChanged = true);
+    // insertAt >= 0: tài liệu mới chỉ THÊM trang tại insertAt (O8: giữ ảnh nhỏ sidebar).
+    void reloadTab(DocTab* t, const QString& filePath, const QString& tmpPath, int insertAt = -1);
+    void loadTabFile(DocTab* t, const QString& path, bool structureChanged = true, int insertAt = -1);
     // TR-TH1 — drag/drop page reorder, undo and redo all funnel through here.
     void onPagesReordered(QList<int> newOrder);
     // Starts ONE async document transaction. `onFinished` (when supplied) is

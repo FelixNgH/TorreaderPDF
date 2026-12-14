@@ -659,6 +659,12 @@ ThumbnailPanel::ThumbnailPanel(QWidget* parent) : QWidget(parent) {
             if (it) emit commentActivated(it->data(Qt::UserRole).toInt(), it->data(Qt::UserRole + 1).toInt());
         });
         m_commentsList->viewport()->installEventFilter(this);
+        // CEO 14/12: phim Delete (khi hang dang chon) va menu chuot phai Delete tren hang comment.
+        m_commentsList->installEventFilter(this);
+        m_commentsList->viewport()->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(m_commentsList->viewport(), &QWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
+            showCommentRowMenu(pos);
+        });
         connect(m_commentsList->verticalScrollBar(), &QScrollBar::valueChanged, this, [this] { realizeComments(); updateCommentsFade(m_commentsList); });
         connect(m_commentsList->verticalScrollBar(), &QScrollBar::rangeChanged, this, [this] { updateCommentsFade(m_commentsList); });
         cpLay->addWidget(m_commentsList, 1000);
@@ -917,6 +923,17 @@ void ThumbnailPanel::requestVisibleThumbnails() {
     for (int i = first; i < qMin(first + ahead, n); ++i) {
         auto* item = m_list->item(i);
         if (!item || (!item->icon().isNull() && !m_draftThumbs.contains(i))) continue;   // thumbnail NHAP van can anh that
+        // O8: trang đã vẽ trước đó còn trong cache ⇒ khôi phục, không xếp hàng vẽ lại.
+        if (item->icon().isNull() && !m_draftThumbs.contains(i)) {
+            auto cit = m_iconCache.constFind(i);
+            if (cit != m_iconCache.constEnd() && !cit->isNull()) {
+                item->setIcon(*cit);
+                ++m_dbgCacheRestored;
+                const QList<QSize> sizes = cit->availableSizes();
+                fitThumbItem(item, sizes.isEmpty() ? QSize() : sizes.first(), m_thumbScale, m_thumbImgH);
+                continue;
+            }
+        }
         int priority = (i <= last) ? 0 : 1;
         if (m_thumbPool && m_thumbPool->isOpen())
             m_thumbPool->requestThumbnail(i, priority);
@@ -925,7 +942,8 @@ void ThumbnailPanel::requestVisibleThumbnails() {
 
 // ── setDocument ───────────────────────────────────────────────────────────────
 void ThumbnailPanel::setDocument(PdfDocument* doc, PdfRenderer* renderer,
-                                  ThumbnailRenderPool* pool, bool forceRebuild) {
+                                  ThumbnailRenderPool* pool, bool forceRebuild,
+                                  const QList<int>& keepMap) {
     // Epoch must always track the current pool, even when we don't rebuild the list.
     // If we skip the epoch update on early-return, thumbnails rendered after a
     // pool-reopen (epoch++) will all be gated out by the stale m_acceptEpoch.
@@ -933,6 +951,9 @@ void ThumbnailPanel::setDocument(PdfDocument* doc, PdfRenderer* renderer,
 
     if (!forceRebuild && doc == m_doc && renderer == m_renderer
         && pool == m_thumbPool && m_list->count() > 0) {
+        // O8: tài liệu có thể đã đổi nội dung (mở lại từ bản gốc, không structureChanged).
+        // Không được khôi phục ảnh nhỏ cũ cho trang ngoài vùng xem ⇒ xoá cache như trước O8.
+        m_iconCache.clear();
         ++m_dbgEarlyReturn;
         return;
     }
@@ -963,6 +984,10 @@ void ThumbnailPanel::setDocument(PdfDocument* doc, PdfRenderer* renderer,
     // ponytail: no per-worker direct connections — the pool relay already forwards
     // every ThumbnailWorker::thumbnailReady. The old "fallback" doubled delivery and
     // leaked across tabs (only the relay was disconnected on switch, not the workers).
+    // O8: giữ ảnh nhỏ đang có trước khi danh sách bị dựng lại (chèn trang: không vẽ lại trang cũ).
+    // Cache theo chỉ số trang cũ; không có keepMap ⇒ tài liệu khác/dựng mới, bỏ hết.
+    QHash<int, QIcon> oldCache;
+    oldCache.swap(m_iconCache);
     m_list->clear();
     m_draftThumbs.clear(); m_draftThumbMs.clear();
     m_currentPage = -1;
@@ -1011,6 +1036,25 @@ void ThumbnailPanel::setDocument(PdfDocument* doc, PdfRenderer* renderer,
         fitThumbItem(item, QSize(1, 1), m_thumbScale, m_thumbImgH);   // DB-GD v6: o dong deu ngay tu dau
     }
     flushPendingThumbs();
+
+    // O8: trang cũ còn ảnh nhỏ được gắn lại ngay, không vẽ lại. Trang mới (-1) và
+    // trang nháp được để trống như thường và do requestVisibleThumbnails yêu cầu.
+    int reused = 0;
+    for (int j = 0; j < n && j < keepMap.size(); ++j) {
+        const int src = keepMap[j];
+        if (src < 0) continue;
+        auto it = oldCache.constFind(src);
+        if (it == oldCache.constEnd() || it->isNull()) continue;
+        auto* item = m_list->item(j);
+        if (!item) continue;
+        item->setIcon(*it);
+        m_iconCache.insert(j, *it);
+        const QList<QSize> sizes = it->availableSizes();
+        fitThumbItem(item, sizes.isEmpty() ? QSize() : sizes.first(), m_thumbScale, m_thumbImgH);
+        ++reused;
+    }
+    if (!keepMap.isEmpty())
+        qDebug().noquote() << "[O8] thumb keep reused=" << reused << "pages=" << n;
 
     // ThumbnailRenderPool only — never fall back to PdfRenderer.
     // If pool is unavailable, thumbnails stay empty (blank placeholder).
@@ -1157,6 +1201,7 @@ void ThumbnailPanel::clearThumbnails() {
     // isOpen()/requestThumbnail (568-584) là đọc vùng đã free. Ngắt relay + null.
     if (m_thumbPool) { disconnect(m_thumbPoolConn); m_thumbPool = nullptr; }
     m_list->clear();
+    m_iconCache.clear();
     m_pendingThumbs.clear();
     m_draftThumbs.clear(); m_draftThumbMs.clear();
     m_outline->clear();
@@ -1413,6 +1458,7 @@ void ThumbnailPanel::finishFullRender(int pageIndex, const QImage& thumbImg, int
     if (!item->icon().isNull() && !m_draftThumbs.contains(pageIndex)) return;   // luc do da co thumbnail that
     m_draftThumbs.remove(pageIndex);
     item->setIcon(QIcon(QPixmap::fromImage(thumbImg)));
+    m_iconCache.insert(pageIndex, item->icon());   // O8: ảnh thật phải vào cache để cuộn lại/chèn trang không vẽ lại
     fitThumbItem(item, thumbImg.size(), m_thumbScale, m_thumbImgH);
     if (m_doc && m_doc->pageCount() <= 3 && !m_docCardPending) { m_docCardPending = true; QTimer::singleShot(80, this, [this] { m_docCardPending = false; updateDocCard(); }); }
     ++m_dbgAccepted;
@@ -1501,6 +1547,7 @@ void ThumbnailPanel::onPageReady(int pageIndex, const QImage& image, quint64 epo
         if (item->icon().isNull()) ++m_dbgAccepted;
         m_draftThumbs.remove(pageIndex);
         item->setIcon(QIcon(QPixmap::fromImage(image)));
+        if (!draft) m_iconCache.insert(pageIndex, item->icon());
         fitThumbItem(item, image.size(), m_thumbScale, m_thumbImgH);
         if (m_doc && m_doc->pageCount() <= 3 && !m_docCardPending) { m_docCardPending = true; QTimer::singleShot(80, this, [this] { m_docCardPending = false; updateDocCard(); }); }
     }
@@ -1527,6 +1574,7 @@ void ThumbnailPanel::flushPendingThumbs() {
             if (auto* item = m_list->item(pg)) {
                 if (item->icon().isNull()) ++m_dbgAccepted;
                 item->setIcon(QIcon(QPixmap::fromImage(it.value().second)));
+                m_iconCache.insert(pg, item->icon());
                 fitThumbItem(item, it.value().second.size(), m_thumbScale, m_thumbImgH);
                 if (m_doc && m_doc->pageCount() <= 3 && !m_docCardPending) { m_docCardPending = true; QTimer::singleShot(80, this, [this] { m_docCardPending = false; updateDocCard(); }); }
             }
@@ -2521,6 +2569,15 @@ void ThumbnailPanel::selectCommentFor(int pageIndex, int annotIndex) {
     qDebug().noquote() << "[comments] sync PDF→list page=" << pageIndex << "idx=" << annotIndex << "found=0";
 }
 
+// O8 self-test: đếm ô sidebar đã có ảnh nhỏ (chỉ đọc).
+int ThumbnailPanel::debugIconCount() const {
+    if (!m_list) return 0;
+    int n = 0;
+    for (int i = 0; i < m_list->count(); ++i)
+        if (m_list->item(i) && !m_list->item(i)->icon().isNull()) ++n;
+    return n;
+}
+
 // 🔍 0927 LƯỢT 4 (VIỆC C) — probe đọc trạng thái ô sửa chú thích.
 // CHỈ đọc; KHÔNG tự khai "đạt" thay người chấm.
 int ThumbnailPanel::probeCommentRowCount() const {
@@ -2654,7 +2711,43 @@ bool ThumbnailPanel::probeSetPopupTextAndAccept(const QString& text) {
     return true;
 }
 
+// Menu chuot phai cua mot hang Comments (dung chung cho chuot that va selftest).
+// Tra ve menu moi (chua hien); Delete -> commentDeleteRequested cua dung hang do. Nguoi goi giai phong (deleteLater).
+QMenu* ThumbnailPanel::buildCommentRowMenu(int row) {
+    if (!m_commentsList || row < 0 || row >= m_commentsList->count()) return nullptr;
+    QListWidgetItem* it = m_commentsList->item(row);
+    if (!it) return nullptr;
+    m_commentsList->setCurrentItem(it);
+    const int page = it->data(Qt::UserRole).toInt();
+    const int idx = it->data(Qt::UserRole + 1).toInt();
+    auto* menu = new QMenu(this);
+    QAction* del = menu->addAction(QStringLiteral("Delete"));
+    connect(del, &QAction::triggered, this, [this, page, idx] { emit commentDeleteRequested(page, idx); });
+    return menu;
+}
+
+void ThumbnailPanel::showCommentRowMenu(const QPoint& pos) {
+    if (!m_commentsList) return;
+    QListWidgetItem* it = m_commentsList->itemAt(pos);
+    if (!it) return;
+    QMenu* menu = buildCommentRowMenu(m_commentsList->row(it));
+    if (!menu) return;
+    menu->exec(m_commentsList->viewport()->mapToGlobal(pos));
+    menu->deleteLater();
+}
+
 bool ThumbnailPanel::eventFilter(QObject* o, QEvent* e) {
+    if (m_commentsList && o == m_commentsList
+        && (e->type() == QEvent::ShortcutOverride || e->type() == QEvent::KeyPress)) {
+        auto* ke = static_cast<QKeyEvent*>(e);
+        QListWidgetItem* it = m_commentsList->currentItem();
+        if (ke->key() == Qt::Key_Delete && it && !(ke->modifiers() & ~Qt::KeypadModifier)) {
+            // ShortcutOverride: nhan phim Delete ve hang comment (khong de cua so xoa markup dang chon).
+            if (e->type() == QEvent::ShortcutOverride) { e->accept(); return true; }
+            emit commentDeleteRequested(it->data(Qt::UserRole).toInt(), it->data(Qt::UserRole + 1).toInt());
+            return true;
+        }
+    }
     if (o == m_list && e->type() == QEvent::Show)
         QTimer::singleShot(0, this, [this] { requestVisibleThumbnails(); });
     if (m_commentsList && o == m_commentsList->viewport() && (e->type() == QEvent::Resize || e->type() == QEvent::Show)) {

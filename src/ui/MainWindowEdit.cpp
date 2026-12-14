@@ -1,6 +1,7 @@
 #include "MainWindow.h"
 #include "BrandTheme.h"
 #include "ContinuousView.h"
+#include "MarkupHitRoute.h"
 #include "ConvertDialogs.h"
 #include "edit/EditGate.h"
 #include "edit/EditLicenseUi.h"
@@ -8,6 +9,7 @@
 #include "core/EditPhaseAudit.h"
 #include "ui/SharpDirtyRegion.h"
 #include <QFileInfo>
+#include <QLibrary>
 #include <QDateTime>
 #include <QDebug>
 #include <QFile>
@@ -17,6 +19,30 @@
 #include <QMenu>
 #include <QToolButton>
 #include "CommandRegistry.h"
+
+// E6 step 2n: a stale page (markPageContentLive) asks the Edit UI for its bytes. The Edit UI answers only for the
+// document it has active; otherwise done(empty) at once, so the renderer never waits forever.
+void MainWindow::installPageBytesBuilder(quint64 serial, PdfRenderer* renderer) {
+    if(!renderer)return;
+    // E6 step 5: after lazy bytes are applied, the Continuous view must request its sharp image again. Without this
+    // the zoomed page keeps the thumbnail: nothing invalidates the view when the deferred bytes arrive.
+    connect(renderer,&PdfRenderer::pageContentApplied,this,[this,serial](int page){
+        DocTab* tab=nullptr;for(auto* candidate:m_openDocs)if(candidate && candidate->serial==serial){tab=candidate;break;}
+        if(!tab || tab!=currentTab() || !m_fastMode || !m_continuousView || !m_continuousView->isVisible())return;
+        if(m_continuousView->document()!=tab->doc.get())return;
+        m_continuousView->invalidatePage(page);
+        m_continuousView->datLaiLenhVeTrang(page);
+    });
+    renderer->setPageContentBuilderAsync([this,serial](int page,std::function<void(QByteArray)> done){
+        using RequestPageBytes=bool(*)(QObject*,quint64,int,std::function<void(QByteArray)>);
+        QLibrary module(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("tr_edit_module")));
+        module.setLoadHints(QLibrary::ResolveAllSymbolsHint|QLibrary::PreventUnloadHint);
+        const auto request=reinterpret_cast<RequestPageBytes>(module.resolve("tr_edit_request_page_bytes"));
+        auto* controller=findChild<QObject*>(QStringLiteral("contentEditController"),Qt::FindDirectChildrenOnly);
+        if(!request || !controller){done(QByteArray());return;}
+        request(controller,serial,page,std::move(done));
+    });
+}
 
 void MainWindow::setupContentEditing() {
     using namespace tr::edit;
@@ -87,10 +113,16 @@ void MainWindow::setupContentEditing() {
         return tab && tab->view?tab->view->currentPage():-1;
     };
     // Comments/markup stay selectable under Edit: a press on a markup hit with no
-    // nearer PDF content is handed back to the viewer. Paged view only; the
-    // continuous fast mode keeps Edit-owned pointer handling for now.
+    // nearer PDF content is handed back to the viewer. Continuous fast mode (the
+    // default) uses the same page-space hit test as the paged view (O5, 14/12).
     bindings.markupAt=[this](const QPoint& point) {
-        if(m_fastMode && m_continuousView && m_continuousView->isVisible()) return false;
+        // Toa do contentEditPosition chi dung khi Continuous dang hien: xet co hien, khong xet
+        // m_fastMode (neu khong, Continuous hien o che do khac se roi nhanh sang toa do paged).
+        if(MarkupHitRoute::usesContinuousPageSpace(m_continuousView && m_continuousView->isVisible())) {
+            int page=-1;QPointF display;
+            if(!m_continuousView->contentEditPosition(point,&page,&display)) return false;
+            return markupHitAt(currentTab(),page,display);
+        }
         auto* tab=currentTab();
         if(!tab || !tab->view || tab->view->currentPage()<0) return false;
         return markupHitAt(tab,tab->view->currentPage(),tab->view->widgetToPdf(QPointF(point)));
@@ -103,10 +135,15 @@ void MainWindow::setupContentEditing() {
         if(auto* tab=currentTab())preparePage(tab,m_fastMode && m_continuousView && m_continuousView->isVisible()?m_continuousView->currentPage():tab->currentPage);
     };
     bindings.contentChanged=[this,preparePage](const SelectionViewState& source,const QHash<int,QByteArray>& pages,bool discard,const QVector<QRectF>& removedBoundsPt,const EditDirtyPatch& dirty){
+        tr::editphase::Scope contentPhase("window-content-changed",source.documentId,source.revision,source.page,0);
         DocTab* tab=nullptr;for(auto* candidate:m_openDocs)if(candidate && candidate->serial==source.documentId){tab=candidate;break;}
         if(!tab || !tab->renderer || !tab->doc || tab->doc->filePath()!=source.path)return;
-        const auto changed=discard?tab->renderer->editedPages():pages.keys();
+        auto changed=discard?tab->renderer->editedPages():pages.keys();
+        // E6 step 2r: a live edit (Properties) ships only its dirty patch; that page still needs handling.
+        if(!discard && dirty.page>=0 && !dirty.image.isNull() && !changed.contains(dirty.page))changed.append(dirty.page);
         for(int page:changed){
+            // E6 step 2r: no bytes for this page ⇒ the sharp patch is the display; bytes are built lazily.
+            const bool liveOnly=!discard && !pages.contains(page);
             // BETA-89: Delete tren trang dang xem co anh net phu vung bbox ⇒ chi ve lai vung bbox
             // va dan vao anh net (giu anh net). Con lai van theo duong cu.
             QRect patch;
@@ -130,10 +167,14 @@ void MainWindow::setupContentEditing() {
                 && m_continuousView && m_continuousView->isVisible() && tab==currentTab()
                 && m_continuousView->document()==tab->doc.get();
             preparePage(tab,page,!continuousPatch,dirtyApplied);
-            tab->renderer->setPageContent(page,discard?QByteArray():pages.value(page));
-            // DE renderer-bytes contract step 2: bytes applied synchronously here, so acknowledge the
-            // revision just set. An async byte job will acknowledge the revision it was built for.
-            tab->renderer->acknowledgeContentBytes(page,tab->renderer->contentRevision(page));
+            if(liveOnly){
+                tab->renderer->markPageContentLive(page);
+            }else{
+                tab->renderer->setPageContent(page,discard?QByteArray():pages.value(page));
+                // DE renderer-bytes contract step 2: bytes applied synchronously here, so acknowledge the
+                // revision just set. An async byte job will acknowledge the revision it was built for.
+                tab->renderer->acknowledgeContentBytes(page,tab->renderer->contentRevision(page));
+            }
             tab->vecLayers.remove(page);tab->forceRasterPages.insert(page);tab->torvecDirty.insert(page);
             tab->vecGen->fetch_add(1);
             if(tab->view && tab->view->currentPage()==page){
@@ -156,7 +197,10 @@ void MainWindow::setupContentEditing() {
             // bbox vua xoa roi dan vao anh net. Khong vuot duoc (khong co anh net) thi moi ha xuong.
             if(m_continuousView && m_continuousView->document()==tab->doc.get()) {
                 bool contPatched=false;
-                if(!discard && changed.size()==1 && !removedBoundsPt.isEmpty() && m_fastMode && m_continuousView->isVisible() && tab==currentTab())
+                // BETA-128 (DE muc 1): uu tien dan vung ban da ve san tu trang song (khong byte, khong parse lai).
+                if(!discard && dirty.page==page && !dirty.image.isNull() && m_continuousView->isVisible())
+                    contPatched=m_continuousView->applyDirtyPatch(page,dirty.zoom,dirty.px,dirty.image);
+                if(!contPatched && !discard && changed.size()==1 && !removedBoundsPt.isEmpty() && m_fastMode && m_continuousView->isVisible() && tab==currentTab())
                     contPatched=m_continuousView->patchPageBounds(page,removedBoundsPt);
                 if(!contPatched)m_continuousView->invalidatePage(page);
             }

@@ -10,6 +10,7 @@
 #include <QList>
 #include <QSet>
 #include <QHash>
+#include <QIcon>
 #include <QRectF>
 #include <QString>
 #include <memory>
@@ -23,6 +24,7 @@
 #include "SignaturePanel.h"
 #include <fpdfview.h>
 
+class QMenu;
 class QPushButton;
 class QComboBox;
 class QLabel;
@@ -41,9 +43,12 @@ public:
     explicit ThumbnailPanel(QWidget* parent = nullptr);
     ~ThumbnailPanel() override;
 
+    // keepMap (O8): với mỗi trang MỚI, chỉ số trang CŨ còn giữ ảnh nhỏ (-1 = vẽ lại).
+    // Rỗng = không giữ gì (hành vi cũ). Chỉ dùng khi tài liệu chỉ thêm trang.
     void setDocument(PdfDocument* doc, PdfRenderer* renderer,
                      ThumbnailRenderPool* pool = nullptr,
-                     bool forceRebuild = false);
+                     bool forceRebuild = false,
+                     const QList<int>& keepMap = {});
     void setComments(const QList<AnnotInfo>& comments);
     void realizeComments(bool all = false, int padOverride = -1, int budgetMs = 0);   // dung widget cho hang dang nhin thay (all: tat ca)
     void setCommentsLoading(bool loading);
@@ -87,6 +92,10 @@ signals:
 
 public:
     void selectCommentFor(int pageIndex, int annotIndex);
+    // Menu chuot phai cua hang Comments (viewport pos). Tach ra de selftest goi dung ham san pham.
+    void showCommentRowMenu(const QPoint& viewportPos);
+    // Dung chung cho chuot phai va selftest: tra menu Delete cua hang (nguoi goi deleteLater).
+    QMenu* buildCommentRowMenu(int row);
 
     // GIAO-DIEN-ADOBE §4.3 (vong 42): thanh Comment tren cua so chinh co mau · day · mo
     // inline — dung CHUNG nguoc trang thai voi khoi "Markup style" nay (mot nguon chan ly,
@@ -155,7 +164,11 @@ public:
     int  debugDroppedCount()  const { return m_dbgDropped; }
     int  debugPendingCount()  const { return m_dbgPending; }
     int  debugRejectedCount() const { return m_dbgRejected; }
-    void debugResetCounters() { m_dbgAccepted = 0; m_dbgDropped = 0; m_dbgPending = 0; m_dbgRejected = 0; m_dbgEarlyReturn = 0; }
+    void debugResetCounters() { m_dbgAccepted = 0; m_dbgDropped = 0; m_dbgPending = 0; m_dbgRejected = 0; m_dbgEarlyReturn = 0; m_dbgCacheRestored = 0; }
+    int debugCacheRestoredCount() const { return m_dbgCacheRestored; }
+    // O8 self-test: số ô sidebar (trang) và số ô đã có ảnh nhỏ.
+    int debugItemCount() const { return m_list ? m_list->count() : 0; }
+    int debugIconCount() const;
 
     // Panel OCR cua sidebar (tab id 5, SPEC_OCR_TAB_AND_SELECT phan 1).
     OcrPanel* ocrPanel() const { return m_ocrPanel; }
@@ -194,6 +207,8 @@ signals:
     // tab Comments — MainWindow mo hộp chon anh roi chen vao PDF thanh Stamp.
     void insertImageRequested();
     void commentActivated(int pageIndex, int annotIndex);
+    // CEO 14/12: xoa comment tu danh sach Comments (chuot phai → Delete, phim Delete).
+    void commentDeleteRequested(int pageIndex, int annotIndex);
     void commentTextEdited(int page, int indexInPage, const QString& text);
     void annotStyleChanged(QColor color, double width, bool fill, int fillOpacityPct, double fontSize);
     void requestComments();
@@ -297,8 +312,12 @@ private:
     QSet<int>                m_fullScaling;      // UX_THAT u7: trang dang thu nho nen (khong xep hang lai)
     QSet<int>                m_draftThumbs;      // 1027: trang dang giu thumbnail NHAP (ban ve do dang)
     QHash<int, qint64>       m_draftThumbMs;
+    // O8: ảnh nhỏ bản cuối theo chỉ số trang, KHÔNG bị xoá khi trang rời vùng xem
+    // (requestVisibleThumbnails chỉ gỡ icon của item). Dùng để chèn trang không vẽ lại.
+    QHash<int, QIcon>        m_iconCache;
     quint64 m_acceptEpoch = 0;
     int m_dbgAccepted = 0;
+    int m_dbgCacheRestored = 0;   // O8: số trang lấy lại ảnh nhỏ từ cache (không vẽ lại)
     int m_dbgDropped  = 0;
     int m_dbgPending  = 0;
     int m_dbgRejected     = 0;

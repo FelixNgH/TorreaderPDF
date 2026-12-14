@@ -161,8 +161,13 @@ public:
     // BETA-95: Delete tren trang dang xem: giu anh net + anh trang, chi ve lai bbox (pt) roi dan vao
     // anh net. Tra false neu khong ap dung duoc (khong co anh net cung zoom) — goi invalidatePage.
     bool patchPageBounds(int page, const QVector<QRectF>& boundsPt);
+    // BETA-128 (DE muc 1): dan vung ban da ve san (tu trang PDFium SONG, phia worker sua) vao anh net.
+    // Khong yeu cau renderer, khong parse lai. False ⇒ goi duong cu (patchPageBounds/invalidatePage).
+    bool applyDirtyPatch(int page, double scale, const QRect& regionPx, const QImage& img);
     // BETA-95 probe: anh net hien tai (copy) va co con yeu cau vá dang cho hay khong.
     QImage probeSharpImage() const { return m_sharpPixmap.toImage(); }
+    // Probe: con dang dung lop vector nao (phuc vu do thao tac Edit khong bi lan voi build nen luc mo tep).
+    bool probeVectorBusy() const { return !m_vecBuilding.isEmpty(); }
     bool sharpPatchPending() const { return m_pendingSharpPatchPage >= 0; }
     QRect probeSharpRegion() const { return m_sharpRegion; }
     void setVectorAnnotSafe(int page, bool safe);
@@ -256,6 +261,8 @@ public:
     // /Rotate + pageBoxOrigin) — cung khong gian voi AnnotInfo.rect.
     void setSelectedAnnot(int page, const QRectF& rectPdf);
     void clearSelectedAnnot();
+    // O2 (14/12): true khi con khung chon markup (de MainWindow/kiem thu xac nhan da bo sau Delete).
+    bool hasSelectedAnnot() const { return m_hasSel; }
     // Chon khung (lead 02/11): nhom markup (cung trang m_selPage) dang chon — ve khung net dut tung cai.
     void setSelectedGroup(const QList<QRectF>& rectsDisp);
     void setMarkupHitTester(std::function<bool(int, const QPointF&)> f) { m_markupHit = std::move(f); }

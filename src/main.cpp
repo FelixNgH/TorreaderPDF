@@ -192,6 +192,7 @@ extern QMutex s_pdfiumMutex;
 #include <QTextBrowser>
 #include <QAction>
 #include <QSplitter>
+#include <cstdio>
 #include <cstdlib>
 #include <QElapsedTimer>
 #include <QRegularExpression>
@@ -993,6 +994,254 @@ static int trMainImpl(int argc, char* argv[]) {
                 .arg(QString::fromLatin1(flags[f].cli + 2))
                 .arg(trBisect(flags[f].env) ? 1 : 0);
         }
+    }
+
+    // ── CEO 14/12 18h15 muc 3 — cờ tự thử ẩn: Note/FreeText chưa lưu xoá + Ctrl+Z ──
+    // TorReader.exe --tr-selftest-note-delete <file.pdf> [trang]
+    // Mở tệp như người dùng, đặt 1 comment (TextComment, không hộp thoại) qua hàng đợi markup,
+    // chọn bằng onAnnotPick, GỬI PHÍM Delete và Ctrl+Z vào cửa sổ (đường shortcut thật, không
+    // gọi removeAnnot). In 1 dòng JSON rồi thoát. Chạy được với -platform offscreen.
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--tr-selftest-note-delete")) {
+        const QString file = QString::fromLocal8Bit(argv[2]);
+        const int page = argc >= 4 ? QString::fromLocal8Bit(argv[3]).toInt() : 0;
+        const bool wantSingle = argc >= 5 && QString::fromLocal8Bit(argv[4]) == QLatin1String("single");
+        MainWindow w;
+        w.resize(1400, 900);
+        w.move(QGuiApplication::platformName() == QLatin1String("offscreen") ? QPoint(0, 0) : QPoint(-32000, -32000));
+        w.show();
+        w.openFile(file, false);
+        auto waitFor = [](const std::function<bool()>& cond, int timeoutMs, qint64& ms) -> bool {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < timeoutMs) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                if (cond()) { ms = t.elapsed(); return true; }
+                QThread::msleep(2);
+            }
+            return false;
+        };
+        // Phím vào widget đang focus (hoặc cửa sổ); QApplication::notify tự thử shortcut trước.
+        auto sendKey = [&w](int key, Qt::KeyboardModifiers mods, const QString& text) {
+            QWidget* target = QApplication::focusWidget();
+            if (!target) target = &w;
+            QKeyEvent press(QEvent::KeyPress, key, mods, text);
+            QApplication::sendEvent(target, &press);
+            QKeyEvent release(QEvent::KeyRelease, key, mods, text);
+            QApplication::sendEvent(target, &release);
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        };
+        qint64 msBoot = 0, msAdd = 0, msDel = 0, msUndo = 0;
+        const bool loaded = waitFor([&] { return w.selftestAnnotCount(page) >= 0; }, 60000, msBoot);
+        if (!loaded) { std::printf("{\"ok\":false,\"loi\":\"tep chua mo\"}\n"); std::fflush(stdout); std::_Exit(3); }
+        if (wantSingle) w.selftestSetViewMode(false);
+        const int before = w.selftestAnnotCount(page);
+        const QPointF at(100, 100);
+        w.selftestAddComment(page, at);
+        const bool added = waitFor([&] { return w.selftestAnnotCount(page) == before + 1; }, 20000, msAdd);
+        const int afterAdd = w.selftestAnnotCount(page);
+        const QString uid = w.selftestAnnotUid(page, before);
+        w.selftestPick(page, at);
+        const int selIdx = w.selftestSelIdx();
+        sendKey(Qt::Key_Delete, Qt::NoModifier, QString());
+        const bool deleted = waitFor([&] { return w.selftestAnnotCount(page) == before; }, 20000, msDel);
+        const int afterDel = w.selftestAnnotCount(page);
+        sendKey(Qt::Key_Z, Qt::ControlModifier, QStringLiteral("z"));
+        const bool undone = waitFor([&] { return w.selftestAnnotCount(page) == before + 1; }, 20000, msUndo);
+        const int afterUndo = w.selftestAnnotCount(page);
+        const bool uidBack = !uid.isEmpty() && w.selftestAnnotUid(page, before) == uid;
+        // Muc 3 (sidebar): hang Comments + phim Delete di qua ThumbnailPanel that (ShortcutOverride roi KeyPress
+        // nhu Qt that) => commentDeleteRequested => deleteSelectedAnnot. Ctrl+Z hoi lai comment.
+        bool rcPopup = false;
+        int rcW = 0, rcH = 0;
+        bool rcDeleted = false, rcUndone = false, rcUid = false;   // chuot phai Delete tren hang Comments
+        bool sideRow = false, sideDeleted = false, sideUndone = false, sideUid = false;
+        qint64 msSide = 0;
+        if (auto* list = qobject_cast<QListWidget*>(w.selftestCommentsList())) {
+            waitFor([&] {
+                for (int r = 0; r < list->count(); ++r) {
+                    auto* it = list->item(r);
+                    if (it->data(Qt::UserRole).toInt() == page && it->data(Qt::UserRole + 1).toInt() == before) return true;
+                }
+                return false;
+            }, 20000, msSide);
+            for (int r = 0; r < list->count() && !sideRow; ++r) {
+                auto* it = list->item(r);
+                if (it->data(Qt::UserRole).toInt() == page && it->data(Qt::UserRole + 1).toInt() == before) {
+                    list->setCurrentRow(r);
+                    sideRow = true;
+                }
+            }
+            if (sideRow) {
+                w.selftestOpenComments();
+                waitFor([&] { return list->isVisible() && list->visualItemRect(list->currentItem()).height() > 0; }, 5000, msSide);
+                QKeyEvent ov(QEvent::ShortcutOverride, Qt::Key_Delete, Qt::NoModifier);
+                QApplication::sendEvent(list, &ov);
+                QKeyEvent kp(QEvent::KeyPress, Qt::Key_Delete, Qt::NoModifier);
+                QApplication::sendEvent(list, &kp);
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                sideDeleted = waitFor([&] { return w.selftestAnnotCount(page) == before; }, 20000, msSide);
+                sendKey(Qt::Key_Z, Qt::ControlModifier, QStringLiteral("z"));
+                sideUndone = waitFor([&] { return w.selftestAnnotCount(page) == before + 1; }, 20000, msSide);
+                sideUid = sideUndone && !uid.isEmpty() && w.selftestAnnotUid(page, before) == uid;
+                // Chuot phai Delete tren hang Comments: dung dung ham menu ma chuot that goi.
+                waitFor([&] { for (int r = 0; r < list->count(); ++r) { auto* it = list->item(r); if (it->data(Qt::UserRole).toInt() == page && it->data(Qt::UserRole + 1).toInt() == before) { list->setCurrentRow(r); return list->visualItemRect(it).height() > 0; } } return false; }, 5000, msSide);
+                const QRect rowRect = list->visualItemRect(list->currentItem());
+                rcW = rowRect.width(); rcH = rowRect.height();
+                // Cung ham ma chuot phai goi (buildCommentRowMenu), khong exec() de khoi chan vong su kien offscreen.
+                if (QMenu* menu = w.selftestBuildCommentRowMenu(list->row(list->currentItem()))) {
+                    rcPopup = true;
+                    for (QAction* a : menu->actions()) if (a->text() == QLatin1String("Delete")) { a->trigger(); break; }
+                    menu->deleteLater();
+                }
+                rcDeleted = waitFor([&] { return w.selftestAnnotCount(page) == before; }, 20000, msSide);
+                if (rcDeleted) {   // chi hoan tac khi da xoa that (khong de Ctrl+Z vo hieu lam lech trang thai luu)
+                    sendKey(Qt::Key_Z, Qt::ControlModifier, QStringLiteral("z"));
+                    rcUndone = waitFor([&] { return w.selftestAnnotCount(page) == before + 1; }, 20000, msSide);
+                }
+                rcUid = rcUndone && !uid.isEmpty() && w.selftestAnnotUid(page, before) == uid;
+            }
+        }
+        const bool sideOk = sideRow && sideDeleted && sideUndone && sideUid;   // chuot phai (rc*) chi chan doan, chua nam trong ok
+        // Luu (Save As cung ham) roi mo lai: comment da khoi phuc phai nam trong tep moi (khong ghi de goc).
+        const QString saved = QFileInfo(file).absolutePath() + QStringLiteral("/saved_") + (wantSingle ? QStringLiteral("single") : QStringLiteral("continuous")) + QStringLiteral(".pdf");
+        QFile::remove(saved);
+        w.selftestSaveAs(saved);
+        qint64 msSave = 0;
+        const bool savedOpen = waitFor([&] { return w.selftestFilePath() == saved; }, 60000, msSave)
+            && waitFor([&] { return w.selftestAnnotCount(page) == before + 1; }, 60000, msSave);
+        const bool uidSaved = savedOpen && !uid.isEmpty() && w.selftestAnnotUid(page, before) == uid;
+        const bool ok = added && selIdx == before && deleted && undone && uidBack && sideOk && uidSaved;
+        std::printf("{\"ok\":%s,\"truoc\":%d,\"sau_them\":%d,\"chon_dung\":%s,\"sau_xoa\":%d,\"ms_xoa\":%lld,"
+                    "\"sau_undo\":%d,\"ms_undo\":%lld,\"uid_khoi_phuc\":%s,\"sidebar_ok\":%s,\"diag\":\"row=%d del=%d undo=%d uid=%d kb=%d popup=%d rect=%dx%d\",\"luu_mo_lai_co_comment\":%s,\"continuous\":%s}\n",
+                    ok ? "true" : "false", before, afterAdd, selIdx == before ? "true" : "false",
+                    afterDel, static_cast<long long>(msDel), afterUndo, static_cast<long long>(msUndo),
+                    uidBack ? "true" : "false", sideOk ? "true" : "false", (int)sideRow, (int)rcDeleted, (int)rcUndone, (int)rcUid, (int)sideDeleted, (int)rcPopup, rcW, rcH, uidSaved ? "true" : "false", w.probeContinuousVisible() ? "true" : "false");
+        std::fflush(stdout);
+        std::_Exit(ok ? 0 : 1);
+    }
+
+    // ── O8 — cờ tự thử ẩn (owner 14/12, CEO 14/12 14h55) ─────────────────────
+    // TorReader.exe --tr-selftest-o8 <goc.pdf> <chen.pdf> <truoc_trang>
+    // Mở goc.pdf như người dùng, chèn chen.pdf qua ĐÚNG hàm menu dùng
+    // (MainWindow::insertPagesFromFileAt), chờ sidebar đủ ảnh nhỏ, in 1 dòng JSON
+    // {ve_lai, khoi_phuc_cache, ms_toi_du_anh, ui_khoa_max_ms} rồi thoát.
+    // Chạy được với -platform offscreen (không đo chuột); cửa sổ đặt ngoài màn hình.
+    if (argc >= 5 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--tr-selftest-o8")) {
+        const QString goc   = QString::fromLocal8Bit(argv[2]);
+        const QString chen  = QString::fromLocal8Bit(argv[3]);
+        const int     before = QString::fromLocal8Bit(argv[4]).toInt();
+        PdfDocument dGoc, dChen;
+        if (!dGoc.open(goc) || !dChen.open(chen)) {
+            std::printf("{\"loi\":\"khong mo duoc tep\"}\n");
+            std::fflush(stdout);
+            std::_Exit(2);
+        }
+        const int nGoc = dGoc.pageCount();
+        const int nChen = dChen.pageCount();
+        // Đo "UI bị khoá": lớn nhất giữa hai lần xử lý sự kiện liên tiếp (waitStable),
+        // và thời gian của chính lời gọi chèn (lời gọi đồng bộ chặn luồng UI).
+        // Sidebar vẽ ảnh nhỏ theo dải ô đang nhìn + vùng đệm ⇒ "đủ ảnh" = số ô có ảnh
+        // đứng yên ≥ quietMs và số ô sidebar đúng kỳ vọng.
+        ThumbnailPanel* th = nullptr;   // gán sau khi dựng MainWindow (lambda bên dưới đọc qua con trỏ này)
+        QListWidget* lw = nullptr;      // danh sách ô sidebar (tìm khi đã có đủ ô)
+        // Mọi ô NẰM TRONG vùng nhìn đã có ảnh nhỏ (sidebar chỉ giữ ảnh dải nhìn + vùng đệm).
+        auto bandReady = [&]() -> bool {
+            if (!th) return false;
+            if (!lw) {
+                for (QListWidget* c : th->findChildren<QListWidget*>())
+                    if (c->count() > 0 && c->count() == th->debugItemCount()) { lw = c; break; }
+            }
+            if (!lw) return false;
+            int vis = 0;
+            const QRect vp = lw->viewport()->rect();
+            for (int i = 0; i < lw->count(); ++i) {
+                QListWidgetItem* it = lw->item(i);
+                if (!it || !lw->visualItemRect(it).intersects(vp)) continue;
+                ++vis;
+                if (it->icon().isNull()) return false;
+            }
+            return vis > 0;
+        };
+        auto waitStable = [&](int expectItems, int quietMs, int timeoutMs, qint64& maxGap) -> bool {
+            QElapsedTimer t; t.start();
+            int lastIcons = -1; qint64 stableSince = 0;
+            qint64 last = t.elapsed();
+            while (t.elapsed() < timeoutMs) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                const qint64 now = t.elapsed();
+                maxGap = qMax(maxGap, now - last);
+                last = now;
+                const int icons = th ? th->debugIconCount() : -1;
+                const int items = th ? th->debugItemCount() : -1;
+                if (icons != lastIcons) { lastIcons = icons; stableSince = now; }
+                if (items == expectItems && bandReady() && now - stableSince >= quietMs) return true;
+                QThread::msleep(2);
+            }
+            return false;
+        };
+        MainWindow w;
+        w.resize(1400, 900);
+        w.move(QGuiApplication::platformName() == QLatin1String("offscreen") ? QPoint(0, 0) : QPoint(-32000, -32000));
+        w.show();
+        w.openFile(goc, false);
+        // Đường người dùng: menu "Insert Pages from File" gọi pageInsertFromFile; ở đây hộp
+        // thoại được thay bằng seam trả về tệp chen, phần còn lại (thân hàm) chạy y hệt menu.
+        w.setInsertPagesPickerForTest([chen] { return chen; });
+        qint64 gapBoot = 0;
+        th = w.findChild<ThumbnailPanel*>();
+        const bool loaded = th && waitStable(nGoc, 1000, 120000, gapBoot);
+        if (!loaded) {
+            std::printf("{\"loi\":\"sidebar goc khong on dinh\",\"items\":%d,\"icons\":%d}\n",
+                        th ? th->debugItemCount() : -1, th ? th->debugIconCount() : -1);
+            std::fflush(stdout);
+            std::_Exit(3);
+        }
+        // Người dùng cuộn sidebar qua cả tệp ⇒ mọi trang có ảnh nhỏ; rồi cuộn tới điểm chèn.
+        if (lw) {
+            QScrollBar* sb = lw->verticalScrollBar();
+            for (int k = 0; k <= nGoc; k += 10) {
+                sb->setValue(static_cast<int>(static_cast<double>(sb->maximum()) * k / nGoc));
+                qint64 g = 0;
+                waitStable(nGoc, 300, 20000, g);
+            }
+            sb->setValue(static_cast<int>(static_cast<double>(sb->maximum()) * qBound(0, before, nGoc - 1) / nGoc));
+        }
+        qint64 gapCuon = 0;
+        waitStable(nGoc, 1000, 120000, gapCuon);
+        const int iconsTruoc = th->debugIconCount();
+        th->debugResetCounters();   // từ đây đếm riêng lượt vẽ do việc chèn gây ra
+        th->debugResetCounters();
+        qint64 gapIns = 0;
+        QElapsedTimer tIns; tIns.start();
+        w.pageInsertFromFile(before);
+        const qint64 callMs = tIns.elapsed();
+        // Mốc sẵn sàng = lúc mọi ô trong dải nhìn đã có ảnh (lần đầu); sau đó pump thêm 1 s
+        // để đếm đủ mọi lượt vẽ còn sót.
+        qint64 tReady = -1;
+        {
+            QElapsedTimer t2; t2.start();
+            qint64 last = tIns.elapsed();
+            while (t2.elapsed() < 120000) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                const qint64 now = tIns.elapsed();
+                gapIns = qMax(gapIns, now - last);
+                last = now;
+                if (th->debugItemCount() == nGoc + nChen && bandReady()) { tReady = now; break; }
+                QThread::msleep(2);
+            }
+        }
+        const bool done = tReady >= 0;
+        waitStable(nGoc + nChen, 1000, 1000, gapIns);   // pump yên 1 s, chỉ để đếm lượt vẽ còn lại
+        const qint64 msDuAnh = tReady;
+        const qint64 uiKhoa = qMax(callMs, gapIns);
+        std::printf("{\"ve_lai\":%d,\"khoi_phuc_cache\":%d,\"ms_toi_du_anh\":%lld,\"ui_khoa_max_ms\":%lld,"
+                    "\"anh_truoc\":%d,\"trang_goc\":%d,\"trang_chen\":%d,\"sau_chen\":%d,\"anh_sau\":%d,\"xong\":%s}\n",
+                    th->debugAcceptedCount(), th->debugCacheRestoredCount(),
+                    static_cast<long long>(done ? msDuAnh : -1), static_cast<long long>(uiKhoa),
+                    iconsTruoc, nGoc, nChen, th->debugItemCount(), th->debugIconCount(),
+                    done ? "true" : "false");
+        std::fflush(stdout);
+        // Chỉ dùng cho cờ tự thử: thoát ngay, tránh đường huỷ MainWindow (xem trThoatNhanh).
+        std::_Exit(done ? 0 : 4);
     }
 
     // ── TR-A1 — hidden acceptance probes ───────────────────────────────────

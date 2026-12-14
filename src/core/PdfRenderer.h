@@ -301,6 +301,25 @@ void cancelPending();
     int probeContinuousRunning() const { return m_continuousRunning.load(); }
     void invalidatePage(int pageIndex);
     void setPageContent(int pageIndex,QByteArray pdf);
+    // E6 step 2a (lazy bytes): the UI registers a builder that serializes a page's edited bytes. It runs on a
+    // worker thread (never the UI thread); the result is applied with setPageContent on the UI thread.
+    using PageContentBuilder = std::function<QByteArray(int pageIndex)>;
+    void setPageContentBuilder(PageContentBuilder builder);
+    // E6 step 2h: asynchronous builder. It may finish on any thread and calls done(bytes) exactly once;
+    // an empty result means the build failed. Completion is marshalled back to this renderer's thread.
+    using AsyncPageContentBuilder = std::function<void(int pageIndex, std::function<void(QByteArray)> done)>;
+    void setPageContentBuilderAsync(AsyncPageContentBuilder builder) { m_pageContentBuilder = std::move(builder); }
+    // Returns false when no builder is registered. Coalesces: a second request while one is running is ignored.
+    bool requestPageContentBuild(int pageIndex);
+    bool pageContentBuildRunning(int pageIndex) const { return m_contentBuildRunning.contains(pageIndex); }
+    // Stale page: defers a display request (replayed after the bytes are applied). Returns true when deferred.
+    bool deferStaleRequest(int pageIndex, std::function<void()> replay);
+    // E6 contract (YEU_CAU_E6): page content changed WITHOUT bytes (live PDFium patch). Must keep the
+    // in-memory page image alive. Stub: still the byte path until the live-patch step is implemented.
+    // Keeps the live page image (no invalidate, no byte drop). The page is stale until a byte set arrives.
+    void markPageContentLive(int pageIndex);
+    bool pageContentStale(int pageIndex) const { return m_contentStale.contains(pageIndex); }
+    bool hasCachedPage(int pageIndex) const { return m_cache.contains(pageIndex); }
     std::shared_ptr<RenderPageContent> pageContent(int pageIndex) const { return m_pageContents.value(pageIndex); }
     QList<int> editedPages() const { return m_pageContents.keys(); }
     // DE 22h45 item 1 (contract step 1): every setPageContent bumps the page's content revision.
@@ -451,6 +470,8 @@ signals:
     void regionReady(int pageIndex, double scale, QRect regionPx, QImage img);
     // DB-ZOOMNET: luot ve vung bi huy/loi (anh rong). Rieng cho ContinuousView xin lai ngay — KHONG di qua regionReady (Single view khong nhan anh rong).
     void regionFailed(int pageIndex, double scale, QRect regionPx);
+    // E6 step 5: lazy page bytes were applied to a stale page (the window refreshes its sharp image for it).
+    void pageContentApplied(int pageIndex);
     void tileReady(int page, double scale, int col, int row, QImage img);
     void objectCountReady(int pageIndex, int count);
 
@@ -511,6 +532,11 @@ private:
     QSet<int> m_contentChangedPages; // Never read/write original-file disk pixels after an edit.
     QHash<int,quint64> m_contentRevisions; // UI thread only.
     QSet<int> m_contentPending;
+    AsyncPageContentBuilder m_pageContentBuilder;   // UI thread only (set/read); the builder may complete on any thread.
+    QSet<int> m_contentBuildRunning;           // UI thread only.
+    QSet<int> m_contentStale;                  // UI thread only: edited without bytes yet.
+    QHash<int,std::function<void()>> m_staleReplay; // UI thread only: last deferred request per page.
+    QHash<int,int> m_contentBuildTries;             // UI thread only: refused-build retries per page (E6 2o).
     QSet<int> m_contentRenderPages;
     QHash<int, QImage>          m_cache;             // key = pageIndex
     QHash<qint64, qint64>       m_pendingRequests;  // compositeKey(pageIndex,fullQuality) → timestamp (ms)

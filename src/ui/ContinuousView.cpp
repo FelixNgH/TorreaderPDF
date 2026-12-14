@@ -2885,6 +2885,25 @@ void ContinuousView::datLaiLenhVeTrang(int page) {
     requestContinuousRender(page, m_zoom);
 }
 
+bool ContinuousView::applyDirtyPatch(int page, double scale, const QRect& regionPx, const QImage& img)
+{
+    if (img.isNull() || page != m_sharpPage || m_sharpPixmap.isNull()) return false;
+    // Vung ban ve theo luoi pixel that cua trang (pageW/ptW), anh net theo m_zoom: hai luoi lech
+    // <0,1 % (≈<1 px o mep trang). Chap nhan trong 0,1 %; lech lon hon thi duong cu.
+    const double tol = 1e-3 * qMax(m_zoom, 1e-9);
+    if (qAbs(scale - m_sharpScale) > tol || qAbs(scale - m_zoom) > tol) return false;
+    QImage sharp = m_sharpPixmap.toImage();
+    if (!tr::ui::pasteSharpPatch(sharp, m_sharpRegion, img, regionPx)) return false;
+    m_sharpPixmap = QPixmap::fromImage(sharp);
+    // Yeu cau render cu cua trang (co the mang noi dung truoc khi sua) bi bo, nhu patchPageBounds.
+    ++m_contStoreGen[page];
+    m_continuousRequested.remove(page);
+    m_pendingRenderScale.remove(page);
+    qDebug().noquote() << "[patch] cont dirty pasted page=" << page << "region=" << regionPx;
+    viewport()->update();
+    return true;
+}
+
 bool ContinuousView::patchPageBounds(int page, const QVector<QRectF>& boundsPt)
 {
     // BETA-95: chi vá khi trang dang co anh net cung zoom. Khong co thi tra false (goi invalidatePage).
