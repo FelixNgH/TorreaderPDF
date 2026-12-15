@@ -831,7 +831,7 @@ if(BUILD_TESTS)
             target_compile_definitions(TestEditCursor PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
         endif()
         add_dependencies(TestEditCursor tr_edit_module)
-        foreach(cursor_case shapeFor defaultPan markupHover editToggle panRelease cancelDrawing)
+        foreach(cursor_case shapeFor defaultPan markupHover editToggle panRelease cancelDrawing markupToolStaysAfterStroke continuousZoomAfterLazyRestyleShowsNewColour pinnedHolderPageSurvivesRenderCycle continuousViewZoomAfterLazyRestyleShowsRed)
             add_test(NAME tr_edit_cursor_${cursor_case} COMMAND ${CMAKE_COMMAND}
                 "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditCursor>"
                 "-DTEST_CASE=${cursor_case}"
@@ -1363,6 +1363,13 @@ if(BUILD_TESTS)
                     --scratch-root "${CMAKE_BINARY_DIR}/edit-save-workflow")
                 set_tests_properties(tr_edit_save_app PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE
                     ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+                    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;PATH=path_list_prepend:${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/bin")
+                # E6 step 4 (DE 15/12): Save As sau doi mau 2.000 net tren tep that, mo lai dung. Bo qua (77) khi thieu TR_EDIT_E6_H.
+                add_test(NAME tr_edit_e6_save_reopen COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/edit/RunE6SaveReopen.py"
+                    --app "$<TARGET_FILE:TorReader>"
+                    --scratch-root "${CMAKE_BINARY_DIR}/edit-e6-save-reopen")
+                set_tests_properties(tr_edit_e6_save_reopen PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE SKIP_RETURN_CODE 77
                     ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;PATH=path_list_prepend:${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/bin")
             endif()
             set(TR_EDIT_EXPECTED_VERSION "TorReader PDF ${PROJECT_VERSION}")

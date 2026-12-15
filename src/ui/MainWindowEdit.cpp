@@ -7,10 +7,12 @@
 #include "edit/EditLicenseUi.h"
 #include "edit/EditModuleHost.h"
 #include "core/EditPhaseAudit.h"
+#include "core/PageCache.h"
 #include "ui/SharpDirtyRegion.h"
 #include <QFileInfo>
 #include <QLibrary>
 #include <QDateTime>
+#include <QTimer>
 #include <QDebug>
 #include <QFile>
 #include <QAction>
@@ -101,7 +103,16 @@ void MainWindow::setupContentEditing() {
             state.displayToWidget=QTransform(zoom,0,0,zoom,origin.x(),origin.y());
             state.toolCompatible=tab->view->tool()==PdfGpuView::ViewTool::Pan;
         }
-        if(property("contentEditActive").toBool())preparePage(tab,state.page);
+        if(property("contentEditActive").toBool()){
+            // E6 (DE 15/12 07h40, muc 1): trang dang sua duoc pin de LRU khong duoi trang holder giua phien sua
+            // (kMaxPinned=3: chuyen trang xa se bo pin trang sua). Pin lai chi chuyen trang len MRU.
+            if(state.page>=0 && tab->doc->pageCount()>state.page)PageCache::pin(tab->doc->raw(),state.page);
+            // E6 (DE 15/12 16h15): trang lân cận cũng ghim, để luồng thumbnail không nạp lại
+            // (FPDF_LoadPage 191 ms giữ s_pdfiumMutex) ngay trong lần sửa thuộc tính.
+            if(state.page-1>=0)PageCache::pin(tab->doc->raw(),state.page-1);
+            if(state.page+1<tab->doc->pageCount())PageCache::pin(tab->doc->raw(),state.page+1);
+            preparePage(tab,state.page);
+        }
         return state;
     };
     bindings.pageAt=[this](const QPoint& point) {
@@ -134,7 +145,34 @@ void MainWindow::setupContentEditing() {
         if(m_continuousView) {m_continuousView->clearSelectionRects();m_continuousView->clearSelectedAnnot();}
         if(auto* tab=currentTab())preparePage(tab,m_fastMode && m_continuousView && m_continuousView->isVisible()?m_continuousView->currentPage():tab->currentPage);
     };
-    bindings.contentChanged=[this,preparePage](const SelectionViewState& source,const QHash<int,QByteArray>& pages,bool discard,const QVector<QRectF>& removedBoundsPt,const EditDirtyPatch& dirty){
+    // DE 15/12 18h10 (muc 2-3): sau khi dan dirty patch, KHONG yeu cau render ca trang ngay va KHONG
+    // dat bytes/vector tren luong UI moi lan sua. Gom vao mot lan hen 600 ms (debounce, khoi dong lai moi lan sua).
+    struct DeferredPage{bool bytes=false;QByteArray data;};
+    auto deferredPages=std::make_shared<QMap<QPair<quint64,int>,DeferredPage>>();
+    auto deferredTimer=new QTimer(this);
+    deferredTimer->setSingleShot(true);
+    deferredTimer->setInterval(600);
+    connect(deferredTimer,&QTimer::timeout,this,[this,deferredPages]{
+        const auto items=*deferredPages;
+        deferredPages->clear();
+        for(auto it=items.cbegin();it!=items.cend();++it){
+            const quint64 serial=it.key().first;const int page=it.key().second;
+            DocTab* tab=nullptr;for(auto* candidate:m_openDocs)if(candidate && candidate->serial==serial){tab=candidate;break;}
+            if(!tab || !tab->renderer || !tab->doc)continue;
+            if(it->bytes){
+                tab->renderer->setPageContent(page,it->data);
+                tab->renderer->acknowledgeContentBytes(page,tab->renderer->contentRevision(page));
+                tab->vecLayers.remove(page);tab->forceRasterPages.insert(page);tab->torvecDirty.insert(page);
+                tab->vecGen->fetch_add(1);
+                if(tab->view && tab->view->currentPage()==page)tab->view->setVectorLayer({});
+            }
+            if(tab==currentTab() && m_fastMode && m_continuousView && m_continuousView->isVisible()){
+                m_continuousView->datLaiLenhVeTrang(page);m_continuousView->viewport()->update();
+            }else if(tab==currentTab() && tab->view && tab->view->currentPage()==page)
+                tab->renderer->requestPage(page,tab->view->zoom()*tab->view->devicePixelRatioF());
+        }
+    });
+    bindings.contentChanged=[this,preparePage,deferredPages,deferredTimer](const SelectionViewState& source,const QHash<int,QByteArray>& pages,bool discard,const QVector<QRectF>& removedBoundsPt,const EditDirtyPatch& dirty){
         tr::editphase::Scope contentPhase("window-content-changed",source.documentId,source.revision,source.page,0);
         DocTab* tab=nullptr;for(auto* candidate:m_openDocs)if(candidate && candidate->serial==source.documentId){tab=candidate;break;}
         if(!tab || !tab->renderer || !tab->doc || tab->doc->filePath()!=source.path)return;
@@ -167,22 +205,31 @@ void MainWindow::setupContentEditing() {
                 && m_continuousView && m_continuousView->isVisible() && tab==currentTab()
                 && m_continuousView->document()==tab->doc.get();
             preparePage(tab,page,!continuousPatch,dirtyApplied);
+            // DE 15/12 18h10 (muc 3): khi dan dirty patch, bytes + vector cua trang dời vao lan hen (deferredTimer).
+            const bool deferBytes=dirtyApplied && !liveOnly;
+            if(!deferBytes){
+                auto pendingIt=deferredPages->find({source.documentId,page});
+                if(pendingIt!=deferredPages->end())pendingIt->bytes=false;   // bytes moi nhat da ap ngay ben duoi
+            }
             if(liveOnly){
                 tab->renderer->markPageContentLive(page);
-            }else{
+            }else if(!deferBytes){
                 tab->renderer->setPageContent(page,discard?QByteArray():pages.value(page));
                 // DE renderer-bytes contract step 2: bytes applied synchronously here, so acknowledge the
                 // revision just set. An async byte job will acknowledge the revision it was built for.
                 tab->renderer->acknowledgeContentBytes(page,tab->renderer->contentRevision(page));
             }
-            tab->vecLayers.remove(page);tab->forceRasterPages.insert(page);tab->torvecDirty.insert(page);
-            tab->vecGen->fetch_add(1);
+            if(!deferBytes){
+                tab->vecLayers.remove(page);tab->forceRasterPages.insert(page);tab->torvecDirty.insert(page);
+                tab->vecGen->fetch_add(1);
+            }
             if(tab->view && tab->view->currentPage()==page){
-                tab->view->setVectorLayer({});
+                if(!deferBytes)tab->view->setVectorLayer({});
                 // BETA-90: nhanh patch KHONG goi invalidateTiles(): tile khong duoc ve, nhung
                 // scheduleTiles() se yeu cau render ca khung nhin va setRegion thay ca anh net.
                 if(patch.isNull()){tab->view->invalidateSharp();tab->view->invalidateTiles();}
                 else if(dirtyApplied){
+                    tr::editphase::Scope applyPhase("view-apply-sharp-patch",source.documentId,source.revision,source.page,0);
                     tab->view->applySharpPatch(page,tab->view->zoom(),patch,dirty.image);
                 }
                 else{
@@ -195,8 +242,8 @@ void MainWindow::setupContentEditing() {
             // can show the pixels from before an edit/Undo in Single mode.
             // BETA-95: Delete o Continuous (mac dinh) dang xem: giu anh net + anh trang, chi ve lai
             // bbox vua xoa roi dan vao anh net. Khong vuot duoc (khong co anh net) thi moi ha xuong.
+            bool contPatched=false;
             if(m_continuousView && m_continuousView->document()==tab->doc.get()) {
-                bool contPatched=false;
                 // BETA-128 (DE muc 1): uu tien dan vung ban da ve san tu trang song (khong byte, khong parse lai).
                 if(!discard && dirty.page==page && !dirty.image.isNull() && m_continuousView->isVisible())
                     contPatched=m_continuousView->applyDirtyPatch(page,dirty.zoom,dirty.px,dirty.image);
@@ -204,7 +251,14 @@ void MainWindow::setupContentEditing() {
                     contPatched=m_continuousView->patchPageBounds(page,removedBoundsPt);
                 if(!contPatched)m_continuousView->invalidatePage(page);
             }
-            if(tab==currentTab() && m_fastMode && m_continuousView && m_continuousView->isVisible()){
+            // DE 15/12 18h10 (muc 2): da dan patch ⇒ khong render ca trang ngay; hen 1 lan render net lai (debounce).
+            if(dirtyApplied || contPatched){
+                auto& entry=(*deferredPages)[{source.documentId,page}];
+                if(deferBytes){entry.bytes=true;entry.data=pages.value(page);}
+                deferredTimer->start();
+                continue;
+            }
+            if(tab==currentTab() && m_fastMode && m_continuousView && m_continuousView->isVisible()) {
                 m_continuousView->datLaiLenhVeTrang(page);m_continuousView->viewport()->update();
             }else if(tab==currentTab() && tab->view && tab->view->currentPage()==page)
                 tab->renderer->requestPage(page,tab->view->zoom()*tab->view->devicePixelRatioF());

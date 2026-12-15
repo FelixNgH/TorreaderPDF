@@ -1119,6 +1119,105 @@ static int trMainImpl(int argc, char* argv[]) {
         std::_Exit(ok ? 0 : 1);
     }
 
+    // ── DE 15/12 09h25 — cờ tự thử ẩn: cong cu Line giu nguyen sau moi net, Esc ve Pan ─────
+    // TorReader.exe --tr-selftest-line2 <file.pdf> <single|continuous>
+    // Mo tep nhu nguoi dung, bat cong cu Line bang nut sidebar, keo 2 net bang chuot GUI (postEvent/sendEvent
+    // vao viewport), roi Esc. In 1 dong JSON. Khong SendInput, khong activate cua so (offscreen).
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--tr-selftest-line2")) {
+        const QString file = QString::fromLocal8Bit(argv[2]);
+        const bool wantSingle = argc >= 4 && QString::fromLocal8Bit(argv[3]) == QLatin1String("single");
+        MainWindow w;
+        w.resize(1400, 900);
+        w.move(QGuiApplication::platformName() == QLatin1String("offscreen") ? QPoint(0, 0) : QPoint(-32000, -32000));
+        w.show();
+        w.openFile(file, false);
+        auto waitFor = [](const std::function<bool()>& cond, int timeoutMs, qint64& ms) -> bool {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < timeoutMs) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                if (cond()) { ms = t.elapsed(); return true; }
+                QThread::msleep(2);
+            }
+            return false;
+        };
+        qint64 msBoot = 0, msA = 0;
+        // Doi che do truoc (doi che do co the dung lai tab/annotation), roi moi cho tep, annotation va trang.
+        if (!wantSingle) w.selftestSetViewMode(true); else w.selftestSetViewMode(false);
+        if (!waitFor([&] { return w.selftestAnnotCount(0) >= 0; }, 60000, msBoot)) {
+            std::printf("{\"ok\":false,\"loi\":\"tep chua mo\"}\n"); std::fflush(stdout); std::_Exit(3);
+        }
+        QWidget* vp = w.selftestViewport();
+        if (!vp) { std::printf("{\"ok\":false,\"loi\":\"khong co viewport\"}\n"); std::fflush(stdout); std::_Exit(3); }
+        // Trang phai co noi dung truoc khi nhan net (PdfGpuView/ContinuousView bo qua net khi chua co anh).
+        // Truoc day cau hinh nay khong cho: net 1 bi bo, net 2 thanh net dau (xem YEU_CAU_LINE_STICKY).
+        qint64 msPage = 0;
+        const bool pageReady = waitFor([&] { return w.selftestPageReady(0); }, 60000, msPage);
+        if (!pageReady) { std::printf("{\"ok\":false,\"loi\":\"trang chua san sang\"}\n"); std::fflush(stdout); std::_Exit(3); }
+        // Bam nut Line tren sidebar (id 2), dung duong that cua app.
+        w.selftestSetTool(2);
+        const int toolAfterPick = w.selftestToolId();
+        const int sideAfterPick = w.selftestSidebarToolId();
+        auto stroke = [&](QPoint a, QPoint b) {
+            QMouseEvent press(QEvent::MouseButtonPress, QPointF(a), QPointF(vp->mapToGlobal(a)),
+                              Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(vp, &press);
+            QMouseEvent move(QEvent::MouseMove, QPointF(b), QPointF(vp->mapToGlobal(b)),
+                             Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(vp, &move);
+            QMouseEvent release(QEvent::MouseButtonRelease, QPointF(b), QPointF(vp->mapToGlobal(b)),
+                                Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(vp, &release);
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        };
+        // Mốc đếm phải đọc khi annotation đã sẵn sàng (không -1); chờ lại sau khi trang/công cụ đã ổn định.
+        if (!waitFor([&] { return w.selftestAnnotCount(0) >= 0; }, 60000, msBoot)) {
+            std::printf("{\"ok\":false,\"loi\":\"annotation trang 0 chua san sang\"}\n"); std::fflush(stdout); std::_Exit(3);
+        }
+        const int before = w.selftestAnnotCount(0);
+        stroke(QPoint(200, 150), QPoint(260, 170));
+        const bool added1 = waitFor([&] { return w.selftestAnnotCount(0) == before + 1; }, 20000, msA);
+        const int tool1 = w.selftestToolId();
+        const int side1 = w.selftestSidebarToolId();
+        // Continuous: ngay sau net 1 trang co the chua san sang nhan net (anh bi lam moi). Ghi trang thai, cho san sang, roi net 2.
+        const bool readyAfter1 = w.selftestPageReady(0);
+        const int page1 = w.selftestPageAt(QPoint(240, 230));
+        qint64 msReady = 0;
+        waitFor([&] { return w.selftestPageReady(0); }, 20000, msReady);
+        stroke(QPoint(240, 230), QPoint(300, 250));
+        const bool added2 = waitFor([&] { return w.selftestAnnotCount(0) == before + 2; }, 20000, msA);
+        const int tool2 = w.selftestToolId();
+        const int side2 = w.selftestSidebarToolId();
+        const int count = w.selftestAnnotCount(0);
+        // Chan doan: neu net 2 khong vao, thu net 3 o cho xa (420,420)->(480,440) de tach loi vi tri khoi loi cu che.
+        bool added3 = false;
+        if (!added2) {
+            stroke(QPoint(420, 420), QPoint(480, 440));
+            added3 = waitFor([&] { return w.selftestAnnotCount(0) == before + 2; }, 8000, msA);
+        }
+        const int count3 = w.selftestAnnotCount(0);
+        // Esc: duong that cua phim tat Esc (escAction, ApplicationShortcut) gui vao cua so.
+        QWidget* target = QApplication::focusWidget();
+        if (!target) target = &w;
+        QKeyEvent escPress(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+        QApplication::sendEvent(target, &escPress);
+        QKeyEvent escRelease(QEvent::KeyRelease, Qt::Key_Escape, Qt::NoModifier);
+        QApplication::sendEvent(target, &escRelease);
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        const int toolEsc = w.selftestToolId();
+        const int sideEsc = w.selftestSidebarToolId();
+        const bool ok = toolAfterPick == 2 && sideAfterPick == 2 && added1 && added2 && count == before + 2
+                        && tool1 == 2 && side1 == 2 && tool2 == 2 && side2 == 2 && toolEsc == 0 && sideEsc == 0;
+        std::printf("{\"ok\":%s,\"mode\":\"%s\",\"truoc\":%d,\"sau_net2\":%d,\"tool_sau_chon\":%d,\"tool_sau_net1\":%d,"
+                    "\"nut_sau_net1\":%d,\"tool_sau_net2\":%d,\"nut_sau_net2\":%d,\"tool_sau_esc\":%d,\"nut_sau_esc\":%d,"
+                    "\"san_sang_sau_net1\":%s,\"ms_cho_san_sang\":%lld,\"trang_diem_net2\":%d,\"net3_xa_vao\":%s,\"sau_net3\":%d}\n",
+                    ok ? "true" : "false", wantSingle ? "single" : "continuous", before, count,
+                    toolAfterPick, tool1, side1, tool2, side2, toolEsc, sideEsc,
+                    readyAfter1 ? "true" : "false", static_cast<long long>(msReady), page1,
+                    added3 ? "true" : "false", count3);
+        std::fflush(stdout);
+        std::_Exit(ok ? 0 : 1);
+    }
+
     // ── O8 — cờ tự thử ẩn (owner 14/12, CEO 14/12 14h55) ─────────────────────
     // TorReader.exe --tr-selftest-o8 <goc.pdf> <chen.pdf> <truoc_trang>
     // Mở goc.pdf như người dùng, chèn chen.pdf qua ĐÚNG hàm menu dùng

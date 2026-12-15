@@ -2360,6 +2360,14 @@ void PdfRenderer::requestPage(int pageIndex, double scale) {
         connect(ptask, &ProgressiveRenderTask::finished, this,
                 [this, pageIndex, fullQuality, gen, content](int idx, QImage img) {
             if(gen!=m_fullRenderGen->loadRelaxed() || pageContent(pageIndex)!=content)return;
+            // E6 zoom fix: a render that started before a live edit shows the pre-edit page (pageContent is still
+            // null, so the pointer check above cannot see the edit). Drop it and rebuild through the deferred path.
+            if(fullQuality && m_pageContentBuilder && m_contentStale.contains(idx)){
+                m_pendingRequests.remove(pendingCacheKey(idx, fullQuality));
+                m_fullRenderRunning = false;
+                requestPage(idx, m_fullRenderScale);
+                return;
+            }
             qint64 finishedKey = pendingCacheKey(idx, fullQuality);
             m_pendingRequests.remove(finishedKey);
             if (fullQuality) {
@@ -2749,6 +2757,8 @@ void PdfRenderer::requestPageForContinuous(int pageIndex, double scale, int prio
     std::shared_ptr<QAtomicInt> pageGen = std::make_shared<QAtomicInt>(0);
     m_contPageGen[pageIndex] = pageGen;
     const int gen = pageGen->loadRelaxed();
+    // Revision noi dung luc yeu cau: ket qua ve tu noi dung cu KHONG duoc giu/ghi (E6 zoom, cung loi stale).
+    const quint64 contentRev = contentRevision(pageIndex);
     bool renderAnnots = m_pageAnnotRender.value(pageIndex, true);
     bool hideOwn = renderAnnots && pageAnnotOverlayOf(pageIndex);
     RenderRequest req{pageIndex, renderedScale, renderAnnots, true, gen, hideOwn, m_continuousUseZoomScale};
@@ -2819,11 +2829,16 @@ void PdfRenderer::requestPageForContinuous(int pageIndex, double scale, int prio
     }, Qt::QueuedConnection);
 
     connect(ptask, &ProgressiveRenderTask::finished, this,
-            [this, pageIndex, renderedScale, gen, pageGen, scale, renderAnnots, hideOwn, content, callbackContext](int idx, QImage img) {
+            [this, pageIndex, renderedScale, gen, pageGen, scale, renderAnnots, hideOwn, content, contentRev, callbackContext](int idx, QImage img) {
         trstartup::dispatch::Scope timing("renderer-cont-finished", callbackContext);
         if(pageContent(pageIndex)!=content)return;
         if (m_contPageGen.value(pageIndex) == pageGen)
             m_contPageGen.remove(pageIndex);
+        if (contentRevision(pageIndex) != contentRev) {
+            // Trang da sua noi dung sau khi yeu cau: anh nay (ca nhanh genStale) la pixel cu, bo luon.
+            qDebug() << "[perf] cont drop page=" << idx << "reason=contentRevision";
+            return;
+        }
         if (img.isNull()) {
             // 🔴 SUA 2026-08-31 — GOC CUA "trang quai vat chi hien mot it net, mat khung ten".
             // Anh RONG o day = luot render bi CAT GIUA CHUNG. Cac lat ve dan (pagePartial) DA

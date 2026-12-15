@@ -1822,6 +1822,18 @@ void PdfGpuView::mousePressEvent(QMouseEvent* e) {
         update();
         return;
     }
+    // Luat Bluebeam (15/12): khi cong cu VE dang bat, press trai LUON mo net moi,
+    // khong di qua link/hit-test/chon/keo markup co san.
+    if (e->button() == Qt::LeftButton && hasPageContent()
+        && (m_tool == ViewTool::Line || m_tool == ViewTool::Arrow ||
+            m_tool == ViewTool::Rectangle || m_tool == ViewTool::Ellipse ||
+            m_tool == ViewTool::Cloud || m_tool == ViewTool::FreeText ||
+            m_tool == ViewTool::Highlight)) {
+        m_drawingShape = true;
+        m_shapeStart = e->position();
+        m_shapeEnd = e->position();
+        return;
+    }
     // Link: chi khi tool la Pan hoac Select, khong bat Ctrl. Bam vao link thi
     // di theo link truoc khi bat dau pan/chon chu (SPEC_PDF_LINKS muc 3).
     if ((m_tool == ViewTool::Pan || m_tool == ViewTool::SelectText)
@@ -1847,15 +1859,6 @@ void PdfGpuView::mousePressEvent(QMouseEvent* e) {
     if (e->button() == Qt::LeftButton && hasPageContent()) {
         if (m_tool == ViewTool::PlaceNote) {
             emit noteRequested(m_pageIndex, widgetToPdf(e->position()));
-            return;
-        }
-        if (m_tool == ViewTool::Line || m_tool == ViewTool::Arrow ||
-            m_tool == ViewTool::Rectangle || m_tool == ViewTool::Ellipse ||
-            m_tool == ViewTool::Cloud || m_tool == ViewTool::FreeText ||
-            m_tool == ViewTool::Highlight) {
-            m_drawingShape = true;
-            m_shapeStart = e->position();
-            m_shapeEnd = e->position();
             return;
         }
         if (m_tool == ViewTool::Freehand) {

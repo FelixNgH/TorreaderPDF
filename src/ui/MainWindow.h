@@ -709,6 +709,13 @@ public:
     bool    selftestPick(int page, QPointF pdfPoint);         // onAnnotPick (duong chon that)
     int     selftestSelIdx() const { return m_selIdx; }
     void    selftestSetViewMode(bool fastMode) { setViewMode(fastMode); }   // true=Continuous, false=Single
+    // DE 15/12 09h25: seam cho co tu thu --tr-selftest-line2 (cong cu ve giu nguyen, Esc, nut Line).
+    QWidget* selftestViewport();                     // viewport dang hien (Continuous neu m_fastMode, nguoc lai Single)
+    int      selftestToolId() const;                 // ViewTool dang dat tren view hien thi
+    int      selftestSidebarToolId() const;          // id nut sidebar dang sang (2 = Line, -1 = khong co)
+    void     selftestSetTool(int sidebarId);         // dat cong cu bang duong that (nhu bam nut sidebar)
+    bool     selftestPageReady(int page) const;      // trang san sang nhan net (Continuous: co noi dung)
+    int      selftestPageAt(const QPoint& p) const;  // trang nhan diem chuot (-1: khong trung trang)
     void pageInsertFromFile(int insertBefore);   // cung ham menu "Insert Pages from File" goi
 private:
     std::function<QString()> m_insertPickerForTest;

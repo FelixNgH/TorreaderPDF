@@ -5133,7 +5133,13 @@ bool MainWindow::deferForMarkup(DocTab* t, std::function<void()> action) {
 
 void MainWindow::queueMarkup(DocTab* t, int page, AnnotTool tool, QPointF start, QPointF end,
                              const QVector<QPointF>& points) {
-    if (!t->annotLayer) return;
+    if (!t->annotLayer) {
+        // YEU_CAU_LINE_STICKY: net ve khi lop chu thich chua tai xong bi bo am tham. Bao cho nguoi dung.
+        qWarning() << "[markup] stroke dropped: annotation layer not ready, page" << page;
+        showToast("Annotations are still loading. Please draw again in a moment.", 3000);
+        return;
+    }
+
     const bool wasEmpty = t->markupCommits.isEmpty();
     t->markupCommits.append({page, tool, m_annotStyle, start, end, points});
     if (wasEmpty) t->markupUrgency = std::make_shared<UrgentPdfiumScope>(true);
@@ -5143,8 +5149,8 @@ void MainWindow::queueMarkup(DocTab* t, int page, AnnotTool tool, QPointF start,
     t->dirty = true;
     updateTabDirty(t);
     updateUndoActions();
-    if (m_selectTextAct) m_selectTextAct->setChecked(false);
-    pushToolToViews(PdfGpuView::ViewTool::Pan, 0);
+    // Owner 15/12: cong cu ve (Line/Arrow/Rect/Ellipse/Cloud/Freehand/Highlight) GIU NGUYEN sau moi net
+    // nhu Bluebeam/AutoCAD — ve tiep khong phai bam lai lenh; Esc / H moi ve Hand.
     if (wasEmpty) processMarkupCommits(t, t->serial);
 }
 
@@ -7472,6 +7478,35 @@ QMenu* MainWindow::selftestBuildCommentRowMenu(int row) {
 
 QWidget* MainWindow::selftestCommentsList() const {
     return m_thumbPanel ? m_thumbPanel->findChild<QWidget*>(QStringLiteral("commentsList")) : nullptr;
+}
+
+QWidget* MainWindow::selftestViewport() {
+    if (m_fastMode && m_continuousView) return m_continuousView->viewport();
+    auto* t = currentTab();
+    return (t && t->view) ? static_cast<QWidget*>(t->view) : nullptr;   // PdfGpuView tu ve: khong co viewport()
+}
+int MainWindow::selftestToolId() const {
+    if (m_fastMode && m_continuousView) return int(m_continuousView->tool());
+    auto* t = const_cast<MainWindow*>(this)->currentTab();
+    return (t && t->view) ? int(t->view->tool()) : -1;
+}
+int MainWindow::selftestSidebarToolId() const {
+    return m_thumbPanel ? m_thumbPanel->activeTool() : -1;
+}
+// Continuous: ContinuousView chi nhan net khi trang co noi dung (probeHasPageContent). Single: luon san sang.
+bool MainWindow::selftestPageReady(int page) const {
+    if (m_fastMode && m_continuousView) return m_continuousView->probeHasPageContent(page);
+    return true;
+}
+// Trang nao nhan diem chuot (viewport) — chan doan: -1 neu khong trung trang.
+int MainWindow::selftestPageAt(const QPoint& p) const {
+    if (!(m_fastMode && m_continuousView)) return 0;
+    int page = -1; QPointF d;
+    return m_continuousView->contentEditPosition(p, &page, &d) ? page : -1;
+}
+void MainWindow::selftestSetTool(int sidebarId) {
+    if (m_selectTextAct) m_selectTextAct->setChecked(sidebarId == 10);
+    pushToolToViews(static_cast<PdfGpuView::ViewTool>(sidebarId), sidebarId);
 }
 
 int MainWindow::selftestAnnotCount(int page) {

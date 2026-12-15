@@ -3,6 +3,7 @@
 #include "EditSelection.h"
 #include "EditPageEffects.h"
 #include "core/PdfRedact.h"
+#include <functional>
 #include <optional>
 
 namespace tr::edit {
@@ -49,7 +50,12 @@ struct VectorEditResult {
     bool hasTextObject=false;
     QImage dragBackground,dragForeground;
     QRectF dragDisplayBounds;
+    // E6 (15/12 item 1): set when the selection-time prewarm (PrepareDrag) finished, so the UI/workflow knows the band
+    // session is ready before the first Properties edit is measured.
+    bool bandPrewarmed=false;
     QHash<int,QByteArray> renderPages;
+    // E6 (DE 16/12 muc 4b): QPDF-only capture of one page (BuildPageBytes); runs on a pool thread after the job.
+    std::function<QByteArray(QString*)> pageCapture;
     // BETA-128 step 1 (UI): Delete's dirty rectangle rendered from the live page at viewZoom (px, page dirtyPage).
     QImage dirtyImage;
     QRect dirtyPx;

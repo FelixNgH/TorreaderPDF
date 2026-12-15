@@ -1,5 +1,6 @@
 #include "ContinuousView.h"
 #include "ViewCursorPolicy.h"
+#include "core/EditPhaseAudit.h"
 #include <QDynamicPropertyChangeEvent>
 #include <QScopeGuard>
 #include "annotations/MarqueeSelect.h"
@@ -2892,15 +2893,24 @@ bool ContinuousView::applyDirtyPatch(int page, double scale, const QRect& region
     // <0,1 % (≈<1 px o mep trang). Chap nhan trong 0,1 %; lech lon hon thi duong cu.
     const double tol = 1e-3 * qMax(m_zoom, 1e-9);
     if (qAbs(scale - m_sharpScale) > tol || qAbs(scale - m_zoom) > tol) return false;
-    QImage sharp = m_sharpPixmap.toImage();
-    if (!tr::ui::pasteSharpPatch(sharp, m_sharpRegion, img, regionPx)) return false;
-    m_sharpPixmap = QPixmap::fromImage(sharp);
+    // Dan thang vao pixmap (khong toImage/fromImage ca anh net): chi ghi vung patch.
+    if (img.size() != regionPx.size() || m_sharpPixmap.size() != m_sharpRegion.size()
+        || !m_sharpRegion.contains(regionPx))
+        return false;
+    {
+        QPainter pp(&m_sharpPixmap);
+        pp.setCompositionMode(QPainter::CompositionMode_Source);
+        pp.drawImage(regionPx.topLeft() - m_sharpRegion.topLeft(), img);
+    }
     // Yeu cau render cu cua trang (co the mang noi dung truoc khi sua) bi bo, nhu patchPageBounds.
     ++m_contStoreGen[page];
     m_continuousRequested.remove(page);
     m_pendingRenderScale.remove(page);
     qDebug().noquote() << "[patch] cont dirty pasted page=" << page << "region=" << regionPx;
-    viewport()->update();
+    // DE 15/12 (muc 3): chi ve lai vung vua dan (doi sang toa do viewport + 2 px mep), khong repaint ca view.
+    const QRect onViewport = regionPx.translated(pageLeftX(page) - horizontalScrollBar()->value(),
+                                                 pageTopY(page) - verticalScrollBar()->value());
+    viewport()->update(onViewport.adjusted(-2, -2, 2, 2));
     return true;
 }
 
@@ -3185,8 +3195,10 @@ void ContinuousView::resizeEvent(QResizeEvent* event)
 
 // ── Paint ─────────────────────────────────────────────────────────────────────
 
-void ContinuousView::paintEvent(QPaintEvent* /*event*/)
+void ContinuousView::paintEvent(QPaintEvent* event)
 {
+    // E6 (17h35 15/12): pha paint de tach khoang "job xong -> anh len man hinh" (chi khi TR_EDIT_PHASE_AUDIT).
+    tr::editphase::Scope paintPhase("view-paint");
     QElapsedTimer _pt;
     _pt.start();
     
@@ -3229,6 +3241,7 @@ void ContinuousView::paintEvent(QPaintEvent* /*event*/)
     int scrollY = verticalScrollBar()->value();
     int vpW     = viewport()->width();
     int vpH     = viewport()->height();
+    const QRect paintRect = event ? event->rect() : viewport()->rect();
 
     // 🔍 Z2-TAMTHOI: do CV thuc su ve voi zoom/viewport nao (chan 200ms/lan).
     { static QElapsedTimer sTh; if (!sTh.isValid() || sTh.elapsed() > 200) {
@@ -3255,6 +3268,12 @@ void ContinuousView::paintEvent(QPaintEvent* /*event*/)
         // Quick visibility test (canvas coords vs scroll window)
         if (cy + ch <= scrollY || cy >= scrollY + vpH) continue;
         if (cx + cw <= scrollX || cx >= scrollX + vpW) continue;
+        // DE 15/12 muc 3: trang khong cham vung can ve (event->rect, cong 12 px cho bong va vien) thi bo qua.
+        // Qt cat moi net ve theo vung nay, nen cac trang bi bo khong doi pixel nao trong vung.
+        // Trang co highlight van duoc giu de so dem [hl] (nghiem thu bang so) khong doi.
+        const auto hlPage = m_highlightsByPage.constFind(i);
+        const bool pageHasHighlight = hlPage != m_highlightsByPage.constEnd() && !hlPage->isEmpty();
+        if (!pageHasHighlight && !paintRect.adjusted(-12, -12, 12, 12).intersects(QRect(cx - scrollX, cy - scrollY, cw, ch))) continue;
 
         // Convert canvas rect to viewport coords
         int vx = cx - scrollX;
