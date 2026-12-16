@@ -1761,7 +1761,8 @@ PdfRenderer::PdfRenderer(QObject* parent)
         auto task = std::make_shared<trdoc::Task>(doc, "release rendered page cache");
         m_mainPool.start(QRunnable::create([this, doc, task] {
             if (task->cancelled()) return;
-            {
+            // E6 (DE 16/12 muc 1): co lenh sua dang cho/chay => khong dong trang (trang hien thi se phai nap lai giua lenh).
+            if (!editPendingNow()) {
                 BoundedPdfiumLock lock(__FILE__, __LINE__);
                 // Edits may arrive while this job waits for the engine lock.
                 const auto dirty = annotDirtyPages();
@@ -2710,6 +2711,15 @@ void PdfRenderer::requestPageForContinuous(int pageIndex, double scale, int prio
     } else {
         renderedScale = fullQCapPx(pageIndex, longSide) / qMax(longSide, 1.0);
     }
+    // E6 (DE 16/12 muc 2, THU NGHIEM — chi khi TR_EDIT_E6_EXACT_SCALE=1, mac dinh tat): anh nen dung dung ti le zoom
+    // (bo overscale x1,15 fast) de do chi phi va kha nang dan patch. Khong bat trong san pham.
+    if (m_continuousUseZoomScale && qEnvironmentVariableIsSet("TR_EDIT_E6_EXACT_SCALE"))
+        renderedScale = qMin(scale, fullQCapPx(pageIndex, longSide) / qMax(longSide, 1.0));
+    // E6 (DE 16/12 muc 2, chan doan chi khi TR_EDIT_PHASE_AUDIT): ti le anh nen thuc te so voi zoom (tran ti le).
+    if (tr::editphase::enabled())
+        qInfo().noquote() << QStringLiteral("[e6-scale] page=%1 zoom=%2 renderedScale=%3 ratio=%4 cap=%5 longSide=%6 fast=%7")
+            .arg(pageIndex).arg(scale,0,'f',4).arg(renderedScale,0,'f',4).arg(renderedScale/qMax(scale,1e-9),0,'f',3)
+            .arg(fullQCapPx(pageIndex,longSide)).arg(longSide,0,'f',1).arg(m_continuousUseZoomScale?1:0);
 
     // Accept any full-quality cached image (all at kFullRenderMaxPx resolution)
     if (m_cache.contains(pageIndex)) {

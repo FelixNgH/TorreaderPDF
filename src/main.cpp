@@ -1043,6 +1043,7 @@ static int trMainImpl(int argc, char* argv[]) {
         const int selIdx = w.selftestSelIdx();
         sendKey(Qt::Key_Delete, Qt::NoModifier, QString());
         const bool deleted = waitFor([&] { return w.selftestAnnotCount(page) == before; }, 20000, msDel);
+        qDebug().noquote() << "[probe] DEL_DONE msDel=" << msDel << "ok=" << deleted;
         const int afterDel = w.selftestAnnotCount(page);
         sendKey(Qt::Key_Z, Qt::ControlModifier, QStringLiteral("z"));
         const bool undone = waitFor([&] { return w.selftestAnnotCount(page) == before + 1; }, 20000, msUndo);
@@ -1055,6 +1056,9 @@ static int trMainImpl(int argc, char* argv[]) {
         bool rcDeleted = false, rcUndone = false, rcUid = false;   // chuot phai Delete tren hang Comments
         bool sideRow = false, sideDeleted = false, sideUndone = false, sideUid = false;
         qint64 msSide = 0;
+        // Panel Comments phai MO truoc: list chi co day du khi panel hien (truoc day probe cho dong truoc khi mo => row=0).
+        w.selftestOpenComments();
+        waitFor([&] { return qobject_cast<QListWidget*>(w.selftestCommentsList()) != nullptr; }, 5000, msSide);
         if (auto* list = qobject_cast<QListWidget*>(w.selftestCommentsList())) {
             waitFor([&] {
                 for (int r = 0; r < list->count(); ++r) {
@@ -1174,16 +1178,30 @@ static int trMainImpl(int argc, char* argv[]) {
             std::printf("{\"ok\":false,\"loi\":\"annotation trang 0 chua san sang\"}\n"); std::fflush(stdout); std::_Exit(3);
         }
         const int before = w.selftestAnnotCount(0);
-        stroke(QPoint(200, 150), QPoint(260, 170));
+        // Toa do net phai nam TREN TRANG theo layout hien tai (Continuous: canh trang/zoom doi sau khi
+        // bam Line va khi viewport doi co). Toa do co dinh (200,150) co the roi ra le trang => net bi bo dung.
+        // Tim diem tren trang bang chinh ham san pham selftestPageAt (khong dat ca toa do vao ma test).
+        auto onPageAt = [&](const QPoint& from, int minDy) -> QPoint {
+            const QRect r = vp->rect();
+            for (int y = qMax(0, from.y() + minDy); y + 20 < r.height(); y += 10)
+                for (int x = 0; x + 60 < r.width(); x += 10) {
+                    const QPoint a(x, y), b(x + 60, y + 20);
+                    if (w.selftestPageAt(a) == 0 && w.selftestPageAt(b) == 0) return a;
+                }
+            return from;
+        };
+        const QPoint s1a = wantSingle ? QPoint(200, 150) : onPageAt(QPoint(0, 0), 0);
+        stroke(s1a, s1a + QPoint(60, 20));
         const bool added1 = waitFor([&] { return w.selftestAnnotCount(0) == before + 1; }, 20000, msA);
         const int tool1 = w.selftestToolId();
         const int side1 = w.selftestSidebarToolId();
         // Continuous: ngay sau net 1 trang co the chua san sang nhan net (anh bi lam moi). Ghi trang thai, cho san sang, roi net 2.
         const bool readyAfter1 = w.selftestPageReady(0);
-        const int page1 = w.selftestPageAt(QPoint(240, 230));
+        const int page1 = w.selftestPageAt(s1a);
         qint64 msReady = 0;
         waitFor([&] { return w.selftestPageReady(0); }, 20000, msReady);
-        stroke(QPoint(240, 230), QPoint(300, 250));
+        const QPoint s2a = wantSingle ? QPoint(240, 230) : onPageAt(s1a, 100);
+        stroke(s2a, s2a + QPoint(60, 20));
         const bool added2 = waitFor([&] { return w.selftestAnnotCount(0) == before + 2; }, 20000, msA);
         const int tool2 = w.selftestToolId();
         const int side2 = w.selftestSidebarToolId();
@@ -1333,11 +1351,13 @@ static int trMainImpl(int argc, char* argv[]) {
         const qint64 msDuAnh = tReady;
         const qint64 uiKhoa = qMax(callMs, gapIns);
         std::printf("{\"ve_lai\":%d,\"khoi_phuc_cache\":%d,\"ms_toi_du_anh\":%lld,\"ui_khoa_max_ms\":%lld,"
-                    "\"anh_truoc\":%d,\"trang_goc\":%d,\"trang_chen\":%d,\"sau_chen\":%d,\"anh_sau\":%d,\"xong\":%s}\n",
+                    "\"anh_truoc\":%d,\"trang_goc\":%d,\"trang_chen\":%d,\"sau_chen\":%d,\"anh_sau\":%d,\"xong\":%s,"
+                    "\"call_ms\":%lld,\"gap_ms\":%lld}\n",
                     th->debugAcceptedCount(), th->debugCacheRestoredCount(),
                     static_cast<long long>(done ? msDuAnh : -1), static_cast<long long>(uiKhoa),
                     iconsTruoc, nGoc, nChen, th->debugItemCount(), th->debugIconCount(),
-                    done ? "true" : "false");
+                    done ? "true" : "false",
+                    static_cast<long long>(callMs), static_cast<long long>(gapIns));
         std::fflush(stdout);
         // Chỉ dùng cho cờ tự thử: thoát ngay, tránh đường huỷ MainWindow (xem trThoatNhanh).
         std::_Exit(done ? 0 : 4);
@@ -9617,8 +9637,23 @@ static int trMainImpl(int argc, char* argv[]) {
         const int page1 = QString::fromLocal8Bit(argv[3]).toInt();
         const QString outPng = QString::fromLocal8Bit(argv[4]);
 
+        // Probe khong chiem man owner: cua so ngoai man, khong kich hoat, tu thoat <=30 s.
+        const bool vecGpu = qEnvironmentVariableIsSet("TR_VECPROBE_GPU");
+        // QT_QPA_PLATFORM=offscreen (shell hay dat san) => khong co GL context: anh GPU se trang.
+        if (vecGpu && qgetenv("QT_QPA_PLATFORM").contains("offscreen"))
+            fprintf(stderr, "VECRENDER: WARN QT_QPA_PLATFORM=offscreen => khong co GL; unset truoc khi chay probe GPU\n");
+        // TR_VECPROBE_GPU=single: xem Single (PdfGpuView); mac dinh Continuous. TR_VECPROBE_ZOOM=%.
+        const bool vecGpuCont = vecGpu && qgetenv("TR_VECPROBE_GPU") != "single";
+        const double vecZoom = qEnvironmentVariableIsSet("TR_VECPROBE_ZOOM") ? qEnvironmentVariableIntValue("TR_VECPROBE_ZOOM") : 100.0;
+        QTimer::singleShot(30000, qApp, [] {
+            fprintf(stderr, "VECRENDER: FAIL timeout 30s\n");
+            fflush(stderr);
+            _Exit(2);
+        });
         MainWindow w;
         w.resize(1200, 800);
+        w.move(-20000, -20000);
+        w.setAttribute(Qt::WA_ShowWithoutActivating);
         w.show();
         QCoreApplication::processEvents();
         w.openFile(inputPath);
@@ -9634,7 +9669,7 @@ static int trMainImpl(int argc, char* argv[]) {
             return 1;
         }
         const int page = qBound(0, page1 - 1, tab->doc->pageCount() - 1);
-        w.probeSetView(false, 100, page + 1,
+        w.probeSetView(vecGpuCont, vecZoom, page + 1,
                        std::numeric_limits<double>::quiet_NaN(),
                        std::numeric_limits<double>::quiet_NaN());
         for (int i = 0; i < 400; ++i) {
@@ -9642,6 +9677,43 @@ static int trMainImpl(int argc, char* argv[]) {
             QThread::msleep(50);
             auto L = tab->vecLayers.value(page);
             if (L && L->isReady()) break;
+        }
+        // TR_VECPROBE_CENTER_ZERO=1: dat tam view vao cum doan DAI 0 (hatch) sau khi lop san sang.
+        if (qEnvironmentVariableIsSet("TR_VECPROBE_CENTER_ZERO")) {
+            if (auto Lz = tab->vecLayers.value(page)) {
+                const QVector<float>& Vz = Lz->verts();
+                double sx = 0, sy = 0; long n = 0;
+                for (int i = 0; i + 3 < Vz.size(); i += 4) {
+                    const double dx = Vz[i+2] - Vz[i], dy = Vz[i+3] - Vz[i+1];
+                    if (dx * dx + dy * dy < 1e-6) { sx += Vz[i]; sy += Vz[i+1]; ++n; }
+                }
+                if (n > 0) {
+                    const double cx = sx / n, cy = sy / n;
+                    fprintf(stdout, "CENTER_ZERO n=%ld center=%.2f,%.2f\n", n, cx, cy);
+                    w.probeSetView(vecGpuCont, vecZoom, page + 1, cx, cy);
+                    for (int i = 0; i < 40; ++i) { QCoreApplication::processEvents(); QThread::msleep(50); }
+                }
+            }
+        }
+        if (vecGpu) {
+            if (qEnvironmentVariableIsSet("TR_VECPROBE_ZOOM")) {
+                if (vecGpuCont) w.probeSetZoom(vecZoom); else w.probeSetZoomSingle(vecZoom);
+                for (int i = 0; i < 40; ++i) { QCoreApplication::processEvents(); QThread::msleep(50); }
+            }
+            // Anh GPU that (framebuffer cua view continuous, GL 4.x) de so voi PDFium.
+            const int settleMs = qMax(0, qEnvironmentVariableIntValue("TR_VECPROBE_SETTLE_MS"));
+            QElapsedTimer st; st.start();
+            while (st.elapsed() < qMax(500, settleMs)) { QCoreApplication::processEvents(); QThread::msleep(50); }
+            // Chi chup off-screen (CAM ON-SCREEN: cua so probe khong duoc hien tren man owner).
+            // ContinuousView ve trang trong paintEvent; probeGrabGl() doc framebuffer GL.
+            const QImage gimg = w.probeGrabGl();
+            const QString gpath = outPng + QStringLiteral(".gpu.png");
+            if (gimg.isNull() || !gimg.save(gpath, "PNG")) {
+                fprintf(stderr, "VECRENDER: GPU grab FAIL (no GL framebuffer)\n");
+            } else {
+                fprintf(stdout, "VECRENDER_GPU_OK %s %dx%d\n",
+                        gpath.toLocal8Bit().constData(), gimg.width(), gimg.height());
+            }
         }
         auto L = tab->vecLayers.value(page);
         if (!L) { fprintf(stderr, "VECRENDER: FAIL no vector layer page=%d\n", page); return 1; }
@@ -9668,6 +9740,87 @@ static int trMainImpl(int argc, char* argv[]) {
         const QVector<float>&   V  = L->verts();
         const QVector<uint8_t>& C  = L->colors();
         const QVector<float>&   Wd = L->widths();
+        if (qEnvironmentVariableIsSet("TR_VECPROBE_CLIPSTAT")) {
+            // Mo phong vectorTransform (PdfGpuView.cpp) tai zoom 1, orig 0, viewport = kich thuoc hien thi.
+            {
+                const QSizeF vpS = L->pageSizePt();
+                const double pwS = (rot & 1) ? vpS.height() : vpS.width();
+                const double phS = (rot & 1) ? vpS.width()  : vpS.height();
+                const double sxS = (rot & 1) ? (pwS / vpS.height()) : (pwS / vpS.width());
+                const double syS = (rot & 1) ? (phS / vpS.width())  : (phS / vpS.height());
+                QMatrix4x4 mS;
+                mS.ortho(0.f, float(dispW), float(dispH), 0.f, -1.f, 1.f);
+                switch (rot) {
+                    case 1: mS.translate(float(pwS), 0.f, 0.f);          mS.rotate(90.f, 0.f, 0.f, 1.f); break;
+                    case 2: mS.translate(float(pwS), float(phS), 0.f);   mS.rotate(180.f, 0.f, 0.f, 1.f); break;
+                    case 3: mS.translate(0.f, float(phS), 0.f);          mS.rotate(270.f, 0.f, 0.f, 1.f); break;
+                    default: break;
+                }
+                mS.scale(float(sxS), float(syS), 1.f);
+                double mnx = 1e30, mny = 1e30, mxx = -1e30, mxy = -1e30;
+                for (int i = 0; i + 3 < V.size(); i += 4) {
+                    const QVector4D a = mS * QVector4D(V[i], V[i+1], 0.f, 1.f);
+                    const QVector4D b = mS * QVector4D(V[i+2], V[i+3], 0.f, 1.f);
+                    for (const QVector4D& q : {a, b}) {
+                        mnx = qMin(mnx, double(q.x())); mxx = qMax(mxx, double(q.x()));
+                        mny = qMin(mny, double(q.y())); mxy = qMax(mxy, double(q.y()));
+                    }
+                }
+                fprintf(stderr, "CLIPSTAT xform_px x=%g..%g y=%g..%g (viewport %gx%g)\n",
+                        mnx, mxx, mny, mxy, dispW, dispH);
+            }
+            // Thong ke (chi de chan doan): doan co clip > 0 nam trong/ngoai hinh chu nhat clip
+            // cung he toa do voi dinh (vPagePos). Khong doi ket qua ve.
+            const QVector<QRectF>& CL = L->clips();
+            const QVector<float>&  CI = L->clipIdx();
+            long nIn = 0, nOut = 0, nClip0 = 0;
+            for (int i = 0, ki = 0; i + 3 < V.size(); i += 4, ++ki) {
+                const int ci = int(CI.value(ki, 0.0f));
+                if (ci <= 0 || ci >= CL.size()) { ++nClip0; continue; }
+                const QRectF& r = CL[ci];
+                const double mx = 0.5 * (V[i] + V[i+2]), my = 0.5 * (V[i+1] + V[i+3]);
+                if (mx >= r.left() && mx <= r.right() && my >= r.top() && my <= r.bottom()) ++nIn;
+                else ++nOut;
+            }
+            fprintf(stderr, "CLIPSTAT segs_in=%ld segs_out=%ld segs_noclip=%ld nClips=%d\n",
+                    nIn, nOut, nClip0, int(CL.size()));
+            for (int ci = 0; ci < CL.size() && ci < 3; ++ci)
+                fprintf(stderr, "CLIPSTAT rect[%d]=%g,%g,%g,%g\n", ci, CL[ci].x(), CL[ci].y(),
+                        CL[ci].width(), CL[ci].height());
+            // Fill: moi dinh co clip rieng (fillClipIdx); shader fill discard neu ngoai clip.
+            const QVector<float>& FV = L->fillVerts();
+            const QVector<float>& FC = L->fillClipIdx();
+            long fIn = 0, fOut = 0, fNone = 0;
+            for (int v = 0; v + 1 < FV.size() / 2 && v < FC.size(); ++v) {
+                const int ci = int(FC[v]);
+                if (ci <= 0 || ci >= CL.size()) { ++fNone; continue; }
+                const QRectF& r = CL[ci];
+                const double px = FV[2*v], py = FV[2*v+1];
+                if (px >= r.left() && px <= r.right() && py >= r.top() && py <= r.bottom()) ++fIn;
+                else ++fOut;
+            }
+            fprintf(stderr, "CLIPSTAT fill_in=%ld fill_out=%ld fill_noclip=%ld\n", fIn, fOut, fNone);
+            // Fill TRANG DUC (255,255,255,255): bbox va do sau; so voi do sau net.
+            const QVector<uint8_t>& FCol = L->fillColors();
+            const QVector<float>& FD = L->fillDepths();
+            long wTri = 0;
+            double wx0 = 1e30, wy0 = 1e30, wx1 = -1e30, wy1 = -1e30;
+            double wd0 = 1e30, wd1 = -1e30;
+            for (int v = 0; v < FV.size() / 2 && 4 * v + 3 < FCol.size(); ++v) {
+                if (FCol[4*v] < 250 || FCol[4*v+1] < 250 || FCol[4*v+2] < 250 || FCol[4*v+3] < 250) continue;
+                ++wTri;
+                wx0 = qMin(wx0, double(FV[2*v])); wx1 = qMax(wx1, double(FV[2*v]));
+                wy0 = qMin(wy0, double(FV[2*v+1])); wy1 = qMax(wy1, double(FV[2*v+1]));
+                const double dv = FD.value(v, 0.0f);
+                wd0 = qMin(wd0, dv); wd1 = qMax(wd1, dv);
+            }
+            fprintf(stderr, "CLIPSTAT whiteFillVerts=%ld bbox=%g,%g..%g,%g depth=%g..%g\n",
+                    wTri, wx0, wy0, wx1, wy1, wd0, wd1);
+            const QVector<float>& SD = L->depths();
+            double sd0 = 1e30, sd1 = -1e30;
+            for (float d : SD) { sd0 = qMin(sd0, double(d)); sd1 = qMax(sd1, double(d)); }
+            fprintf(stderr, "CLIPSTAT strokeDepth=%g..%g\n", sd0, sd1);
+        }
         for (int i = 0, k = 0, ki = 0; i + 3 < V.size(); i += 4, k += 4, ++ki) {
             QColor c(C[k], C[k+1], C[k+2], C[k+3]);
             double wpx = Wd.value(ki, 1.0);

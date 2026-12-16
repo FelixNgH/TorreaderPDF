@@ -184,6 +184,7 @@ extern QMutex s_pdfiumMutex;
 #include <QTimer>
 #include <QIcon>
 #include <QElapsedTimer>
+#include <cstdio>
 #include <QPixmap>
 #include <QColorDialog>
 #include <QComboBox>
@@ -317,6 +318,22 @@ bool removeWorkingCopy(const QString& path) {
     return QFile::remove(path);
 }
 
+// Dọn bản nháp `.tortmp` mồ côi trong %TEMP% (app bị kill/_Exit không kịp xoá).
+// Chỉ xoá tệp: đuôi .tortmp, nằm đúng thư mục temp, cũ > 1 giờ, và xoá được
+// (tệp đang bị tiến trình khác khoá thì QFile::remove thất bại ⇒ bỏ qua).
+void sweepOrphanTempDrafts() {
+    const QDir tmp = QDir::temp();
+    const qint64 cutoff = QDateTime::currentMSecsSinceEpoch() - 60LL * 60 * 1000;
+    int removed = 0;
+    for (const QFileInfo& fi : tmp.entryInfoList({QStringLiteral("*.tortmp")}, QDir::Files)) {
+        if (fi.suffix().compare(QLatin1String("tortmp"), Qt::CaseInsensitive) != 0) continue;
+        if (fi.lastModified().toMSecsSinceEpoch() > cutoff) continue;
+        if (removeWorkingCopy(fi.absoluteFilePath())) ++removed;
+    }
+    if (removed > 0)
+        qInfo().noquote() << "[tortmp] don ban nhap mo coi:" << removed;
+}
+
 // ── Constructor / Destructor ─────────────────────────────────────────────────
 
 // Ctrl+A / Ctrl+C la ApplicationShortcut: khi focus dang o o nhap chu (popup Comments, o trang, ...)
@@ -387,6 +404,10 @@ static qint64 g_stacksBaseline = 0, g_dllDataBaseline = 0;
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     trstartup::Scope startupTiming("window-constructor");
+    {
+        static bool s_orphanSweepDone = false;   // một lần mỗi tiến trình
+        if (!s_orphanSweepDone) { s_orphanSweepDone = true; sweepOrphanTempDrafts(); }
+    }
     m_editor     = std::make_unique<PdfEditor>(this);
     m_textSearch = new TextSearch(this);
 
@@ -3410,9 +3431,11 @@ void MainWindow::setupMenuBar() {
                 selected = ok && m_selIdx < list.size();
                 if (selected) type = list[m_selIdx].type;
             }
-            propertiesMarkup->setEnabled(selected);
+            // CEO 14/12: Continuous chi cho Delete; Edit text/Properties van chi o Single.
+            const bool cont = probeContinuousVisible();
+            propertiesMarkup->setEnabled(selected && !cont);
             deleteMarkup->setEnabled(selected);
-            editMarkup->setEnabled(selected && (type == QLatin1String("FreeText") || type == QLatin1String("Note")));
+            editMarkup->setEnabled(selected && !cont && (type == QLatin1String("FreeText") || type == QLatin1String("Note")));
         });
         m->addSeparator();
         // SPEC_PDF_UI_ADOBE §3: Edit ▸ Pages (loi vao page.* hien co — khong tinh nang moi)
@@ -6168,6 +6191,12 @@ void MainWindow::refreshCommentsForPage(DocTab* t, int page) {
         qDebug().noquote() << "[comments] incremental SKIP — khoa ban, giu du lieu cu page=" << page;
         return;
     }
+    applyCommentsForPage(t, page, fresh);
+}
+
+void MainWindow::applyCommentsForPage(DocTab* t, int page, const QList<AnnotInfo>& fresh) {
+    QElapsedTimer _perf;
+    _perf.start();
     for (int i = t->annotCache.size() - 1; i >= 0; --i) {
         if (t->annotCache[i].pageIndex == page)
             t->annotCache.removeAt(i);
@@ -7540,10 +7569,14 @@ bool MainWindow::selftestPick(int page, QPointF pdfPoint) {
 }
 
 void MainWindow::deleteSelectedAnnot(int page, int index) {
+    QElapsedTimer diagT; diagT.start();   // TR-DIAG: do tung buoc xoa (log [perf] DELETE)
     auto* t = currentTab();
     if (!t || !t->annotMgr || index < 0) return;
-    const auto& list = annotsForPage(t, page);
+    // Bản sao (không tham chiếu): cache trang có thể bị thay trong lúc xoá (signal/invalidate).
+    const QList<AnnotInfo> list = annotsForPage(t, page);
     if (index >= list.size()) return;
+    QList<AnnotInfo> patchedPage = list;   // danh sách còn lại sau khi bỏ đúng 1 dòng
+    patchedPage.removeAt(index);
     const QString annotType = list[index].type;
     const QString annotUid  = list[index].uid;
     int realIdx = index;
@@ -7609,6 +7642,11 @@ void MainWindow::deleteSelectedAnnot(int page, int index) {
         t->visualsHasForeign.remove(page);
     }
     invalidateAnnotPage(t, page);
+    // TR-FIX xoa cham: danh sach chu thich trang con lai = danh sach cu BO DUNG 1 dong vua xoa.
+    // Dat lai vao cache thay vi de trong: lan doc ke tiep (sidebar/selftest) khong phai nap lai ca
+    // trang qua loadPage (bi khoa PDFium/render chan 100–900 ms).
+    t->annotPageCache[page] = patchedPage;
+    qDebug().noquote() << "[perf] DELETE invalidateAnnotPage ms=" << diagT.elapsed();
     t->dirty = true; updateTabDirty(t);
     if (t->view) t->view->clearSelectedAnnot();
     // O2 (14/12): Continuous giu khung chon rieng; xoa markup o Continuous phai bo ca khung do.
@@ -7631,7 +7669,10 @@ void MainWindow::deleteSelectedAnnot(int page, int index) {
     }
     // CEO 14/12: Continuous ve lai trang tu anh rieng cua ContinuousView — bo anh cu de thay ngay.
     if (m_continuousView && t == currentTab()) m_continuousView->invalidatePage(page);
-    refreshCommentsForPage(t, page);
+    qDebug().noquote() << "[perf] DELETE total ms=" << diagT.elapsed() << "page=" << page;
+    // TR-FIX: sidebar chi go dung dong da xoa (patchedPage), khong nap lai ca trang.
+    if (t->annotCacheValid) applyCommentsForPage(t, page, patchedPage);
+    else if (t == currentTab() && m_thumbPanel && m_thumbPanel->isCommentsTabVisible()) onCommentsRequested();
 }
 
 void MainWindow::editSelectedAnnot(int page, int index) {
@@ -8242,8 +8283,58 @@ void MainWindow::connectTabPageReady(DocTab* tab) {
         });
 }
 
-void MainWindow::loadTabFile(DocTab* t, const QString& path, bool structureChanged, int insertAt) {
+void MainWindow::loadTabFile(DocTab* t, const QString& path, bool structureChanged, int insertAt,
+                             std::function<void()> done) {
+    // O8 (phương án A/B/C): chỉ đường CHÈN (insertAt>=0) mới nạp nền. Tài liệu cũ VẪN mở trong lúc
+    // chờ (tab còn hiển thị, không có con trỏ treo); PdfDocument::open (~270 ms PDFium) chạy ở
+    // QtConcurrent; khi xong, UI mới shutdown tab + gắn tài liệu đã nạp (adoptFrom).
+    // Đường khác giữ nguyên đồng bộ (nhiều chỗ gọi cần trạng thái tab ngay sau khi trả về).
+    // TR_O8_SYNC=1 tắt nạp nền để đối chiếu.
+    const bool async = insertAt >= 0 && t && t->doc && t->doc->isOpen() && t->doc->viewRotation() == 0
+                       && !qEnvironmentVariableIsSet("TR_O8_SYNC");
+    if (!async) {
+        loadTabFileNow(t, path, structureChanged, insertAt, nullptr, false, std::move(done));
+        return;
+    }
+    const quint64 serial = t->serial;
+    QPointer<MainWindow> self(this);
+    auto* watcher = new QFutureWatcher<std::shared_ptr<PdfDocument>>(this);
+    connect(watcher, &QFutureWatcher<std::shared_ptr<PdfDocument>>::finished, this,
+            [self, t, serial, path, structureChanged, insertAt, done, watcher] {
+        std::shared_ptr<PdfDocument> fresh = watcher->result();
+        watcher->deleteLater();
+        if (!self) return;
+        if (!self->tabAlive(t, serial)) {          // tab đóng khi đang nạp: bỏ bản nạp
+            if (done) done();
+            return;
+        }
+        // fresh == nullptr (mở lỗi) ⇒ đường đồng bộ mở lại và báo lỗi như trước.
+        self->loadTabFileNow(t, path, structureChanged, insertAt, fresh, true, done);
+    });
+    watcher->setFuture(QtConcurrent::run([path] {
+        auto d = std::make_shared<PdfDocument>();
+        if (!d->open(path)) return std::shared_ptr<PdfDocument>();
+        // O8 (DE 00h35, bước nạp sẵn): LoadPage trang 0 (trang quái vật ~500 ms, 111k object) làm
+        // NGAY trên luồng nền, để UI sau khi gắn tài liệu chỉ nhận PageCache HIT. Cùng cách với
+        // EarlyOpen. TR_O8_NO_PREWARM=1 tắt để lùi.
+        if (!qEnvironmentVariableIsSet("TR_O8_NO_PREWARM")) {
+            trdoc::Task task(d->raw(), "o8/prewarm0");
+            if (!task.cancelled()) {
+                QMutexLocker lk(&PdfDocument::pdfiumGlobalMutex());
+                FPDF_PAGE pg = PageCache::acquire(d->raw(), 0);
+                if (pg) PageCache::release(d->raw(), 0, pg);
+            }
+        }
+        return d;
+    }));
+}
+
+void MainWindow::loadTabFileNow(DocTab* t, const QString& path, bool structureChanged, int insertAt,
+                                std::shared_ptr<PdfDocument> pre, bool deferTail, std::function<void()> done) {
     // O8: số trang trước khi nạp lại (để biết trang nào còn ảnh nhỏ sau khi chèn).
+    const bool o8tr = qEnvironmentVariableIsSet("TR_O8_TRACE");
+    QElapsedTimer o8t; o8t.start();
+    auto o8p = [&](const char* n){ if (o8tr) std::fprintf(stderr, "[o8] %s %lld ms\n", n, (long long)o8t.restart()); };
     const int oldPageCount = (t->doc && t->doc->isOpen()) ? t->doc->pageCount() : 0;
     // 0927 LƯỢT 8: đường "LƯU RỒI NẠP LẠI" dùng CHUNG `shutdownTab()` — trước đây nó
     // tự chế thứ tự riêng và SAI theo đúng kiểu đã gặp: `t->doc->close()` (PageCache
@@ -8251,15 +8342,45 @@ void MainWindow::loadTabFile(DocTab* t, const QString& path, bool structureChang
     // `renderer->setDocument()` (cancel + chờ + đóng 12 doc pool) ⇒ 12 doc pool còn
     // sống trên buffer đã unmap, và task render có thể đang giữ FPDF_PAGE của chúng.
     // Cũng thiếu luôn `closeHeavyPriv` + chờ quét annot.
+    o8p("pre0");
     shutdownTab(t, "naiLai");
+    o8p("pre1a-shutdown");   // O8 trace: tách shutdownTab khỏi doc->close (chỉ đo, không đổi hành vi)
     if (t->view && t->renderer) { connectTabScroll(t); connectTabPageReady(t); }
     t->annotMgr->resetScan();   // stopScan() là then chốt MỘT CHIỀU — phải mở lại cho tài liệu mới
     // Doc sap dong/mo lai: cache link theo trang cu phai xoa (SPEC_PDF_LINKS).
     PdfLinks::clearCache();
-    t->doc->close();
+    // O8: đóng tài liệu cũ ở nền để bỏ ~120 ms FPDF_CloseDocument khỏi UI (mặc định BẬT sau khi
+    // trang 0 được nạp nền; H: ui_khoa 149 ms bật / 161–167 ms tắt, 2 lần mỗi bên).
+    // TR_O8_SYNC_CLOSE=1 quay lại đường đóng đồng bộ cũ.
+    if (!qEnvironmentVariableIsSet("TR_O8_SYNC_CLOSE")) {
+        // O8 (DE 00h35, bước 3): việc đóng nền GIỮ khoá PDFium ~119 ms — để nó chạy đúng lúc UI
+        // cần khoá nhất là chặn UI. Hoãn tới pageReady đầu tiên của tài liệu mới (trang hiện đã
+        // vẽ), có chốt dự phòng 1,5 s. TR_O8_CLOSE_NOW=1 đóng ngay như trước.
+        if (auto retired = t->doc->detachForAsyncClose()) {
+            if (qEnvironmentVariableIsSet("TR_O8_CLOSE_NOW")) {
+                QtConcurrent::run([retired] {});
+            } else {
+                auto fired = std::make_shared<bool>(false);
+                auto kick = [retired, fired] {
+                    if (*fired) return;
+                    *fired = true;
+                    QtConcurrent::run([retired] {});
+                };
+                connect(t->renderer.get(), &PdfRenderer::pageReady, this,
+                        [kick](int, QImage) { QTimer::singleShot(0, kick); },
+                        Qt::SingleShotConnection);
+                QTimer::singleShot(1500, this, kick);
+            }
+        }
+    } else {
+        t->doc->close();
+    }
     t->renderer->setTileCache(nullptr);
 
-    t->doc->open(path);
+    o8p("pre1b-close");
+    // O8: bản đã nạp nền (pre) ⇒ nhận nguyên vẹn, không parse lại trên UI.
+    if (!(pre && t->doc->adoptFrom(*pre)))
+        t->doc->open(path);
     // TR-TH1: a reload of the SAME document (Ctrl+S, undo of a content edit,
     // "reload from disk") must NOT re-base the stable page ids. Resetting to
     // identity here made PageReorder undo entries meaningless: Ctrl+Z after a
@@ -8295,6 +8416,7 @@ void MainWindow::loadTabFile(DocTab* t, const QString& path, bool structureChang
     t->fgnLayer.reset();
     t->fgnBuilding.clear();
     t->fgnRegionBuilding = false;
+    o8p("pre2");
     t->renderer->setDocument(t->doc.get());
     t->annotMgr->setDocument(t->doc->raw(), path);
     if (t->annotLayer) {
@@ -8335,12 +8457,22 @@ void MainWindow::loadTabFile(DocTab* t, const QString& path, bool structureChang
 
     // 0927 M2: tra `t->tileCache` cho pool de ca hai ghi cung MOT doi tuong
     // (truoc day pool tu mo them 1 doi tuong rieng tren cung duong dan .torcache).
-    if (t->thumbPool && !t->thumbPool->open(path, t->doc->raw(), 0, 0, t->doc->pageCount(), t->tileCache))
-        t->thumbPool.reset(); // fallback: thumbnail panel uses PdfRenderer
-    else {
-        pauseThumbnails(t);
-    }
+    // O8: thumbnail pool (~50 ms) — khi nạp nền thì chạy ở lượt sự kiện kế tiếp (deferTail).
+    auto thumbPart = [this, t, path] {
+        if (t->thumbPool && !t->thumbPool->open(path, t->doc->raw(), 0, 0, t->doc->pageCount(), t->tileCache))
+            t->thumbPool.reset(); // fallback: thumbnail panel uses PdfRenderer
+        else {
+            pauseThumbnails(t);
+        }
+    };
+    // O8 (DE 23h40, bước 2): thumbnail + sidebar có thể chờ trang đầu vẽ xong (pageReady đầu tiên)
+    // thay vì chạy song song bước nạp. THÍ NGHIỆM, mặc định TẮT (TR_O8_THUMB_GATE=1 bật): đo H không
+    // thấy giảm ui_khoa (588/591 vs 676/585/965 ms); chế độ nhanh không gọi requestPage nên bị trễ.
+    const bool gateThumb = !deferTail && !done && t->renderer && t->view && !m_fastMode
+                           && qEnvironmentVariableIsSet("TR_O8_THUMB_GATE");
+    if (!deferTail && !gateThumb) thumbPart();
 
+    o8p("pre3");
     // 🔴 2026-08-31: AP DUNG chinh che do dang chon khi mo tai lieu.
     // Truoc day setViewMode() CHI duoc goi tu thanh cong cu (dong ~1164). setChecked() luc
     // khoi tao KHONG phat triggered(), nen nut sang "View Fast" ma chua ai bat che do do —
@@ -8348,6 +8480,7 @@ void MainWindow::loadTabFile(DocTab* t, const QString& path, bool structureChang
     if (m_fastMode)
         setViewMode(true);
 
+    o8p("pre4");
     refreshAnnotVisuals(t, t->currentPage);
     if (!m_fastMode)
         t->renderer->requestPage(t->currentPage, t->zoom);
@@ -8360,6 +8493,7 @@ void MainWindow::loadTabFile(DocTab* t, const QString& path, bool structureChang
     // Prefetch trang lien ke sau khi mo/mo lai (SPEC_PAGECACHE_CORE muc 4).
     schedulePagePrefetch();
 
+    o8p("pre5");
     // ── Vector overlay: rebuild for current page after reload ──
     {
         int pg = t->currentPage;
@@ -8409,6 +8543,9 @@ void MainWindow::loadTabFile(DocTab* t, const QString& path, bool structureChang
             return true;
         }));
     }
+    o8p("pre6");
+    // O8: phần sidebar (đồng bộ thumbnail/bookmark) — chạy ngay (đồng bộ) hoặc ở lượt kế tiếp (nạp nền).
+    auto sidebarPart = [this, t, oldPageCount, insertAt, structureChanged, done] {
     if (t == currentTab()) {
         // File vừa được mở lại (edit/save) trên cùng con trỏ doc → ép sidebar
         // dựng lại thumbnail + bookmark, nếu không panel giữ nội dung cũ.
@@ -8431,6 +8568,39 @@ if (m_fastMode && m_continuousView) {
               m_continuousView->setVectorCacheKey(t->pdfPath.isEmpty() ? t->doc->filePath() : t->pdfPath, t->pdfHash);
          }
     }
+        if (done) done();
+    };
+    if (gateThumb) {
+        QPointer<MainWindow> self(this);
+        const quint64 serial = t->serial;
+        auto fired = std::make_shared<bool>(false);
+        auto start = [self, t, serial, thumbPart, sidebarPart, fired] {
+            if (*fired || !self) return;
+            *fired = true;
+            QTimer::singleShot(0, self, [self, t, serial, thumbPart, sidebarPart] {
+                if (!self || !self->tabAlive(t, serial)) return;
+                thumbPart();
+                sidebarPart();
+            });
+        };
+        connect(t->renderer.get(), &PdfRenderer::pageReady, this,
+                [start](int, QImage) { start(); }, Qt::SingleShotConnection);
+        QTimer::singleShot(1500, this, [start] { start(); });
+        return;
+    }
+    if (!deferTail) { sidebarPart(); return; }
+    // Nạp nền: thumbnail + sidebar chạy ở lượt sự kiện kế tiếp (mỗi phần UI ≤ ~70 ms).
+    QPointer<MainWindow> self(this);
+    const quint64 serial = t->serial;
+    QTimer::singleShot(0, this, [self, t, serial, thumbPart, sidebarPart, done, o8tr] {
+        if (!self) return;
+        if (!self->tabAlive(t, serial)) { if (done) done(); return; }
+        QElapsedTimer tt; tt.start();
+        thumbPart();
+        if (o8tr) std::fprintf(stderr, "[o8] thumb %lld ms\n", (long long)tt.restart());
+        sidebarPart();
+        if (o8tr) std::fprintf(stderr, "[o8] sidebar %lld ms\n", (long long)tt.restart());
+    });
 }
 
 // Update the tab label + window title to reflect the dirty (unsaved) state.
@@ -8453,7 +8623,8 @@ void MainWindow::updateTabDirty(DocTab* t) {
 // Apply an edit result (`tmpPath`) as the tab's in-memory WORKING COPY.
 // The original file on disk is NOT touched — the user must Save to overwrite it.
 // (filePath = the edited input; unused now that we no longer overwrite in place.)
-void MainWindow::reloadTab(DocTab* t, const QString& filePath, const QString& tmpPath, int insertAt) {
+void MainWindow::reloadTab(DocTab* t, const QString& filePath, const QString& tmpPath, int insertAt,
+                           std::function<void()> done) {
     Q_UNUSED(filePath);
     if (t->originalPath.isEmpty()) t->originalPath = t->doc->filePath();
 
@@ -8477,14 +8648,22 @@ void MainWindow::reloadTab(DocTab* t, const QString& filePath, const QString& tm
         QFile::remove(tmpPath);
     }
 
-    loadTabFile(t, working, /*structureChanged=*/true, insertAt);
-
-    if (!oldWorking.isEmpty() && oldWorking != working)
-        removeWorkingCopy(oldWorking);
-
-    t->dirty = true;
-    updateTabDirty(t);
-    showToast("Edited — press Ctrl+S to save (or Save As)", 4000);
+    const quint64 serial = t->serial;
+    QPointer<MainWindow> self(this);
+    loadTabFile(t, working, /*structureChanged=*/true, insertAt, [self, t, serial, oldWorking, working, done] {
+        // O8: có thể chạy muộn (nạp nền) ⇒ mọi thứ phải kiểm tab còn sống trước.
+        if (!self) return;
+        if (!oldWorking.isEmpty() && oldWorking != working)
+            removeWorkingCopy(oldWorking);
+        if (self->tabAlive(t, serial)) {
+            t->dirty = true;
+            self->updateTabDirty(t);
+            self->showToast("Edited — press Ctrl+S to save (or Save As)", 4000);
+        } else {
+            QFile::remove(working);   // tab đóng khi đang nạp: bản làm việc mới không còn ai giữ
+        }
+        if (done) done();
+    });
 }
 
 // ── TR-TH1: ONE page drag-reorder transaction ────────────────────────────────
@@ -11304,14 +11483,47 @@ void MainWindow::insertPagesFromFileAt(const QString& src, int insertBefore) {
     auto* t = currentTab();
     if (!t || !t->doc || !t->doc->isOpen() || src.isEmpty()) return;
     insertBefore = qBound(0, insertBefore, t->doc->pageCount());
+    if (m_insertBusy) return;   // O8: lan chen truoc chua xong
     QString path = t->doc->filePath();
     QString tmp  = makeTmpPath(path);
+    // O8: ghi tep (PdfEditor::insertPdf, ~150 ms) chay o luong nen; UI chi nap lai tab khi xong.
+    // Truoc day ham nay chan luong UI ~250 ms (do bang --tr-selftest-o8: ui_khoa_max_ms).
+    // Ban sao rieng PdfEditor: khong dung chung m_lastError voi cac thao tac khac tren UI.
+    m_insertBusy = true;
     QApplication::setOverrideCursor(Qt::WaitCursor);
-    bool ok = m_editor->insertPdf(path, insertBefore, src, tmp);
-    QApplication::restoreOverrideCursor();
-    if (!ok) { QMessageBox::warning(this, "Insert Error", m_editor->lastError()); return; }
-    reloadTab(t, path, tmp, insertBefore);
-    showToast("Pages inserted", 3000);
+    const quint64 serial = t->serial;
+    QPointer<MainWindow> self(this);
+    auto* watcher = new QFutureWatcher<QPair<bool, QString>>(this);
+    connect(watcher, &QFutureWatcher<QPair<bool, QString>>::finished, this,
+            [self, t, serial, path, tmp, insertBefore, watcher] {
+        const QPair<bool, QString> res = watcher->result();
+        watcher->deleteLater();
+        if (!self) return;
+        if (!self->tabAlive(t, serial)) {
+            self->m_insertBusy = false;
+            QApplication::restoreOverrideCursor();
+            QFile::remove(tmp);
+            return;
+        }
+        if (!res.first) {
+            self->m_insertBusy = false;
+            QApplication::restoreOverrideCursor();
+            QMessageBox::warning(self.data(), "Insert Error", res.second);
+            return;
+        }
+        // O8: cờ bận + con trỏ chờ giữ tới khi tab đã nạp xong (nạp nền có thể trễ).
+        self->reloadTab(t, path, tmp, insertBefore, [self, t, serial] {
+            if (!self) return;
+            self->m_insertBusy = false;
+            QApplication::restoreOverrideCursor();
+            if (self->tabAlive(t, serial)) self->showToast("Pages inserted", 3000);
+        });
+    });
+    watcher->setFuture(QtConcurrent::run([path, insertBefore, src, tmp] {
+        PdfEditor ed;
+        const bool ok = ed.insertPdf(path, insertBefore, src, tmp);
+        return qMakePair(ok, ok ? QString() : ed.lastError());
+    }));
 }
 
 void MainWindow::pageInsertFromFile(int insertBefore) {

@@ -164,6 +164,10 @@ public:
     // BETA-128 (DE muc 1): dan vung ban da ve san (tu trang PDFium SONG, phia worker sua) vao anh net.
     // Khong yeu cau renderer, khong parse lai. False ⇒ goi duong cu (patchPageBounds/invalidatePage).
     bool applyDirtyPatch(int page, double scale, const QRect& regionPx, const QImage& img);
+    bool applyDirtyPatchToPageImage(int page, double scale, const QRect& regionPx, const QImage& img);
+    // E6 (DE 16/12 muc 1, lua chon a): khung dau sau job chi ve lai VUNG BAN (regionPx o toa do trang, do o zoom
+    // scale) + 2 px mep. Khac zoom hoac vung rong ⇒ ve ca viewport nhu cu.
+    void updateDirtyViewport(int page, double scale, const QRect& regionPx);
     // BETA-95 probe: anh net hien tai (copy) va co con yeu cau vá dang cho hay khong.
     QImage probeSharpImage() const { return m_sharpPixmap.toImage(); }
     // Probe: con dang dung lop vector nao (phuc vu do thao tac Edit khong bi lan voi build nen luc mo tep).
@@ -509,6 +513,10 @@ private:
      bool    m_zooming  = false;
      bool    m_warmDraw = false;   // DB-ZOOMNET2: dang chay prewarmGl
     bool    m_darkMode = false;
+    // E6 (DE 16/12 muc 1): drop-shadow ring cached per page size and theme (drawn once, blitted per page).
+    QImage  m_shadowCache;
+    QSize   m_shadowCacheSize;
+    bool    m_shadowCacheDark = false;
      bool    m_fastMode = true;   // default to fast mode
      PdfGpuView::ViewTool m_tool = PdfGpuView::ViewTool::Pan;
 

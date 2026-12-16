@@ -708,6 +708,27 @@ if(BUILD_TESTS)
         add_test(NAME tr_edit_sharp_dirty COMMAND TestEditSharpDirty)
         set_tests_properties(tr_edit_sharp_dirty PROPERTIES TIMEOUT 60
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+        # E6 (DE 16/12 muc 2 / UI): hinh hoc vung patch -> viewport (ham thuan, khong can GUI that).
+        add_executable(TestEditViewRect tests/edit/TestEditViewRect.cpp)
+        target_include_directories(TestEditViewRect PRIVATE src)
+        target_link_libraries(TestEditViewRect PRIVATE Qt6::Gui Qt6::Test)
+        add_test(NAME tr_edit_view_rect COMMAND TestEditViewRect)
+        set_tests_properties(tr_edit_view_rect PROPERTIES TIMEOUT 60
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+        # E6 (DE 16/12 muc 2): dieu kien dan patch vao anh nen cua trang (khop tuyet doi luoi pixel) — ham thuan.
+        add_executable(TestEditPatchFit tests/edit/TestEditPatchFit.cpp)
+        target_include_directories(TestEditPatchFit PRIVATE src)
+        target_link_libraries(TestEditPatchFit PRIVATE Qt6::Gui Qt6::Test)
+        add_test(NAME tr_edit_patch_fit COMMAND TestEditPatchFit)
+        # E6 (DE 16/12 muc 1): bong trang cache (blit) phai khop ve truc tiep (|d|<=4/kenh, 0 px > 8).
+        add_executable(TestEditShadowParity tests/edit/TestEditShadowParity.cpp)
+        target_include_directories(TestEditShadowParity PRIVATE src)
+        target_link_libraries(TestEditShadowParity PRIVATE Qt6::Gui Qt6::Test)
+        add_test(NAME tr_edit_shadow_parity COMMAND TestEditShadowParity)
+        set_tests_properties(tr_edit_shadow_parity PROPERTIES TIMEOUT 60
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+        set_tests_properties(tr_edit_patch_fit PROPERTIES TIMEOUT 60
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
         add_executable(TestEditSharpRegion tests/edit/TestEditSharpRegion.cpp)
         target_include_directories(TestEditSharpRegion PRIVATE src)
         target_link_libraries(TestEditSharpRegion PRIVATE Qt6::Gui Qt6::Test pdfium)

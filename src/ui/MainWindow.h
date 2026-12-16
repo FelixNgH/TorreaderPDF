@@ -677,6 +677,7 @@ signals:
      BrandTheme::Mode m_themePending = BrandTheme::Mode::Light;
      bool m_themeHasPending = false;
      bool m_themeRunning = false;
+     bool m_insertBusy = false;   // O8: chen trang dang chay o luong rieng (chi 1 lan mot luc)
      bool m_openDlgBusy = false;   // UX_THAT u7: hop thoai Open dang mo o luong rieng (Windows)
      int m_themeStepNo = 0;
      void applyToolbarIcons();
@@ -723,8 +724,14 @@ private:
     void pageExtractAt(int pageIndex);
     void showThumbnailContextMenu(int pageIndex, QPoint globalPos);
     // insertAt >= 0: tài liệu mới chỉ THÊM trang tại insertAt (O8: giữ ảnh nhỏ sidebar).
-    void reloadTab(DocTab* t, const QString& filePath, const QString& tmpPath, int insertAt = -1);
-    void loadTabFile(DocTab* t, const QString& path, bool structureChanged = true, int insertAt = -1);
+    void reloadTab(DocTab* t, const QString& filePath, const QString& tmpPath, int insertAt = -1,
+                   std::function<void()> done = {});
+    // O8: insertAt>=0 ⇒ PdfDocument::open chạy NỀN (QtConcurrent), UI chỉ làm shutdown + gắn tài liệu.
+    // `done` được gọi ĐÚNG MỘT LẦN khi xong (kể cả khi tab đã đóng giữa chừng).
+    void loadTabFile(DocTab* t, const QString& path, bool structureChanged = true, int insertAt = -1,
+                     std::function<void()> done = {});
+    void loadTabFileNow(DocTab* t, const QString& path, bool structureChanged, int insertAt,
+                        std::shared_ptr<PdfDocument> pre, bool deferTail, std::function<void()> done);
     // TR-TH1 — drag/drop page reorder, undo and redo all funnel through here.
     void onPagesReordered(QList<int> newOrder);
     // Starts ONE async document transaction. `onFinished` (when supplied) is
@@ -742,6 +749,9 @@ private:
     void onCancelSignature();
     void onCommentsRequested();
     void refreshCommentsForPage(DocTab* t, int page);
+    // TR-FIX xoa cham: thay cac dong cua 1 trang trong annotCache (sidebar) bang `rows` da biet,
+    // khong doc lai trang qua loadPage. Gia dinh annotCacheValid.
+    void applyCommentsForPage(DocTab* t, int page, const QList<AnnotInfo>& rows);
     SignParams m_pendSp;
     int  m_pendPage = -1;
     bool m_pendActive = false;

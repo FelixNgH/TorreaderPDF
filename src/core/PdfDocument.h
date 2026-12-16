@@ -34,6 +34,15 @@ public:
     ~PdfDocument();
 
     bool open(const QString& filePath, const QString& password = {});
+    // O8: nhận tài liệu đã mở NỀN (src) vào đối tượng này để giữ nguyên địa chỉ PdfDocument
+    // (renderer/view/sidebar giữ con trỏ tới nó). Yêu cầu: đối tượng này đang đóng, src đang mở.
+    // Sau khi nhận, src rỗng (dtor của src không đóng gì). Trả false nếu không đủ điều kiện.
+    bool adoptFrom(PdfDocument& src);
+    // O8 (đóng nền): chuyển TOÀN BỘ tay cầm PDFium đang mở sang một đối tượng mới rồi trả về.
+    // Đối tượng này rỗng sau đó (địa chỉ không đổi). Đối tượng trả về đóng tài liệu khi bị
+    // huỷ — gọi `QtConcurrent::run([p]{})` để việc đóng (FPDF_CloseDocument, chờ mượn) chạy
+    // ở worker thay vì trên luồng UI. Trả nullptr nếu không có tài liệu mở.
+    std::shared_ptr<PdfDocument> detachForAsyncClose();
     // Rotate View (lead 02/11): 0..3 = xoay hien thi them quarter*90 do, KHONG ghi vao tep goc.
     // Co hieu luc tu lan open() ke tiep (giu qua cac lan dong/mo lai cua cung doi tuong).
     // contentSrcOnce: tep tam chua noi dung HIEN TAI (kem chinh sua chua luu) dung thay cho tep tren dia o lan open() ke tiep.

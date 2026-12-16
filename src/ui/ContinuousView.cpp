@@ -1,7 +1,10 @@
 #include "ContinuousView.h"
 #include "ViewCursorPolicy.h"
+#include "ui/ViewPatchRect.h"
+#include "ui/PageImagePatchFit.h"
 #include "core/EditPhaseAudit.h"
 #include <QDynamicPropertyChangeEvent>
+#include "ui/PageShadow.h"
 #include <QScopeGuard>
 #include "annotations/MarqueeSelect.h"
 #include "ImageDown.h"
@@ -2886,17 +2889,66 @@ void ContinuousView::datLaiLenhVeTrang(int page) {
     requestContinuousRender(page, m_zoom);
 }
 
+// DE 16/12 muc 2: dan patch vao anh nen cua trang khi khong co anh net. Chi khi anh khop tuyet doi voi
+// luoi pixel cua trang o zoom hien tai (cung ti le, cung kich thuoc, khong co chu thich ngoai doi lap); con lai ⇒ false.
+bool ContinuousView::applyDirtyPatchToPageImage(int page, double scale, const QRect& regionPx, const QImage& img)
+{
+    auto reject=[&](const char* why){
+        if(tr::editphase::enabled())tr::editphase::mark(why,0,0,page,0);
+        return false;
+    };
+    const auto it=m_pageImages.find(page);
+    if (it==m_pageImages.end() || it->isNull()) return reject("view-patch-reject-no-page-image");
+    // DE 16/12 muc 2: dieu kien khop luoi pixel nam trong tr::ui::pageImagePatchFits (co test tr_edit_patch_fit).
+    if (tr::editphase::enabled())
+        qInfo().noquote() << QStringLiteral("[e6-fit] page=%1 pageW=%2 pageH=%3 img=%4x%5 cacheScale=%6 cacheViewZoom=%7 zoom=%8 patchScale=%9 region=%10 patchPx=%11x%12 fgn=%13")
+            .arg(page).arg(pageW(page)).arg(pageH(page)).arg(it->width()).arg(it->height())
+            .arg(m_pageImageZoom.value(page,-1.0),0,'g',9).arg(m_pageImageViewZoom.value(page,-1.0),0,'g',9).arg(m_zoom,0,'g',9).arg(scale,0,'g',9)
+            .arg(QStringLiteral("%1,%2 %3x%4").arg(regionPx.x()).arg(regionPx.y()).arg(regionPx.width()).arg(regionPx.height())).arg(img.width()).arg(img.height()).arg(m_fgnRegPage==page);
+    if (!tr::ui::pageImagePatchFits(QSize(pageW(page),pageH(page)), it->size(), regionPx, img.size(),
+            m_pageImageZoom.value(page,-1.0), m_pageImageViewZoom.value(page,-1.0), m_zoom, scale, m_fgnRegPage==page))
+        return reject("view-patch-reject-page-fit");
+    {
+        QImage canvas=it->toImage();
+        if (canvas.isNull() || (canvas.format()!=QImage::Format_ARGB32_Premultiplied && canvas.format()!=QImage::Format_RGB32 && canvas.format()!=QImage::Format_ARGB32))
+            return reject("view-patch-reject-page-format");
+        QPainter pp(&canvas);
+        pp.setCompositionMode(QPainter::CompositionMode_Source);
+        pp.drawImage(regionPx.topLeft(), img);
+        pp.end();
+        *it=QPixmap::fromImage(canvas);
+    }
+    ++m_contStoreGen[page];
+    m_continuousRequested.remove(page);
+    m_pendingRenderScale.remove(page);
+    qDebug().noquote() << "[patch] cont dirty pasted page-image page=" << page << "region=" << regionPx;
+    const QRect onViewport = tr::ui::viewportPatchRect(regionPx, QPoint(pageLeftX(page), pageTopY(page)),
+        QPoint(horizontalScrollBar()->value(), verticalScrollBar()->value()), viewport()->size(), 2);
+    tr::editphase::mark("view-update-req-patch",0,0,page,0);
+    viewport()->update(onViewport);
+    return true;
+}
+
 bool ContinuousView::applyDirtyPatch(int page, double scale, const QRect& regionPx, const QImage& img)
 {
-    if (img.isNull() || page != m_sharpPage || m_sharpPixmap.isNull()) return false;
+    // E6 (DE 16/12 muc 2, diagnostic): ly do tu choi dan patch (chi khi TR_EDIT_PHASE_AUDIT; hanh vi khong doi).
+    // Trang cua mark = m_sharpPage (trang dang co anh net), de thay ro lech trang hay thieu anh.
+    const auto reject=[&](const char* why){
+        if(tr::editphase::enabled())tr::editphase::mark(why,0,0,m_sharpPage,page);
+        return false;
+    };
+    if (img.isNull()) return reject("view-patch-reject-img-null");
+    // DE 16/12 muc 2: khong co anh net cua trang (anh nen da du, sharp bi bo) ⇒ dan vao anh nen cua trang.
+    if (page != m_sharpPage || m_sharpPixmap.isNull()) return applyDirtyPatchToPageImage(page, scale, regionPx, img);
     // Vung ban ve theo luoi pixel that cua trang (pageW/ptW), anh net theo m_zoom: hai luoi lech
     // <0,1 % (≈<1 px o mep trang). Chap nhan trong 0,1 %; lech lon hon thi duong cu.
     const double tol = 1e-3 * qMax(m_zoom, 1e-9);
-    if (qAbs(scale - m_sharpScale) > tol || qAbs(scale - m_zoom) > tol) return false;
+    if (qAbs(scale - m_sharpScale) > tol) return reject("view-patch-reject-scale-sharp");
+    if (qAbs(scale - m_zoom) > tol) return reject("view-patch-reject-scale-zoom");
     // Dan thang vao pixmap (khong toImage/fromImage ca anh net): chi ghi vung patch.
-    if (img.size() != regionPx.size() || m_sharpPixmap.size() != m_sharpRegion.size()
-        || !m_sharpRegion.contains(regionPx))
-        return false;
+    if (img.size() != regionPx.size()) return reject("view-patch-reject-img-size");
+    if (m_sharpPixmap.size() != m_sharpRegion.size()) return reject("view-patch-reject-pixmap-size");
+    if (!m_sharpRegion.contains(regionPx)) return reject("view-patch-reject-outside-region");
     {
         QPainter pp(&m_sharpPixmap);
         pp.setCompositionMode(QPainter::CompositionMode_Source);
@@ -2908,9 +2960,12 @@ bool ContinuousView::applyDirtyPatch(int page, double scale, const QRect& region
     m_pendingRenderScale.remove(page);
     qDebug().noquote() << "[patch] cont dirty pasted page=" << page << "region=" << regionPx;
     // DE 15/12 (muc 3): chi ve lai vung vua dan (doi sang toa do viewport + 2 px mep), khong repaint ca view.
-    const QRect onViewport = regionPx.translated(pageLeftX(page) - horizontalScrollBar()->value(),
-                                                 pageTopY(page) - verticalScrollBar()->value());
-    viewport()->update(onViewport.adjusted(-2, -2, 2, 2));
+    // E6 (DE 16/12 muc 2 UI): mapping shared with tests/edit/TestEditViewRect (margin 2 px, clipped to the viewport).
+    const QRect onViewport = tr::ui::viewportPatchRect(regionPx, QPoint(pageLeftX(page), pageTopY(page)),
+        QPoint(horizontalScrollBar()->value(), verticalScrollBar()->value()), viewport()->size(), 2);
+    // E6 (DE 16/12 muc 1, diagnostic): thoi diem xin ve lai vung dan (de do tre toi view-paint).
+    tr::editphase::mark("view-update-req-patch",0,0,page,0);
+    viewport()->update(onViewport);
     return true;
 }
 
@@ -2952,6 +3007,8 @@ bool ContinuousView::patchPageBounds(int page, const QVector<QRectF>& boundsPt)
 }
 
 void ContinuousView::invalidatePage(int pageIndex) {
+    // E6 chan doan (chi khi TR_EDIT_PHASE_AUDIT): ai bo anh nen cua trang => paint sau do roi vao nhanh thumbnail.
+    tr::editphase::mark("cont-invalidate-page",0,0,pageIndex,0);
     m_pageImages.remove(pageIndex);
     m_pageImageZoom.remove(pageIndex);
     m_pageImageViewZoom.remove(pageIndex);
@@ -2979,6 +3036,7 @@ void ContinuousView::invalidatePage(int pageIndex) {
     // Content changes do not scroll or zoom, so neither of those paths will
     // restart sharpening. Rebuild the visible region for the new revision too;
     // the full-page raster is capped and cannot supply 400% display pixels.
+    tr::editphase::mark("view-update-req-invalidate",0,0,pageIndex,0);
     if (isVisible() && contentEditPageVisible(pageIndex)) m_sharpTimer->start();
     // Lop chu thich ngoai cua trang nay da doi => vung sac net cu het hieu luc.
     if (m_fgnRegPage == pageIndex) clearForeignAnnotRegion();
@@ -3221,7 +3279,7 @@ void ContinuousView::paintEvent(QPaintEvent* event)
     // Background
     // Mau nen ban (sau to giay) theo theme HC: dark => #000000, light => bgAlt. bb-ok
     QColor bg = m_darkMode ? QColor(darkHC().deskBg) : QColor(lightHC().deskBg);  // bb-ok: mau du lieu/overlay/test
-    p.fillRect(viewport()->rect(), bg);
+    { tr::editphase::Scope bgPhase("paint-bg"); p.fillRect(viewport()->rect(), bg); }   // E6 diagnostic (phase audit only)
 
     if (m_pageCount == 0) {
         // LƯỢT 35: KHONG ve chu o day nua. Ve text bang QPainter len viewport
@@ -3258,6 +3316,7 @@ void ContinuousView::paintEvent(QPaintEvent* event)
     for (auto it = m_highlightsByPage.constBegin(); it != m_highlightsByPage.constEnd(); ++it)
         if (!it->isEmpty()) ++hlTotalPages;
 
+    { tr::editphase::Scope pageLoopPhase("paint-page-loop");
     for (int i = 0; i < m_pageCount; ++i) {
         // Canvas rect of this page
         int cx = pageLeftX(i);
@@ -3285,13 +3344,20 @@ void ContinuousView::paintEvent(QPaintEvent* event)
         // DB-ZOOMNET: bong chi nhin thay o VIEN NGOAI trang (trang duoc to trang de len) ⇒ chi to phan
         // nam ngoai trang, giam fill-rate 8 lop x ca khoi; hinh anh y het.
         {
-            const QRect pageRect(vx, vy, cw, ch);
-            const QColor shadowCol = m_darkMode ? QColor(0, 0, 0, 34) : QColor(15, 30, 60, 12);  // bb-ok: mau du lieu/overlay/test
-            for (int li = 1; li <= 8; ++li) {
-                const QRect layer(vx - li + 1, vy - li + 5, cw + 2 * li - 2, ch + 2 * li - 2);
-                const QRegion ring = QRegion(layer).subtracted(QRegion(pageRect));
-                for (const QRect& rr : ring)
-                    p.fillRect(rr, shadowCol);
+            tr::editphase::Scope shadowPhase("paint-shadow");
+            // E6 (DE 16/12 muc 1): the rings are composed once per (size, theme) (tr::ui::pageShadowImage) and blitted.
+            // Source-over is associative, so this matches the per-frame draws within rounding (TestEditShadowParity).
+            // Opt-in (TR_EDIT_SHADOW_CACHE): max diff measured 5 levels (target 4), so the default path stays per-frame.
+            static const bool shadowCacheOn = qEnvironmentVariableIsSet("TR_EDIT_SHADOW_CACHE");
+            if (shadowCacheOn) {
+                if (m_shadowCache.isNull() || m_shadowCacheSize != QSize(cw, ch) || m_shadowCacheDark != m_darkMode) {
+                    m_shadowCache = tr::ui::pageShadowImage(cw, ch, m_darkMode);
+                    m_shadowCacheSize = QSize(cw, ch);
+                    m_shadowCacheDark = m_darkMode;
+                }
+                p.drawImage(vx - tr::ui::kPageShadowMargin, vy - tr::ui::kPageShadowMargin, m_shadowCache);
+            } else {
+                tr::ui::drawPageShadowDirect(p, vx, vy, cw, ch, m_darkMode);
             }
         }
 
@@ -3304,8 +3370,10 @@ void ContinuousView::paintEvent(QPaintEvent* event)
         p.fillRect(vx, vy, cw, ch, Qt::white);  // bb-ok: mau du lieu/overlay/test
 
         pfShadow += pfClock.nsecsElapsed() - pfT; pfT = pfClock.nsecsElapsed();
+        tr::editphase::Scope vecSectionPhase("paint-vector-section");   // E6 diagnostic
         // Vector overlay
         bool drewVector = false;
+        tr::editphase::Scope vectorPhase("paint-vector-stage");   // E6 diagnostic
         auto vit = m_vecStore->constFind(i);
         if (vit != m_vecStore->constEnd() && *vit && (*vit)->isReady() && (*vit)->isComplete()
             && !rasterOnlyApplies(i)) {
@@ -3387,6 +3455,7 @@ QElapsedTimer _dt; _dt.start();
         }
 
         pfVec += pfClock.nsecsElapsed() - pfT; pfT = pfClock.nsecsElapsed();
+        vectorPhase.finish();
         // Lop bu foreign annot (C1): ve DE LEN lop vector ngay sau khi lop vector xong
         // (cho drewVector == true), lam GIONG PdfGpuView::drawForeignAnnotLayers — dung
         // he toa do (vx, vy, cw, ch) cua trang i trong ContinuousView.
@@ -3415,13 +3484,22 @@ QElapsedTimer _dt; _dt.start();
         }
 
         pfFgn += pfClock.nsecsElapsed() - pfT; pfT = pfClock.nsecsElapsed();
+        {   // E6 chan doan: khoang phai (nhanh raster) chi tinh trong block nay
+        tr::editphase::Scope rasterPhase("paint-raster-branch");   // E6 diagnostic
         // Page content — skip raster + sharp region when vector layer is present
         if (!drewVector) {
             if (m_pageImages.contains(i)) {
                 const QPixmap& px = m_pageImages[i];
+                if (tr::editphase::enabled()) {   // E6 chan doan (chi audit): anh nen trang co phu vung paint khong
+                    const QRect dest(vx, vy, cw, ch);
+                    const QRect hit = dest.intersected(paintRect);
+                    tr::editphase::mark("paint-raster-dest-area", 0, static_cast<quint64>(dest.width()) * dest.height(),
+                                        i, static_cast<quint64>(hit.width()) * hit.height());
+                }
                 {   // DB-ZOOMNET: do rieng tung lenh ve anh nen (lan dau cua moi pixmap = nap texture GL)
                     static QSet<qint64> sSeen; const qint64 ck = px.cacheKey();
                     const bool lanDau = !sSeen.contains(ck); if (lanDau) { if (sSeen.size() > 256) sSeen.clear(); sSeen.insert(ck); }
+                    tr::editphase::Scope pageImagePhase("paint-page-image");
                     QElapsedTimer dt; dt.start();
                     p.drawPixmap(QRect(vx, vy, cw, ch), px, px.rect());
                     if (dt.elapsed() > 30)
@@ -3430,6 +3508,7 @@ QElapsedTimer _dt; _dt.start();
                 }
                 if (i == m_sharpPage && !m_sharpPixmap.isNull()) {
                     if (qAbs(m_sharpScale - m_zoom) < 1e-9) {
+                        tr::editphase::Scope sharpPhase("paint-sharp-1to1");
                         QElapsedTimer dt2; dt2.start();
                         p.drawPixmap(QPoint(vx + m_sharpRegion.x(), vy + m_sharpRegion.y()), m_sharpPixmap);
                         if (dt2.elapsed() > 30)
@@ -3464,11 +3543,16 @@ QElapsedTimer _dt; _dt.start();
                         p.drawPixmap(targetR, m_sharpPixmap, m_sharpPixmap.rect());
                     }
                 }
-                qDebug().noquote() << "[bac2] ve bang thumbnail page=" << i;
+                // Log chi 1 lan moi trang: moi lan paint in mot dong stderr lam cham khung dau sau job (E6).
+                { static QSet<int> sBac2Logged; if (sBac2Logged.size() > 256) sBac2Logged.clear();
+                  tr::editphase::mark("paint-thumb-branch",0,0,i,0);
+                  if (!sBac2Logged.contains(i)) { sBac2Logged.insert(i);
+                      qDebug().noquote() << "[bac2] ve bang thumbnail page=" << i; } }
             } else if (m_pagePreview.contains(i)) {
                 // 1027: trang nang (CAD hang trieu object) — ban ve DO DANG cua lat progressive hien truoc,
                 // thay vi "Loading..." suot 10–20 s. Mo/thieu nhung CO HINH; anh that ve toi se de len.
                 p.fillRect(vx, vy, cw, ch, m_darkMode ? QColor(45, 45, 45) : Qt::white);  // bb-ok: mau du lieu/overlay/test
+                tr::editphase::mark("paint-preview-branch",0,0,i,0);   // E6 chan doan (chi audit)
                 const QPixmap& pv = m_pagePreview[i];
                 p.drawPixmap(QRect(vx, vy, cw, ch), pv, pv.rect());
                 { static bool once = false; if (!once) { once = true; qDebug().noquote() << "[preview] VE LAN DAU (ContinuousView) page=" << i << "t_ms=" << EarlyOpen::sinceProcessStartMs(); } }
@@ -3478,6 +3562,7 @@ QElapsedTimer _dt; _dt.start();
                 if (m_renderer) {
                     fallback = m_renderer->bestCachedForPage(i);
                 }
+                tr::editphase::mark("paint-fallback-branch",0,0,i,fallback.isNull()?0:1);   // E6 chan doan (chi audit)
                 if (!fallback.isNull()) {
                     setPageLowRes(i, fallback);
                     p.fillRect(vx, vy, cw, ch, m_darkMode ? QColor(45, 45, 45) : Qt::white);  // bb-ok: mau du lieu/overlay/test
@@ -3487,6 +3572,7 @@ QElapsedTimer _dt; _dt.start();
                     // Khong co gi de ve — nen tron + bao "Loading" de user khong tuong
                     // treo roi bam chong lam app Not Responding (owner 30/08). Chu bien
                     // mat khi co noi dung (vector/raster/lowres) ve de len.
+                    tr::editphase::mark("paint-loading-branch",0,0,i,0);   // E6 chan doan (chi audit)
                     p.fillRect(vx, vy, cw, ch, m_darkMode ? QColor(45, 45, 45) : Qt::white);  // bb-ok: mau du lieu/overlay/test
                     // LUOT 42 (30/09): chu Loading ve qua QImage CPU, khong qua glyph
                     // cache GL (viewport la QOpenGLWidget, xem LoadingBadge.h).
@@ -3497,8 +3583,10 @@ QElapsedTimer _dt; _dt.start();
                 }
             }
         }
+        }
 
         pfPix += pfClock.nsecsElapsed() - pfT; pfT = pfClock.nsecsElapsed();
+        tr::editphase::Scope postPhase("paint-after-pixels");   // E6 diagnostic
         // DB-01: che do Toi — ha do chay cua giay trang (~10%) de khong choi tren nen toi; net ve giu nguyen.
         if (m_darkMode) p.fillRect(vx, vy, cw, ch, QColor(0, 0, 0, 12));  // bb-ok: mau du lieu/overlay/test
 
@@ -3563,6 +3651,7 @@ QElapsedTimer _dt; _dt.start();
         }
     }
 
+    }   // E6 diagnostic: end of paint-page-loop scope
     const qint64 pfLoopEnd = pfClock.nsecsElapsed();
     // ── BAC 2 (SPEC_SMOOTH_123 31/08): yeu cau thumbnail cho trang visible chua co noi dung ─
     for (int i = 0; i < m_pageCount; ++i) {
@@ -3635,6 +3724,7 @@ QElapsedTimer _dt; _dt.start();
         }
     }
     if (m_visualsSrc && !m_visualsSrc->isEmpty()) {
+        tr::editphase::Scope markupPhase("paint-markup-overlay");
         // GL without multisampling ignores path antialiasing; rasterize just the viewport overlay.
         QImage overlay(viewport()->size() * viewport()->devicePixelRatioF(), QImage::Format_ARGB32_Premultiplied);
         overlay.setDevicePixelRatio(viewport()->devicePixelRatioF());

@@ -244,6 +244,8 @@ struct SelectionUi::Impl {
     bool bandPrewarmed=false;
     // E6: a drag preview asked for while a job was running is prepared once the UI is idle again.
     bool dragPreparePending=false;
+    // E6 harness: a Properties edit whose post-paint publish has not run yet (props-deferred); the wait counts it as work.
+    bool propsDeferredPending=false;
     // E6 (DE b): after a property change no drag preview is built; it is built when a drag actually starts.
     bool lazyDragPreview=false;
     QHash<quint64,SelectionViewState> dirtyDocuments;
@@ -405,7 +407,9 @@ struct SelectionUi::Impl {
         overflowAction->setVisible(compact);
         refreshIcons();
     }
-    void publish(){
+    // E6 diagnostic: the caller label goes into the phase log (mark publish-from:<site>) to attribute each publish.
+    void publish(const char* site="unlabelled"){
+        if(tr::editphase::enabled())tr::editphase::mark(site);
         auto phase=audit("publish-state");
         host.setProperty("contentEditStatus",active() && index && !busy()?"ready":busy()?"busy":"inactive");
         host.setProperty("contentEditSelectionCount",selection.ids().size());host.setProperty("contentEditObjectCount",index?index->size():0);
@@ -421,6 +425,8 @@ struct SelectionUi::Impl {
         const bool ready=active() && state.editingAllowed && index && !blocking();
         const bool selected=!selection.ids().isEmpty();
         const auto history=historyCounts.value(state.documentId);
+        // E6 (DE 16/12 muc 1, diagnostic): cost of the toolbar enable pass inside publish-state.
+        tr::editphase::Scope actionsPhase("publish-actions",0,0,-1,0);
         for(auto* action:editActions) {
             bool enabled=ready;
             if(action->property("editRequiresSelection").toBool())enabled=enabled && selected;
@@ -437,21 +443,28 @@ struct SelectionUi::Impl {
                 const auto* mime=QApplication::clipboard()->mimeData();
                 enabled=enabled && mime && mime->hasFormat("application/x-torreader-vector-pdf");
             }
-            action->setEnabled(enabled);
+            // E6 (DE 16/12 muc 1): write the enable state only when it changes (publish runs 3-4 times per job).
+            if(action->isEnabled()!=enabled)action->setEnabled(enabled);
         }
-        for(auto* action:selectionActions)
-            action->setEnabled(ready && (action->objectName()=="contentEditSelectMatching"?index->size()>0:selected));
+        for(auto* action:selectionActions){
+            const bool on=ready && (action->objectName()=="contentEditSelectMatching"?index->size()>0:selected);
+            if(action->isEnabled()!=on)action->setEnabled(on);
+        }
         types->setEnabled(!busy());layers->setEnabled(!busy());filterAction->setEnabled(!busy());
     }
     void cancelPick() {
         ++pickGeneration;for(auto work=pickJob;work;work=work->preceding)work->cancel=true;
     }
-    void updateBusy() {
-        const bool working=busy();progress->setVisible(working);cancelAction->setEnabled(working);publish();
+    // E6 (DE 16/12 lan 14): publishNow=false leaves the publish to the caller (Properties: props-deferred publishes after the paint).
+    void updateBusy(bool publishNow=true) {
+        const bool working=busy();progress->setVisible(working);cancelAction->setEnabled(working);if(publishNow)publish("updateBusy");
         if(!working && dragPreparePending){dragPreparePending=false;if(!editJob && !pendingEdit)prepareDrag();}
     }
-    void showSelection(bool allowDragPreparation=true) {
-        status->setText(QStringLiteral("%1 selected%2").arg(selection.ids().size()).arg(dirtyDocuments.contains(state.documentId)?" · unsaved":""));paint();publish();
+    // E6 (DE 16/12 muc 1): publishNow=false lets a Properties edit defer the panel/toolbar publish to the
+    // post-paint turn (props-deferred already publishes there), keeping the publish out of the first-frame path.
+    void showSelection(bool allowDragPreparation=true, bool publishNow=true) {
+        status->setText(QStringLiteral("%1 selected%2").arg(selection.ids().size()).arg(dirtyDocuments.contains(state.documentId)?" · unsaved":""));paint(publishNow);
+        if(publishNow)publish("showSelection");
         if(allowDragPreparation)prepareDrag();
     }
     void changed(bool allowDragPreparation=true) {
@@ -466,7 +479,8 @@ struct SelectionUi::Impl {
         }
         showSelection(allowDragPreparation);
     }
-    void paint() {
+    // E6 (DE 16/12 muc 1): publishNow=false skips the publish paint() ends with; a Properties edit publishes after its paint.
+    void paint(bool publishNow=true) {
         if(!overlay || !state.viewport) return;
         overlay->setGeometry(state.viewport->rect());
         overlay->outlines.clear();overlay->group={};
@@ -497,7 +511,7 @@ struct SelectionUi::Impl {
         overlay->imageRect=state.displayToWidget.mapRect(dragDisplayBounds);overlay->moving=drag!=Drag::None;
         overlay->dragging=pressed && drag==Drag::None && QLineF(press,current).length()>=3;
         overlay->crossing=current.x()<press.x();
-        overlay->marquee=QRectF(press,current).normalized();overlay->raise();overlay->update();publish();
+        overlay->marquee=QRectF(press,current).normalized();overlay->raise();overlay->update();if(publishNow)publish("marquee");
     }
     void replaceIndex(std::shared_ptr<SelectionIndex> next={}) {
         auto previous=std::move(index);index=std::move(next);
@@ -791,12 +805,15 @@ struct SelectionUi::Impl {
         const bool wasDirty=dirtyDocuments.contains(source.documentId);
         if(mutation){dirtyDocuments.insert(source.documentId,source);editedDocuments.insert(source.documentId);}
         editJob=std::make_shared<EditJob>();editJob->documentId=source.documentId;editJob->kind=request.kind;const auto work=editJob;const auto edit=bindings.edit;const auto serial=generation;
+        g_editPendingFlag().store(true,std::memory_order_release);   // E6 (DE 16/12 muc 1): viec nen nhuong khoa tu luc vao hang
         if(save)tr::editphase::mark("save-queued",source.documentId,source.revision,source.page,serial);
         if(request.kind!=VectorEditRequest::Kind::PrepareDrag)host.setProperty("contentEditError",QString());
         status->setText(request.kind==VectorEditRequest::Kind::PrepareDrag?"Preparing drag preview…":save?"Saving PDF…":request.kind==VectorEditRequest::Kind::ReadText?"Reading text line…":"Editing content…");
         updateBusy();
         auto* watcher=new QFutureWatcher<VectorEditResult>(owner);
         QObject::connect(watcher,&QFutureWatcher<VectorEditResult>::finished,owner,[this,watcher,work,request,source,serial,mutation,wasDirty] {
+            // E6 (DE 16/12 muc 1): xoa co khi khong con job nao (moi duong thoat). Lenh replay trong lambda dat lai co truoc khi guard chay.
+            auto editFlagOff=qScopeGuard([this]{if(!editJob)g_editPendingFlag().store(false,std::memory_order_release);});
             if(request.kind==VectorEditRequest::Kind::Properties)
                 tr::editphase::mark("props-finished-ui",source.documentId,source.revision,source.page,serial);
             tr::editphase::Scope savePublish("save-publish",source.documentId,source.revision,source.page,serial,
@@ -900,7 +917,7 @@ struct SelectionUi::Impl {
                     const auto operationError=host.property("contentEditError").toString();
                     if(!operationError.isEmpty())status->setText(operationError);
                 }
-                updateBusy();refresh();publish();return;
+                updateBusy();refresh();publish("buildPageBytes");return;
             }
             if(result.error.isEmpty() && !result.requiresSignatureWarning){
                 if(result.dirty)dirtyDocuments.insert(source.documentId,source);else dirtyDocuments.remove(source.documentId);
@@ -924,35 +941,57 @@ struct SelectionUi::Impl {
                 historyCounts.remove(source.documentId);
                 if(bindings.contentChanged)bindings.contentChanged(source,{},true,{},EditDirtyPatch{});
                 if(samePage(source,state))reset();
-                refresh();publish();return;
+                refresh();publish("readText");return;
             }
-            updateBusy();
+            // E6 (DE 16/12 lan 14): a Properties edit publishes once after the paint (props-deferred), not here.
+            updateBusy(request.kind!=VectorEditRequest::Kind::Properties);
             const bool current=generation==serial && samePage(source,state);
             if(current && request.kind==VectorEditRequest::Kind::ReadText && !work->cancel){
                 if(!result.error.isEmpty()){
-                    status->setText(result.error);host.setProperty("contentEditError",result.error);publish();
+                    status->setText(result.error);host.setProperty("contentEditError",result.error);publish("error-readText");
                 }else if(result.hasTextObject && !request.ids.isEmpty())showReplaceTextDialog(request.ids,result);
                 refresh();return;
             }
             if(current && !work->cancel){
-                if(!result.error.isEmpty()){status->setText(result.error);host.setProperty("contentEditError",result.error);publish();return;}
+                if(!result.error.isEmpty()){status->setText(result.error);host.setProperty("contentEditError",result.error);publish("error-main");return;}
                 if(!result.clipboard.isEmpty()){
                     auto* mime=new QMimeData;mime->setData("application/x-torreader-vector-pdf",result.clipboard);mime->setData("application/pdf",result.clipboard);QApplication::clipboard()->setMimeData(mime);
                 }
                 if(result.index){replaceIndex(result.index);selection=std::move(result.selected);selectedBoxes=std::move(result.selectionBoxes);selectedBounds=result.selectionBounds;dragBackground={};dragForeground={};}
                 if(undoDelete && result.changed){command(VectorEditRequest::Kind::Undo);return;}
                 if(!result.dragBackground.isNull() && source.displayToWidget==state.displayToWidget){dragBackground=result.dragBackground;dragForeground=result.dragForeground;dragDisplayBounds=result.dragDisplayBounds;showSelection();}
-                else if(request.kind==VectorEditRequest::Kind::Properties){lazyDragPreview=true;showSelection(false);}
+                else if(request.kind==VectorEditRequest::Kind::Properties){
+                    // E6 (DE 16/12 muc 1, diagnostic): chi phi "rebuild selection overlay" (status + paint + publish) trong cua so jobend->idle.
+                    auto overlayPhase=audit("props-show-selection");lazyDragPreview=true;showSelection(false,false);}
                 else if(result.changed)showSelection();
                 else showSelection();
                 if(request.kind==VectorEditRequest::Kind::Save)status->setText("Saved: "+QFileInfo(request.output).fileName());
             }
-            refresh();publish();
+            // E6 (DE 16/12 muc 1): panel/toolbar state of a Properties edit is not needed for the first frame.
+            // It runs right after the paint (one event-loop turn later); the content is already on screen.
+            if(request.kind==VectorEditRequest::Kind::Properties)
+                {tr::editphase::mark("props-deferred-scheduled",source.documentId,source.revision,source.page,serial);
+                propsDeferredPending=true;
+                QTimer::singleShot(0,owner,[this]{tr::editphase::mark("props-deferred-run",0,0,-1,0);refresh();publish("props-deferred");propsDeferredPending=false;});}
+            else{
+                // E6 (DE 16/12 muc 1): publish was outside this else, so a Properties edit also published before the paint.
+                refresh();publish("props-main");
+            }
             if(request.kind==VectorEditRequest::Kind::Properties)
                 tr::editphase::mark("props-handler-end",source.documentId,source.revision,source.page,serial);
         });
         if(request.kind==VectorEditRequest::Kind::Properties)
             tr::editphase::mark("props-queued",source.documentId,source.revision,source.page,serial);
+        // E6 (DE 16/12 muc 2, chan doan): phan dien tich vung dan Properties nam trong khung hien thi (diagnostic only).
+        if(request.kind==VectorEditRequest::Kind::Properties && tr::editphase::enabled() && source.viewport && index){
+            const QRectF dirtyWidget=(index->pdfToDisplay()*source.displayToWidget).mapRect(selectedBounds);
+            const QRectF visible=QRectF(source.viewport->rect());
+            const QRectF inter=dirtyWidget.intersected(visible);
+            const double total=dirtyWidget.width()*dirtyWidget.height();
+            qInfo().noquote()<<QStringLiteral("[props-visible] dirty=%1x%2 visibleFraction=%3")
+                .arg(dirtyWidget.width(),0,'f',0).arg(dirtyWidget.height(),0,'f',0)
+                .arg(total>0?inter.width()*inter.height()/total:0.0,0,'f',3);
+        }
         const auto runEdit=[work,edit,source,request,serial]{
             tr::editphase::Scope saveWorker("save-worker",source.documentId,source.revision,source.page,serial,
                 request.kind==VectorEditRequest::Kind::Save);
@@ -1477,9 +1516,9 @@ SelectionUi::SelectionUi(QMainWindow& host,SelectionUiBindings bindings)
             d->refresh();
         }
     });
-    QObject::connect(QApplication::clipboard(),&QClipboard::dataChanged,this,[this]{d->publish();});
+    QObject::connect(QApplication::clipboard(),&QClipboard::dataChanged,this,[this]{d->publish("clipboard");});
     d->bar->installEventFilter(this);d->refreshIcons();d->layoutToolbar();
-    d->timer.start();d->refresh();d->publish();
+    d->timer.start();d->refresh();d->publish("init");
 }
 SelectionUi::~SelectionUi() {
     d->trackHoverViewport(nullptr);
@@ -1524,7 +1563,15 @@ bool SelectionUi::runAutomationWorkflow(const QJsonArray& steps,int timeoutMs,QJ
     if(timeoutMs<1)return fail("Edit workflow timeout must be positive");
     if(steps.isEmpty())return fail("Edit workflow requires at least one step");
     QElapsedTimer elapsed;elapsed.start();
-    auto pump=[&]{QCoreApplication::processEvents(QEventLoop::AllEvents,10);QThread::msleep(2);};
+    auto pump=[&]{
+        // E6 (DE 16/12 muc 1): diagnostic only. Splits each pump into event dispatch and sleep so the phase log shows where idle waits.
+        {tr::editphase::Scope evPhase("pump-events",d->state.documentId,d->state.revision,d->state.page,d->generation);
+         QCoreApplication::processEvents(QEventLoop::AllEvents,10);}
+        tr::editphase::Scope sleepPhase("pump-sleep",d->state.documentId,d->state.revision,d->state.page,d->generation);
+        // E6 (DE 16/12 muc 1): the clock stops at the first poll where the edit is idle, so a sleep before that poll
+        // only inflates the product time (Windows Sleep rounds to ~12 ms). Yield instead of sleeping.
+        QThread::yieldCurrentThread();
+    };
     auto waitFor=[&](const std::function<bool()>& predicate,const QString& operation){
         while(elapsed.elapsed()<timeoutMs && !predicate())pump();
         if(predicate())return true;
@@ -1780,6 +1827,15 @@ bool SelectionUi::runAutomationWorkflow(const QJsonArray& steps,int timeoutMs,QJ
             continue;
         }
         // E6: change the display zoom through the window's zoom path, then wait until the page is idle again.
+        // E6 (DE 16/12 muc 2, harness): cho ms de cua so ve xong anh net (m_sharpTimer) truoc lenh sua,
+        // dung trang thai nguoi dung co khi sua. Chi dung trong workflow do; khong doi duong sua.
+        if(op==QStringLiteral("settle")){
+            const int ms=step.value(QStringLiteral("ms")).toInt(1000);
+            QElapsedTimer settleClock;settleClock.start();
+            while(settleClock.elapsed()<ms)pump();
+            if(!record(step,true,QStringLiteral("ms=%1").arg(ms)))return fail(QStringLiteral("Could not record settle"));
+            continue;
+        }
         if(op==QStringLiteral("setZoom")){
             const double zoom=step.value(QStringLiteral("zoom")).toDouble(1.0);
             if(!(zoom>0.05 && zoom<=8.0))return fail(QStringLiteral("setZoom zoom must be 0.05..8"));
@@ -1940,7 +1996,7 @@ bool SelectionUi::runAutomationWorkflow(const QJsonArray& steps,int timeoutMs,QJ
             // E6: stop the clock at the first poll where the edit is no longer busy. The poll loop sleeps between
             // checks, so reading the clock after waitFor() returns adds that sleep to the product time.
             double doneMs=-1;
-            if(!waitFor([&]{const bool idle=!d->busy();if(idle && doneMs<0){doneMs=t.nsecsElapsed()/1e6;
+            if(!waitFor([&]{const bool idle=!d->busy() && !d->propsDeferredPending;if(idle && doneMs<0){doneMs=t.nsecsElapsed()/1e6;
                 tr::editphase::mark("props-idle-seen",d->state.documentId,d->state.revision,d->state.page,d->generation);}return idle;},QStringLiteral("property change")))return false;
             tr::editphase::mark("wf-props-done",d->state.documentId,d->state.revision,d->state.page,d->generation);
             const double ms=doneMs>=0?doneMs:t.nsecsElapsed()/1e6;
@@ -2009,7 +2065,7 @@ bool SelectionUi::eventFilter(QObject* watched,QEvent* event) {
                 if(!d->selection.ids().contains(id)){d->selection.replace(id?QVector<ObjectId>{id}:QVector<ObjectId>{});d->changed(false);}
             }
         }
-        d->publish();d->contextMenu->popup(menu->globalPos());return true;
+        d->publish("contextMenu");d->contextMenu->popup(menu->globalPos());return true;
     }
     if(type==QEvent::KeyPress || type==QEvent::ShortcutOverride) {
         auto* key=static_cast<QKeyEvent*>(event);

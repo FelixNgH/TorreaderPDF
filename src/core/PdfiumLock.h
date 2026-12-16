@@ -58,6 +58,15 @@ inline bool pdfiumUrgentPendingBeyond(int ownShare) {
     return g_pdfiumUrgentCounter().load(std::memory_order_acquire) > ownShare;
 }
 
+// E6 (DE 16/12 muc 1): co "lenh sua dang cho/dang chay". Dat ngay khi lenh vao hang (queueEdit),
+// xoa khi job ket thuc. Viec nen (thumbnail, prefetch) doc co nay de nhuong KHOA trong khoang
+// tu luc lenh vao hang toi luc job bat dau (luong pool moi bat dau sau queueEdit vai ms).
+inline std::atomic<bool>& g_editPendingFlag() {
+    static std::atomic<bool> f{false};
+    return f;
+}
+inline bool editPendingNow() { return g_editPendingFlag().load(std::memory_order_acquire); }
+
 // 🔴 0928 LƯỢT 18 (VIỆC 2): trang ma view chinh DANG CHO ANH (primary, chua co anh).
 // Do log r17: thumbnail cung trang giu khoa 1335 ms (FPDF_LoadPage) trong luc render
 // trang do dung chai — hai luot cung mot trang thi mot phai sau. ContinuousView ghi

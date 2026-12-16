@@ -246,6 +246,10 @@ void PdfGpuView::initializeGL() {
             float cov  = 1.0;
             if (aWidthPt > 0.0 && wRaw < 1.0) cov = max(wRaw, uCovFloor);
             float wpx  = max(wRaw, 1.0);
+            // Doan ngan hon be rong net (vd. hatch do dai 0, dau tron): keo dai 2 dau de quad khong suy bien
+            float ext = max(0.0, wpx - L) * 0.5;
+            s0 -= d * ext;
+            s1 += d * ext;
             // ponytail: chi noi quad de khu rang cua khi net > 1px; net <= 1px da du xu ly bang cov
             float aaPad = (wRaw > 1.0) ? 1.5 : 0.0;
             float wAA   = wpx + aaPad;

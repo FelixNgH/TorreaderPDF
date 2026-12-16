@@ -350,6 +350,54 @@ bool PdfDocument::openFrom(const QString& filePath, const QString& password) {
 }
 
 // ── close ─────────────────────────────────────────────────────────────────────
+bool PdfDocument::adoptFrom(PdfDocument& src) {
+    if (&src == this || m_doc || !src.m_doc) return false;
+    m_viewRot = src.m_viewRot;
+    m_viewSrcOnce = src.m_viewSrcOnce;
+    m_shadowPath = src.m_shadowPath;
+    m_doc = src.m_doc;
+    m_openReady.store(src.m_openReady.exchange(false, std::memory_order_acq_rel), std::memory_order_release);
+    m_filePath = src.m_filePath;
+    m_password = src.m_password;
+    m_needPassword = src.m_needPassword;
+    m_contentEditingAllowed = src.m_contentEditingAllowed;
+    m_pageCount = src.m_pageCount;
+    m_pageSizes = src.m_pageSizes;
+    m_pageBoxOrigins = src.m_pageBoxOrigins;
+    m_pageBoxKnown = src.m_pageBoxKnown;
+    m_mapView = src.m_mapView;
+    m_fileSize = src.m_fileSize;
+    m_fileAccess = src.m_fileAccess;
+#ifdef _WIN32
+    m_fileHandle = src.m_fileHandle;
+    m_mapHandle = src.m_mapHandle;
+    src.m_fileHandle = INVALID_HANDLE_VALUE;
+    src.m_mapHandle = nullptr;
+#else
+    m_fileFd = src.m_fileFd;
+    src.m_fileFd = -1;
+#endif
+    // src giữ lại vỏ rỗng: dtor/close của nó không còn tài nguyên nào để giải phóng.
+    src.m_doc = nullptr;
+    src.m_mapView = nullptr;
+    src.m_fileSize = 0;
+    src.m_shadowPath.clear();
+    src.m_pageCount = 0;
+    src.m_pageSizes.clear();
+    src.m_pageBoxOrigins.clear();
+    src.m_pageBoxKnown.clear();
+    return true;
+}
+
+std::shared_ptr<PdfDocument> PdfDocument::detachForAsyncClose() {
+    if (!m_doc) return nullptr;
+    auto retired = std::make_shared<PdfDocument>();
+    retired->adoptFrom(*this);   // src (this) rỗng: m_doc, mmap, handle đã chuyển
+    m_openReady.store(false, std::memory_order_release);
+    m_filePath.clear();
+    return retired;
+}
+
 void PdfDocument::close() {
     // 🔴🔴 0928 LƯỢT 14 — CHỜ VIỆC NỀN XONG TRƯỚC KHI ĐÓNG (vá 4/4 minidump).
     // Bằng chứng: 4/4 minidump chết trên luồng QtConcurrent trong
