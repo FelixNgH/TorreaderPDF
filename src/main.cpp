@@ -617,6 +617,8 @@ static void heapSummary(long long& nHeaps, long long& freeKB, long long& freeBlo
 // mac dinh tat va khong them chi phi. Day la thu duy nhat bat duoc cho UI dung >100ms MA
 // KHONG phai do doi khoa pdfium (ca [guilock]/[lockwait] deu ~0 trong cua so zoom 200%).
 #include <atomic>
+#include <chrono>
+#include <thread>
 #include "core/StallSampler.h"
 static std::atomic<bool> g_trStallArm{false};   // true ngay truoc app.exec() cua app that: bat dau tinh [stall] (6.3)
 // Watchdog [stall]: WM_TIMER bi bo doi khi hang doi co thong diep khac lien tuc (keo doi co cua so, paint) => QTimer 20 ms
@@ -650,6 +652,10 @@ public:
     }
 };
 
+// O8 selftest: handler chậm nhất kể từ lần reset (chỉ ghi nhận, không đổi hành vi).
+struct TrSlowestEvent { qint64 ms = 0; const char* cls = "-"; int type = 0; };
+static TrSlowestEvent g_trSlowest;
+
 class TrProbeApp : public QApplication {
 public:
     using QApplication::QApplication;
@@ -677,6 +683,7 @@ public:
         QElapsedTimer t; t.start();
         const bool r = QApplication::notify(recv, ev);
         const qint64 ms = t.elapsed();
+        if (ms > g_trSlowest.ms) { g_trSlowest.ms = ms; g_trSlowest.cls = cls; g_trSlowest.type = evType; }
         static const int kSlotMs = qEnvironmentVariableIntValue("TORREADER_SLOTMS") > 0 ? qEnvironmentVariableIntValue("TORREADER_SLOTMS") : 120;   // do chan doan: ha nguong tren may nhanh
         if (ms > kSlotMs) {
             qDebug().noquote() << "[slotms] notify" << cls << evName(evType) << evType << "ms=" << ms;
@@ -1299,6 +1306,9 @@ static int trMainImpl(int argc, char* argv[]) {
         w.resize(1400, 900);
         w.move(QGuiApplication::platformName() == QLatin1String("offscreen") ? QPoint(0, 0) : QPoint(-32000, -32000));
         w.show();
+        // Đo page fault của CHÍNH bước mở tệp gốc (trước cửa sổ chèn) — nguồn ~280k fault đã khoanh.
+        PROCESS_MEMORY_COUNTERS pmcOpen0{}; pmcOpen0.cb = sizeof pmcOpen0;
+        GetProcessMemoryInfo(GetCurrentProcess(), &pmcOpen0, sizeof pmcOpen0);
         w.openFile(goc, false);
         // Đường người dùng: menu "Insert Pages from File" gọi pageInsertFromFile; ở đây hộp
         // thoại được thay bằng seam trả về tệp chen, phần còn lại (thân hàm) chạy y hệt menu.
@@ -1306,6 +1316,9 @@ static int trMainImpl(int argc, char* argv[]) {
         qint64 gapBoot = 0;
         th = w.findChild<ThumbnailPanel*>();
         const bool loaded = th && waitStable(nGoc, 1000, 120000, gapBoot);
+        PROCESS_MEMORY_COUNTERS pmcOpen1{}; pmcOpen1.cb = sizeof pmcOpen1;
+        GetProcessMemoryInfo(GetCurrentProcess(), &pmcOpen1, sizeof pmcOpen1);
+        const qint64 pfOpenGoc = qint64(pmcOpen1.PageFaultCount) - qint64(pmcOpen0.PageFaultCount);
         if (!loaded) {
             std::printf("{\"loi\":\"sidebar goc khong on dinh\",\"items\":%d,\"icons\":%d}\n",
                         th ? th->debugItemCount() : -1, th ? th->debugIconCount() : -1);
@@ -1326,9 +1339,31 @@ static int trMainImpl(int argc, char* argv[]) {
         waitStable(nGoc, 1000, 120000, gapCuon);
         const int iconsTruoc = th->debugIconCount();
         th->debugResetCounters();   // từ đây đếm riêng lượt vẽ do việc chèn gây ra
+        g_trSlowest = TrSlowestEvent{};
         th->debugResetCounters();
         qint64 gapIns = 0;
+        // Đo độ trễ HỆ THỐNG: luồng phụ ngủ 10 ms liên tục; trễ lớn ⇒ cả tiến trình/máy bị đứng,
+        // khi đó khoảng lặng UI không phải lỗi mã (dùng để loại lần đo nhiễu).
+        std::atomic<bool> lagRun{true};
+        std::atomic<qint64> lagMax{0};
+        // Đo phân trang/IO của CHÍNH tiến trình trong cửa sổ chèn (page fault, byte đọc/ghi).
+        PROCESS_MEMORY_COUNTERS pmcBefore{}; pmcBefore.cb = sizeof pmcBefore;
+        IO_COUNTERS ioBefore{};
+        GetProcessMemoryInfo(GetCurrentProcess(), &pmcBefore, sizeof pmcBefore);
+        GetProcessIoCounters(GetCurrentProcess(), &ioBefore);
+        std::thread lagThread([&lagRun, &lagMax] {
+            auto prev = std::chrono::steady_clock::now();
+            while (lagRun.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                const auto now = std::chrono::steady_clock::now();
+                const qint64 lag = std::chrono::duration_cast<std::chrono::milliseconds>(now - prev).count() - 10;
+                if (lag > lagMax.load()) lagMax.store(lag);
+                prev = now;
+            }
+        });
         QElapsedTimer tIns; tIns.start();
+        if (qEnvironmentVariableIsSet("TR_O8_TRACE"))
+            std::fprintf(stderr, "[o8gap] t0=%lld\n", (long long)QDateTime::currentMSecsSinceEpoch());
         w.pageInsertFromFile(before);
         const qint64 callMs = tIns.elapsed();
         // Mốc sẵn sàng = lúc mọi ô trong dải nhìn đã có ảnh (lần đầu); sau đó pump thêm 1 s
@@ -1340,6 +1375,9 @@ static int trMainImpl(int argc, char* argv[]) {
             while (t2.elapsed() < 120000) {
                 QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
                 const qint64 now = tIns.elapsed();
+                // O8 trace: vị trí khoảng lặng UI (ms kể từ lúc gọi chèn) để ghi điểm kẹt.
+                if (now - last >= 50 && qEnvironmentVariableIsSet("TR_O8_TRACE"))
+                    std::fprintf(stderr, "[o8gap] at=%lld gap=%lld\n", (long long)now, (long long)(now - last));
                 gapIns = qMax(gapIns, now - last);
                 last = now;
                 if (th->debugItemCount() == nGoc + nChen && bandReady()) { tReady = now; break; }
@@ -1348,16 +1386,41 @@ static int trMainImpl(int argc, char* argv[]) {
         }
         const bool done = tReady >= 0;
         waitStable(nGoc + nChen, 1000, 1000, gapIns);   // pump yên 1 s, chỉ để đếm lượt vẽ còn lại
+        // Đối chứng: page fault khi UI NHÀN RỖI 1 s sau khi chèn (không thao tác nào) = nền tiến trình.
+        PROCESS_MEMORY_COUNTERS pmcIdle0{}; pmcIdle0.cb = sizeof pmcIdle0;
+        GetProcessMemoryInfo(GetCurrentProcess(), &pmcIdle0, sizeof pmcIdle0);
+        {
+            QElapsedTimer tIdle; tIdle.start();
+            while (tIdle.elapsed() < 1000) { QCoreApplication::processEvents(QEventLoop::AllEvents, 20); QThread::msleep(5); }
+        }
+        PROCESS_MEMORY_COUNTERS pmcIdle1{}; pmcIdle1.cb = sizeof pmcIdle1;
+        GetProcessMemoryInfo(GetCurrentProcess(), &pmcIdle1, sizeof pmcIdle1);
+        const qint64 pfIdle = qint64(pmcIdle1.PageFaultCount) - qint64(pmcIdle0.PageFaultCount);
+        lagRun = false;
+        lagThread.join();
+        const qint64 sysLagMs = lagMax.load();
+        PROCESS_MEMORY_COUNTERS pmcAfter{}; pmcAfter.cb = sizeof pmcAfter;
+        IO_COUNTERS ioAfter{};
+        GetProcessMemoryInfo(GetCurrentProcess(), &pmcAfter, sizeof pmcAfter);
+        GetProcessIoCounters(GetCurrentProcess(), &ioAfter);
+        const qint64 pfDelta = qint64(pmcAfter.PageFaultCount) - qint64(pmcBefore.PageFaultCount);
+        const qint64 ioReadMb = qint64((ioAfter.ReadTransferCount - ioBefore.ReadTransferCount) >> 20);
+        const qint64 ioWriteMb = qint64((ioAfter.WriteTransferCount - ioBefore.WriteTransferCount) >> 20);
         const qint64 msDuAnh = tReady;
         const qint64 uiKhoa = qMax(callMs, gapIns);
         std::printf("{\"ve_lai\":%d,\"khoi_phuc_cache\":%d,\"ms_toi_du_anh\":%lld,\"ui_khoa_max_ms\":%lld,"
                     "\"anh_truoc\":%d,\"trang_goc\":%d,\"trang_chen\":%d,\"sau_chen\":%d,\"anh_sau\":%d,\"xong\":%s,"
-                    "\"call_ms\":%lld,\"gap_ms\":%lld}\n",
+                    "\"call_ms\":%lld,\"gap_ms\":%lld,\"slot_max_ms\":%lld,\"slot_cls\":\"%s\",\"slot_type\":%d,\"sys_lag_max_ms\":%lld,"
+                    "\"pf_delta\":%lld,\"io_read_mb\":%lld,\"io_write_mb\":%lld,\"pf_idle_1s\":%lld,\"pf_open_goc\":%lld}\n",
                     th->debugAcceptedCount(), th->debugCacheRestoredCount(),
                     static_cast<long long>(done ? msDuAnh : -1), static_cast<long long>(uiKhoa),
                     iconsTruoc, nGoc, nChen, th->debugItemCount(), th->debugIconCount(),
                     done ? "true" : "false",
-                    static_cast<long long>(callMs), static_cast<long long>(gapIns));
+                    static_cast<long long>(callMs), static_cast<long long>(gapIns),
+                    static_cast<long long>(g_trSlowest.ms), g_trSlowest.cls, g_trSlowest.type,
+                    static_cast<long long>(sysLagMs),
+                    static_cast<long long>(pfDelta), ioReadMb, ioWriteMb, static_cast<long long>(pfIdle),
+                    static_cast<long long>(pfOpenGoc));
         std::fflush(stdout);
         // Chỉ dùng cho cờ tự thử: thoát ngay, tránh đường huỷ MainWindow (xem trThoatNhanh).
         std::_Exit(done ? 0 : 4);

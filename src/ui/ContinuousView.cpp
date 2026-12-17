@@ -4,6 +4,12 @@
 #include "ui/PageImagePatchFit.h"
 #include "core/EditPhaseAudit.h"
 #include <QDynamicPropertyChangeEvent>
+#include <QDateTime>
+#include <QTime>
+
+// [zoomms] do thoi gian zoom: moc cuon Ctrl gan nhat va co dang cho ve net hay khong.
+static qint64 s_zoomWheelT0 = 0;
+static bool   s_zoomPending = false;
 #include "ui/PageShadow.h"
 #include <QScopeGuard>
 #include "annotations/MarqueeSelect.h"
@@ -235,17 +241,26 @@ ContinuousView::ContinuousView(QWidget* parent)
            // trang chính mới là đường tới hạn. Nay: chưa có ảnh nền + đã xin vẽ trang
            // chính ⇒ HẸN LẠI 60 ms, tối đa 40 nhịp (2,4 s) rồi cứ xin như cũ — trang
            // chỉ có vector / vẽ lỗi vẫn có vùng nét, không đói.
-            if (nenCoPx <= 0.0
+            // [zoomms] Tran 40 nhip ap cho CA dieu kien (truoc day nhanh activeGen/downscale
+            // khong co tran ⇒ trang chinh bi giu sau khoa PDFium (7-8 s) lam hoan vung net vo han).
+            if (nenCoPx <= 0.0 && m_sharpDefer < 40
                 && (m_renderer->isContinuousPageActive(pgPrimary)
                     // PDFium can finish before the background conversion has
                     // installed its page bitmap. Wait for that bitmap too:
                     // otherwise the same revision randomly uses a native-scale
                     // sharp region or a downsampled full-page raster at 100%.
                     || m_contDownscaleInFlight > 0
-                    || ((m_primaryRequested || m_contSettleTimer->isActive()) && m_sharpDefer < 40))) {
+                    || m_primaryRequested || m_contSettleTimer->isActive())) {
                ++m_sharpDefer;
+               // [zoomms] Log chi nhip 1 va moi 10 nhip: moi khung hoan ghi 1 dong lam I/O trong luc zoom
+               // (46 dong/lan do 1800) va keo dai paint. Hanh vi hoan khong doi.
+               if (m_sharpDefer == 1 || m_sharpDefer % 10 == 0)
                qDebug() << "[perf] cont sharp HOAN — chua co anh trang chinh, defer="
-                        << m_sharpDefer;
+                        << m_sharpDefer
+                        << "[why] activeGen=" << m_renderer->isContinuousPageActive(pgPrimary)
+                        << "downscale=" << m_contDownscaleInFlight
+                        << "primReq=" << m_primaryRequested
+                        << "settleAct=" << m_contSettleTimer->isActive();
                m_sharpTimer->start();
                return;
            }
@@ -3270,6 +3285,7 @@ void ContinuousView::paintEvent(QPaintEvent* event)
     QElapsedTimer paintTimer;
     paintTimer.start();
     qint64 pfShadow = 0, pfVec = 0, pfFgn = 0, pfPix = 0, pfRest = 0, pfT = 0; int pfPages = 0;   // DB-ZOOMNET: do paint
+    int blurVisible = 0;   // [zoomms] trang trong vung nhin chua co anh dung muc zoom hien tai
     QElapsedTimer pfClock; pfClock.start();
 
     QPainter p(viewport());
@@ -3339,6 +3355,30 @@ void ContinuousView::paintEvent(QPaintEvent* event)
         int vy = cy - scrollY;
 
         ++pfPages; pfT = pfClock.nsecsElapsed();
+        // [zoomms] "net" = khop zoom VA du pixel cho DPI man hinh (canh dai x zoom x DPR, sai so 2%).
+        // Chi dung cho bo do; khong doi cach ve.
+        {
+            const auto imIt = m_pageImages.constFind(i);
+            const QSizeF ps = pageSizePt(i);
+            const double needPx = qMax(ps.width(), ps.height()) * m_zoom * devicePixelRatioF() * 0.98;
+            const bool dpiOk = imIt != m_pageImages.constEnd() && !imIt->isNull()
+                               && qreal(qMax(imIt->width(), imIt->height())) >= needPx;
+            if (!pageImageMatchesZoom(i) || !dpiOk) {
+                ++blurVisible;
+                // [zoomms] ghi trang nao con mo (bo do: biet o nao giu khung mo lau)
+                // Chi ghi 1 lan moi (trang, nac zoom): ghi moi khung lam I/O log tang thoi gian paint do chinh bo do.
+                static qint64 s_blurLoggedWheelT0 = -1;
+                static QSet<int> s_blurLogged;
+                if (s_zoomPending) {
+                    if (s_blurLoggedWheelT0 != s_zoomWheelT0) { s_blurLoggedWheelT0 = s_zoomWheelT0; s_blurLogged.clear(); }
+                    if (!s_blurLogged.contains(i)) {
+                        s_blurLogged.insert(i);
+                        qDebug().noquote() << "[zoomms] blur page=" << i
+                            << "activeRender=" << (m_renderer ? m_renderer->isContinuousPageActive(i) : false);
+                    }
+                }
+            }
+        }
         // Drop shadow (offset 4 px, semi-transparent)
         // DB-01: bong mem nhieu lop (truoc: khoi den cung lech kShadow)
         // DB-ZOOMNET: bong chi nhin thay o VIEN NGOAI trang (trang duoc to trang de len) ⇒ chi to phan
@@ -3924,7 +3964,26 @@ QElapsedTimer _dt; _dt.start();
     if (m_selecting || m_selStart != m_selEnd)
         drawSelection(p);
 
+    if (s_zoomPending) {
+        if (blurVisible > 0) {
+            // Chi ghi khi so o mo doi (ghi moi khung paint tao I/O lam lech do paint (c)).
+            static qint64 s_lastBlurT0 = -1;
+            static int s_lastBlurN = -1;
+            if (s_lastBlurT0 != s_zoomWheelT0 || s_lastBlurN != blurVisible) {
+                s_lastBlurT0 = s_zoomWheelT0;
+                s_lastBlurN = blurVisible;
+                qDebug().noquote() << "[zoomms] blur tiles=" << blurVisible;
+            }
+        } else {
+            qDebug().noquote() << "[zoomms] sharp ready ms=" << (QDateTime::currentMSecsSinceEpoch() - s_zoomWheelT0);
+            s_zoomPending = false;
+            g_contZoomPendingFlag().store(false, std::memory_order_release);
+        }
+    }
+
     qint64 paintMs = paintTimer.elapsed();
+    if (paintMs > 16)
+        qDebug().noquote() << "[scrollms] paint=" << paintMs;
     if (paintMs > 50)
         qDebug().noquote() << "[paintprof] total=" << paintMs << "pages=" << pfPages << "shadow/bg=" << pfShadow / 1000000
                            << "vec=" << pfVec / 1000000 << "fgn=" << pfFgn / 1000000 << "pix=" << pfPix / 1000000
@@ -3942,6 +4001,14 @@ void ContinuousView::wheelEvent(QWheelEvent* event)
         { QElapsedTimer _e; _e.start(); 
             
                 if (event->modifiers() & Qt::ControlModifier) {
+                    // [zoomms] nac truoc chua kip bao "sharp ready" ma nac moi da den: ghi de lai
+                    // de bo do dem duoc du moi nac (nac bi thay the = "superseded", khong mat im lang).
+                    if (s_zoomPending)
+                        qDebug().noquote() << "[zoomms] superseded ageMs=" << (QDateTime::currentMSecsSinceEpoch() - s_zoomWheelT0);
+                    s_zoomWheelT0 = QDateTime::currentMSecsSinceEpoch();
+                    s_zoomPending = true;
+                    g_contZoomPendingFlag().store(true, std::memory_order_release);
+                    qDebug().noquote() << "[zoomms] wheel t=" << QTime::currentTime().toString("hh:mm:ss.zzz");
                     // Zoom gesture — keep canvas point under cursor fixed
                     double delta   = event->angleDelta().y() / 1200.0;
                     double newZoom = qBound(0.1, m_zoom + delta, 10.0);

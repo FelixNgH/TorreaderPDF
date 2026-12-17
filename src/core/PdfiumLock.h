@@ -67,6 +67,15 @@ inline std::atomic<bool>& g_editPendingFlag() {
 }
 inline bool editPendingNow() { return g_editPendingFlag().load(std::memory_order_acquire); }
 
+// [zoomms] Co "dang zoom Continuous chua net xong": ContinuousView dat khi nac Ctrl+cuon vao hang
+// (wheelEvent), xoa khi vung nhin da net (paintEvent). Thumbnail doc co nay de NHUONG khoa,
+// khong gianh s_pdfiumMutex trong luc nguoi dung dang zoom (do: thumbnail trang 1 giu khoa 1,4 s).
+inline std::atomic<bool>& g_contZoomPendingFlag() {
+    static std::atomic<bool> f{false};
+    return f;
+}
+inline bool contZoomPendingNow() { return g_contZoomPendingFlag().load(std::memory_order_acquire); }
+
 // 🔴 0928 LƯỢT 18 (VIỆC 2): trang ma view chinh DANG CHO ANH (primary, chua co anh).
 // Do log r17: thumbnail cung trang giu khoa 1335 ms (FPDF_LoadPage) trong luc render
 // trang do dung chai — hai luot cung mot trang thi mot phai sau. ContinuousView ghi
@@ -198,9 +207,9 @@ public:
         // Bat bang TORREADER_GUILOCK=1.
         static const bool kGuiLockAudit = !qEnvironmentVariableIsEmpty("TORREADER_GUILOCK");
         if (isMain && kGuiLockAudit)
-            qDebug().noquote() << "[guilock] cho=" << waited << "ms at" << m_file << ":" << m_line;
+            qInfo().noquote() << "[guilock] cho=" << waited << "ms at" << m_file << ":" << m_line;
         if (waited > 300) {
-            qDebug().noquote() << "[lockwait] ms=" << waited << "at" << m_file << ":" << m_line
+            qInfo().noquote() << "[lockwait] ms=" << waited << "at" << m_file << ":" << m_line
                                << "main=" << (isMain ? 1 : 0) << "trang=" << m_page;
         }
     }

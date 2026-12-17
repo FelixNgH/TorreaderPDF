@@ -294,10 +294,45 @@ static bool heapCompactOnClose() {
 
 // Write temp file to system temp dir (not next to PDF) to avoid permission issues
 // on protected locations: Downloads, network shares, read-only USB, UAC folders.
+// Ten ban nhap co khoa theo PID: <ten>_<ms>_p<pid>.tortmp. Tien trinh con song thi
+// sweepOrphanTempDrafts() KHONG xoa ban nhap cua no (tab mo lau khong ghi van giu).
 static QString makeTmpPath(const QString& pdfPath) {
     return QDir::temp().filePath(
         QFileInfo(pdfPath).baseName() + "_" +
-        QString::number(QDateTime::currentMSecsSinceEpoch()) + ".tortmp");
+        QString::number(QDateTime::currentMSecsSinceEpoch()) + "_p" +
+        QString::number(QCoreApplication::applicationPid()) + ".tortmp");
+}
+
+#ifndef Q_OS_WIN
+#include <unistd.h>
+#include <cerrno>
+#endif
+
+// PID con song? Windows: OpenProcess + STILL_ACTIVE. Khac: kill(pid,0).
+static bool processAlive(qint64 pid) {
+    if (pid <= 0) return false;
+#ifdef Q_OS_WIN
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+    if (!h) return GetLastError() == ERROR_ACCESS_DENIED;   // co tien trinh nhung khong mo duoc: coi la song
+    DWORD code = 0;
+    const bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+    CloseHandle(h);
+    return alive;
+#else
+    return ::kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM;
+#endif
+}
+
+// Lay PID tu ten ban nhap "<...>_p<pid>.tortmp[...]"; -1 neu ten cu (khong co PID).
+static qint64 draftOwnerPid(const QString& fileName) {
+    const int dot = fileName.indexOf(QLatin1String(".tortmp"), 0, Qt::CaseInsensitive);
+    if (dot < 0) return -1;
+    const QString stem = fileName.left(dot);
+    const int at = stem.lastIndexOf(QLatin1String("_p"));
+    if (at < 0) return -1;
+    bool ok = false;
+    const qint64 pid = stem.mid(at + 2).toLongLong(&ok);
+    return ok ? pid : -1;
 }
 
 bool removeWorkingCopy(const QString& path) {
@@ -319,16 +354,25 @@ bool removeWorkingCopy(const QString& path) {
 }
 
 // Dọn bản nháp `.tortmp` mồ côi trong %TEMP% (app bị kill/_Exit không kịp xoá).
-// Chỉ xoá tệp: đuôi .tortmp, nằm đúng thư mục temp, cũ > 1 giờ, và xoá được
+// Chỉ xoá tệp: đuôi .tortmp, nằm đúng thư mục temp, cũ > 10 phút, và xoá được
 // (tệp đang bị tiến trình khác khoá thì QFile::remove thất bại ⇒ bỏ qua).
+// 10 phút (CEO 17/12): mỗi lượt treo để lại bản 514 MB; 13 tệp = 6,6 GB đầy ổ C.
+// Gồm cả tệp phụ `<ten>.tortmp.<hậu tố>` (vd `.ownaptmp`, QTemporaryFile) còn sót khi tiến trình bị giết.
 void sweepOrphanTempDrafts() {
     const QDir tmp = QDir::temp();
-    const qint64 cutoff = QDateTime::currentMSecsSinceEpoch() - 60LL * 60 * 1000;
+    const qint64 cutoff = QDateTime::currentMSecsSinceEpoch() - 10LL * 60 * 1000;
     int removed = 0;
-    for (const QFileInfo& fi : tmp.entryInfoList({QStringLiteral("*.tortmp")}, QDir::Files)) {
-        if (fi.suffix().compare(QLatin1String("tortmp"), Qt::CaseInsensitive) != 0) continue;
+    for (const QFileInfo& fi : tmp.entryInfoList({QStringLiteral("*.tortmp*")}, QDir::Files)) {
+        if (!fi.fileName().contains(QLatin1String(".tortmp"), Qt::CaseInsensitive)) continue;
         if (fi.lastModified().toMSecsSinceEpoch() > cutoff) continue;
-        if (removeWorkingCopy(fi.absoluteFilePath())) ++removed;
+        // Khoa PID: ban nhap cua tien trinh con song khong bao gio bi xoa (du da cu).
+        if (processAlive(draftOwnerPid(fi.fileName()))) continue;
+        // Bản chính .tortmp đi qua removeWorkingCopy (có kiểm tra an toàn); phụ thì QFile::remove
+        // nhưng vẫn chỉ trong thư mục temp (entryInfoList đã giới hạn) và chỉ khi đã cũ.
+        const bool ok = fi.suffix().compare(QLatin1String("tortmp"), Qt::CaseInsensitive) == 0
+            ? removeWorkingCopy(fi.absoluteFilePath())
+            : QFile::remove(fi.absoluteFilePath());
+        if (ok) ++removed;
     }
     if (removed > 0)
         qInfo().noquote() << "[tortmp] don ban nhap mo coi:" << removed;
@@ -8361,9 +8405,10 @@ void MainWindow::loadTabFileNow(DocTab* t, const QString& path, bool structureCh
                 QtConcurrent::run([retired] {});
             } else {
                 auto fired = std::make_shared<bool>(false);
-                auto kick = [retired, fired] {
+                auto kick = [retired, fired, o8tr] {
                     if (*fired) return;
                     *fired = true;
+                    if (o8tr) std::fprintf(stderr, "[o8gap] kickClose=%lld\n", (long long)QDateTime::currentMSecsSinceEpoch());
                     QtConcurrent::run([retired] {});
                 };
                 connect(t->renderer.get(), &PdfRenderer::pageReady, this,
@@ -8466,10 +8511,10 @@ void MainWindow::loadTabFileNow(DocTab* t, const QString& path, bool structureCh
         }
     };
     // O8 (DE 23h40, bước 2): thumbnail + sidebar có thể chờ trang đầu vẽ xong (pageReady đầu tiên)
-    // thay vì chạy song song bước nạp. THÍ NGHIỆM, mặc định TẮT (TR_O8_THUMB_GATE=1 bật): đo H không
+    // thay vì chạy song song bước nạp. MẶC ĐỊNH BẬT từ 17/12 (6 lần H: ui_khoa 81–153 ms, median 125; TR_O8_NO_THUMB_GATE=1 để tắt): đo H không
     // thấy giảm ui_khoa (588/591 vs 676/585/965 ms); chế độ nhanh không gọi requestPage nên bị trễ.
     const bool gateThumb = !deferTail && !done && t->renderer && t->view && !m_fastMode
-                           && qEnvironmentVariableIsSet("TR_O8_THUMB_GATE");
+                           && !qEnvironmentVariableIsSet("TR_O8_NO_THUMB_GATE");
     if (!deferTail && !gateThumb) thumbPart();
 
     o8p("pre3");
@@ -8574,13 +8619,16 @@ if (m_fastMode && m_continuousView) {
         QPointer<MainWindow> self(this);
         const quint64 serial = t->serial;
         auto fired = std::make_shared<bool>(false);
-        auto start = [self, t, serial, thumbPart, sidebarPart, fired] {
+        auto start = [self, t, serial, thumbPart, sidebarPart, fired, o8tr] {
             if (*fired || !self) return;
             *fired = true;
-            QTimer::singleShot(0, self, [self, t, serial, thumbPart, sidebarPart] {
+            QTimer::singleShot(0, self, [self, t, serial, thumbPart, sidebarPart, o8tr] {
                 if (!self || !self->tabAlive(t, serial)) return;
+                QElapsedTimer tt; tt.start();
                 thumbPart();
+                if (o8tr) std::fprintf(stderr, "[o8] gate-thumb %lld ms\n", (long long)tt.restart());
                 sidebarPart();
+                if (o8tr) std::fprintf(stderr, "[o8] gate-sidebar %lld ms\n", (long long)tt.elapsed());
             });
         };
         connect(t->renderer.get(), &PdfRenderer::pageReady, this,

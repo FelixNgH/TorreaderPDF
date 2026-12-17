@@ -942,7 +942,7 @@ if(BUILD_TESTS)
             set_tests_properties(tr_edit_l2_${case} PROPERTIES TIMEOUT 300
                 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
         endforeach()
-        foreach(case textEditAndAdd originalFont textLayers combiningMarksReedit nativeSplitLine actualTextEncoding saveFilenameLifetime heavyTextSave heavyTextSaveNewFile heavyTextSaveAfterUndo)
+        foreach(case textEditAndAdd originalFont inMemoryReplaceTextTail addTextEqualLengthInMemory deleteSeedThenReadReplacement undoReinsertKeepsZAfterHiddenShape textLayers combiningMarksReedit nativeSplitLine actualTextEncoding saveFilenameLifetime heavyTextSave heavyTextSaveNewFile heavyTextSaveAfterUndo)
             add_test(NAME tr_edit_l3_${case} COMMAND ${CMAKE_COMMAND}
                 "-DTEST_EXECUTABLE=$<TARGET_FILE:TestEditL3>"
                 "-DTEST_CASE=${case}"
@@ -999,6 +999,9 @@ if(BUILD_TESTS)
             tests/edit_fixtures/ArchitecturalDrawing.cpp)
         target_include_directories(TestEditL3Ui PRIVATE tests)
         target_link_libraries(TestEditL3Ui PRIVATE tr_edit_ui Qt6::Widgets Qt6::Test pdfium ${QPDF_TARGET})
+        if(WIN32)
+            target_link_libraries(TestEditL3Ui PRIVATE dbghelp)
+        endif()
         target_compile_definitions(TestEditL3Ui PRIVATE
             "TR_EDIT_VIETNAMESE_FONT=\"${CMAKE_CURRENT_SOURCE_DIR}/resources/brand/fonts/BeVietnamPro-400.ttf\"")
         if(WIN32)

@@ -514,6 +514,7 @@ struct SelectionUi::Impl {
         overlay->marquee=QRectF(press,current).normalized();overlay->raise();overlay->update();if(publishNow)publish("marquee");
     }
     void replaceIndex(std::shared_ptr<SelectionIndex> next={}) {
+        tr::editphase::SlowStep slowStep("ui-replace-index");
         auto previous=std::move(index);index=std::move(next);
         // Reclaiming hundreds of thousands of detached CAD shapes can exceed
         // the UI budget, even though loading/editing already runs on workers.
@@ -576,6 +577,7 @@ struct SelectionUi::Impl {
         }));
     }
     void refresh(int preferredPage=-1) {
+        tr::editphase::SlowStep slowStep("ui-refresh");
         auto phase=audit("refresh");
         auto currentPhase=audit("refresh-current");
         auto next=currentView(preferredPage>=0?preferredPage:state.page);
@@ -743,6 +745,7 @@ struct SelectionUi::Impl {
         return false;
     }
     bool queueEdit(VectorEditRequest request,std::optional<SelectionViewState> target={}) {
+        tr::editphase::SlowStep slowStep("ui-queue-edit");
         const auto source=target.value_or(state);
         const bool save=request.kind==VectorEditRequest::Kind::Save;
         const bool discard=request.kind==VectorEditRequest::Kind::Discard;
@@ -812,6 +815,7 @@ struct SelectionUi::Impl {
         updateBusy();
         auto* watcher=new QFutureWatcher<VectorEditResult>(owner);
         QObject::connect(watcher,&QFutureWatcher<VectorEditResult>::finished,owner,[this,watcher,work,request,source,serial,mutation,wasDirty] {
+            tr::editphase::SlowStep slowStep("ui-finish-edit");
             // E6 (DE 16/12 muc 1): xoa co khi khong con job nao (moi duong thoat). Lenh replay trong lambda dat lai co truoc khi guard chay.
             auto editFlagOff=qScopeGuard([this]{if(!editJob)g_editPendingFlag().store(false,std::memory_order_release);});
             if(request.kind==VectorEditRequest::Kind::Properties)

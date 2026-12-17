@@ -57,7 +57,13 @@ RenderPageContent::~RenderPageContent() {
 }
 FPDF_PAGE RenderPageContent::page() {
     if(!m_document)m_document=FPDF_LoadMemDocument64(m_pdf.constData(),m_pdf.size(),nullptr);
-    if(m_document && !m_page)m_page=FPDF_LoadPage(m_document,0);
+    if(m_document && !m_page){
+        // [zoomms] do: FPDF_LoadPage (parse trang) co ton thoi gian khong. Chi ghi khi > 100 ms.
+        QElapsedTimer lp; lp.start();
+        m_page=FPDF_LoadPage(m_document,0);
+        const qint64 lpMs=lp.elapsed();
+        if(lpMs>100) qDebug().noquote()<<"[zoomms] loadpage ms="<<lpMs<<"bytes="<<m_pdf.size();
+    }
     return m_page;
 }
 
@@ -1061,7 +1067,10 @@ void ProgressiveRenderTask::run() {
             emit finished(m_req.pageIndex, QImage()); return;
         }
 
+        // [zoomms] DO: tach thoi gian lay FPDF_PAGE (parse trang, giu khoa) khoi Start.
+        QElapsedTimer acqT; acqT.start();
         m_fpdfPage = m_content?m_content->page():m_renderer->acquirePage(m_req.pageIndex);
+        qDebug().noquote() << "[zoomms] acquire page=" << m_req.pageIndex << "ms=" << acqT.elapsed();
         if (!m_fpdfPage) { emit finished(m_req.pageIndex, QImage()); return; }
         annotGen0 = PageCache::annotGeneration(annotDoc, m_req.pageIndex);  // moc the he DUOI KHOA
 
@@ -1082,6 +1091,54 @@ void ProgressiveRenderTask::run() {
             m_renderer->setPageObjectCount(m_req.pageIndex, nObj);
           qDebug() << "[heavycap] pre-count page=" << m_req.pageIndex << "objects=" << nObj
                    << "ms=" << ct.elapsed();
+          // [zoomms] CHAN DOAN (mac dinh tat): TR_DIAG_OBJTYPES=1 dem doi tuong theo loai
+          // (1 text, 2 path, 3 image, 4 shading, 5 form) va do thoi gian duyet. Chi de do.
+          { static const bool diagObjTypes = qEnvironmentVariableIsSet("TR_DIAG_OBJTYPES");
+            if (diagObjTypes) {
+              QElapsedTimer ot; ot.start();
+              int byType[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+              long segTotal = 0; int segMax = 0; int bigPath = 0; float bbMaxW = 0, bbMaxH = 0;
+              const double pgW = FPDF_GetPageWidth(m_fpdfPage), pgH = FPDF_GetPageHeight(m_fpdfPage);
+              for (int q = 0; q < nObj; ++q) {
+                FPDF_PAGEOBJECT o = FPDFPage_GetObject(m_fpdfPage, q);
+                const int t = o ? FPDFPageObj_GetType(o) : 0;
+                byType[(t >= 0 && t < 8) ? t : 0]++;
+                if (o && t == FPDF_PAGEOBJ_PATH) {
+                  const int sc = FPDFPath_CountSegments(o);
+                  segTotal += sc; if (sc > segMax) segMax = sc;
+                  float l = 0, b = 0, r = 0, tp = 0;
+                  if (FPDFPageObj_GetBounds(o, &l, &b, &r, &tp)) {
+                    const float w = r - l, h = tp - b;
+                    if (w > bbMaxW) bbMaxW = w;
+                    if (h > bbMaxH) bbMaxH = h;
+                    if (pgW > 0 && pgH > 0 && double(w) * h > 0.5 * pgW * pgH) ++bigPath;
+                  }
+                }
+              }
+              QElapsedTimer ft; ft.start();   // do rieng: duyet con tung ton thoi gian (xem KET)
+              // Form XObject: dem doi tuong CON (dem cap tren khong thay text/anh trong form).
+              int subType[8] = {0, 0, 0, 0, 0, 0, 0, 0}; int subTotal = 0;
+              for (int q = 0; q < nObj; ++q) {
+                FPDF_PAGEOBJECT o = FPDFPage_GetObject(m_fpdfPage, q);
+                if (!o || FPDFPageObj_GetType(o) != FPDF_PAGEOBJ_FORM) continue;
+                const int nc = FPDFFormObj_CountObjects(o);
+                for (int c = 0; c < nc; ++c) {
+                  FPDF_PAGEOBJECT co = FPDFFormObj_GetObject(o, c);
+                  const int ct2 = co ? FPDFPageObj_GetType(co) : 0;
+                  subType[(ct2 >= 0 && ct2 < 8) ? ct2 : 0]++; ++subTotal;
+                }
+              }
+              qDebug().noquote() << "[objtypes-form] page=" << m_req.pageIndex << "children=" << subTotal
+                  << "text=" << subType[1] << "path=" << subType[2] << "image=" << subType[3]
+                  << "shading=" << subType[4] << "form=" << subType[5] << "other=" << subType[0] << "ms=" << ft.elapsed();
+              qDebug().noquote() << "[objtypes] page=" << m_req.pageIndex
+                  << "other=" << byType[0] << "text=" << byType[1] << "path=" << byType[2]
+                  << "image=" << byType[3] << "shading=" << byType[4] << "form=" << byType[5]
+                  << "segTotal=" << segTotal << "segMax=" << segMax
+                  << "bigPathOver50pct=" << bigPath << "bbMaxW=" << bbMaxW << "bbMaxH=" << bbMaxH
+                  << "pageW=" << pgW << "pageH=" << pgH
+                  << "ms=" << ot.elapsed();
+            } }
           armHeavyThumbYield(m_req.pageIndex, nObj); }   // 0928 LƯỢT 23
 
         double longSide = qMax(w, h);
@@ -1144,8 +1201,54 @@ void ProgressiveRenderTask::run() {
         pause.user = &pctx;
 
         PdfRenderer::s_renderCount.fetch_add(1);
+        // [objprobe] DIAG (TORREADER_OBJPROBE=1): liet ke object trang, log 3 anh co pixel lon nhat + so loai.
+        if (qEnvironmentVariableIntValue("TORREADER_OBJPROBE") > 0 && m_fpdfPage) {
+            QElapsedTimer ot; ot.start();
+            const int n = FPDFPage_CountObjects(m_fpdfPage);
+            int cnt[8] = {0};
+            struct Big { qint64 px; int idx; int w; int h; int filt; };
+            Big top[3] = {{0,-1,0,0,0},{0,-1,0,0,0},{0,-1,0,0,0}};
+            long segTotal = 0, clipSegTotal = 0; int segMax = 0, clipN = 0, clipSegMax = 0;
+            for (int k = 0; k < n; ++k) {
+                FPDF_PAGEOBJECT o = FPDFPage_GetObject(m_fpdfPage, k);
+                const int t = FPDFPageObj_GetType(o);
+                if (t >= 0 && t < 8) ++cnt[t];
+                if (t == FPDF_PAGEOBJ_PATH) {
+                    const int segs = FPDFPath_CountSegments(o);
+                    segTotal += segs; if (segs > segMax) segMax = segs;
+                    if (FPDF_CLIPPATH cp = FPDFPageObj_GetClipPath(o)) {
+                        ++clipN;
+                        const int np = FPDFClipPath_CountPaths(cp);
+                        for (int c = 0; c < np; ++c) {
+                            const int ns = FPDFClipPath_CountPathSegments(cp, c);
+                            clipSegTotal += ns; if (ns > clipSegMax) clipSegMax = ns;
+                        }
+                    }
+                }
+                if (t == FPDF_PAGEOBJ_IMAGE) {
+                    unsigned int w = 0, h = 0;
+                    FPDFImageObj_GetImagePixelSize(o, &w, &h);
+                    const qint64 px = qint64(w) * h;
+                    for (int q = 0; q < 3; ++q)
+                        if (px > top[q].px) { for (int r = 2; r > q; --r) top[r] = top[r-1];
+                                              top[q] = {px, k, int(w), int(h), 0}; break; }
+                }
+            }
+            qDebug().noquote() << "[objprobe] page=" << m_req.pageIndex << "n=" << n << "ms=" << ot.elapsed()
+                               << "path=" << cnt[FPDF_PAGEOBJ_PATH] << "text=" << cnt[FPDF_PAGEOBJ_TEXT]
+                               << "img=" << cnt[FPDF_PAGEOBJ_IMAGE] << "shade=" << cnt[FPDF_PAGEOBJ_SHADING]
+                               << "form=" << cnt[FPDF_PAGEOBJ_FORM]
+                               << "segTotal=" << segTotal << "segMax=" << segMax << "clipped=" << clipN << "clipSeg=" << clipSegTotal << "clipSegMax=" << clipSegMax;
+            for (int q = 0; q < 3; ++q)
+                if (top[q].idx >= 0)
+                    qDebug().noquote() << "[objprobe] bigimg idx=" << top[q].idx << "px=" << top[q].w << "x" << top[q].h;
+        }
         { int rflags = FPDF_RENDER_LIMITEDIMAGECACHE;
           if (m_req.renderAnnotations) rflags |= FPDF_ANNOT;
+          // [zoomms] CHAN DOAN (chi do, mac dinh tat): TR_DIAG_NOANNOT=1 bo FPDF_ANNOT de tach
+           // thoi gian Start cua trang 1 do chu thich/form. Khong dung trong san pham.
+           { static const bool diagNoAnnot = qEnvironmentVariableIsSet("TR_DIAG_NOANNOT");
+             if (diagNoAnnot) rflags &= ~FPDF_ANNOT; }
         // 0928 LƯỢT 26 (VIỆC 1): xem nhanh pool=1 ở tren — cung khuon, 1 dong/luot.
         qDebug().noquote() << "[startargs] pool=0 page=" << m_req.pageIndex
                            << "bmp=" << m_bmpW << "x" << m_bmpH << "scale=" << m_renderScale
@@ -1159,6 +1262,9 @@ void ProgressiveRenderTask::run() {
                                                         rflags,
                                                         &pause); }
         startStatus = m_renderStatus;
+        // [zoomms] DO: Start tra ve sau bao lau (page-cache path). Rat lau = trong MOT object khong co diem dung.
+        qDebug().noquote() << "[prog] start ret page=" << m_req.pageIndex << "status=" << m_renderStatus
+                           << "ms=" << pctx.timer.elapsed();
         if (m_renderStatus == FPDF_RENDER_TOBECONTINUED || m_renderStatus == FPDF_RENDER_DONE)
             PdfCloseTrace::renderOpen(m_pdfDoc ? m_pdfDoc->raw() : nullptr, m_fpdfPage,
                                      "ProgressiveRenderTask::run[PageCache]");
@@ -1220,6 +1326,9 @@ void ProgressiveRenderTask::run() {
 
             m_renderStatus = FPDF_RenderPage_Continue(m_fpdfPage, &pause);
             // Mutex unlocked here — other threads can use PDFium between slices
+            if (pctx.timer.elapsed() > 200)
+                qDebug().noquote() << "[prog] lat dai page=" << m_req.pageIndex << "ms=" << pctx.timer.elapsed()
+                                   << "status=" << m_renderStatus << "checks=" << pctx.checks;
         }
         cpuAcc.snap();
         ++latIdx2; kiemCum2 += pctx.checks;
