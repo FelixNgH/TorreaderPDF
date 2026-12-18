@@ -5,6 +5,7 @@
 #include <QToolTip>          // TR-A1 hidden probe: real tooltip capture
 #include "ui/FeedbackDialog.h"     // TR-A1
 #include "core/FeedbackService.h"  // TR-A1
+#include "core/RenderWorker.h"     // CEO 06h55: --render-worker
 #include "core/FeedbackVideo.h"    // TR-A1
 #include "ui/BrandTheme.h"
 #include <QElapsedTimer>
@@ -177,6 +178,7 @@ extern QMutex s_pdfiumMutex;
 #include <unistd.h>   // 0927 LƯỢT 11: _exit() cho đường thoát nhanh
 #endif
 #include <QCoreApplication>
+#include <QProcess>
 #include <QRandomGenerator>
 #include <QEventLoop>
 #include <QDir>
@@ -618,6 +620,7 @@ static void heapSummary(long long& nHeaps, long long& freeKB, long long& freeBlo
 // KHONG phai do doi khoa pdfium (ca [guilock]/[lockwait] deu ~0 trong cua so zoom 200%).
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <thread>
 #include "core/StallSampler.h"
 static std::atomic<bool> g_trStallArm{false};   // true ngay truoc app.exec() cua app that: bat dau tinh [stall] (6.3)
@@ -6349,6 +6352,47 @@ static int trMainImpl(int argc, char* argv[]) {
         {
             bool ret = removeWorkingCopy("");
             CHECK("case4-empty-returned-false", !ret);
+        }
+        // case 5: sweepOrphanTempDrafts (chinh sach PID + tuoi cua ban nhap mo coi).
+        //   a) PID da chet, cu > 10 phut  → bi xoa
+        //   b) PID cua chinh tien trinh, cu → giu (con song)
+        //   c) PID da chet, moi (< 10 phut) → giu
+        {
+            extern void sweepOrphanTempDrafts();
+            const QString base = QDir::temp().filePath("sweeptest_" + QString::number(now));
+            const QString deadA = base + "_a_p2147483000.tortmp";
+            const QString liveB = base + "_b_p" + QString::number(QCoreApplication::applicationPid()) + ".tortmp";
+            const QString freshC = base + "_c_p2147483001.tortmp";
+            for (const QString& p : {deadA, liveB, freshC}) {
+                QFile f(p);
+                f.open(QIODevice::WriteOnly); f.write("x"); f.close();
+            }
+            const auto old = std::filesystem::file_time_type::clock::now() - std::chrono::minutes(20);
+            std::filesystem::last_write_time(deadA.toStdWString(), old);
+            std::filesystem::last_write_time(liveB.toStdWString(), old);
+            sweepOrphanTempDrafts();
+            CHECK("case5a-dead-old-removed", !QFile::exists(deadA));
+            CHECK("case5b-live-pid-kept", QFile::exists(liveB));
+            CHECK("case5c-dead-fresh-kept", QFile::exists(freshC));
+            QFile::remove(liveB);
+            QFile::remove(freshC);
+            QFile::remove(deadA);
+            // case 5d: PID dang song nhung KHONG phai TorReader (PID tai su dung) ⇒ van don.
+            QProcess other;
+            other.start("cmd.exe", {"/c", "ping -n 30 127.0.0.1 >nul"});
+            if (other.waitForStarted(5000)) {
+                const QString reusedD = base + "_d_p" + QString::number(other.processId()) + ".tortmp";
+                QFile f(reusedD);
+                f.open(QIODevice::WriteOnly); f.write("x"); f.close();
+                std::filesystem::last_write_time(reusedD.toStdWString(), old);
+                sweepOrphanTempDrafts();
+                CHECK("case5d-reused-pid-removed", !QFile::exists(reusedD));
+                QFile::remove(reusedD);
+                other.kill();
+                other.waitForFinished(3000);
+            } else {
+                CHECK("case5d-spawn-cmd", false);
+            }
         }
         if (failures == 0)
             out << "SAFEDELETE: PASS\n";
@@ -15199,6 +15243,9 @@ static int trMainImpl(int argc, char* argv[]) {
 // 🔴 LƯỢT 36 (mục 0) — wrapper: probe về tới đây là CÒN task nền sống ⇒ giết tiến
 // trình sau khi flush, không chạy hàm huỷ (xem g_trRealAppPath ở đầu file).
 int main(int argc, char* argv[]) {
+    // CEO 06h55: tiến trình con vẽ trang nặng (PDFium riêng, không QApplication).
+    if (argc >= 2 && (qstrcmp(argv[1], "--render-worker") == 0 || qstrcmp(argv[1], "--render-worker-serve") == 0))
+        return trRenderWorkerMain(argc, argv);
     // A version query must finish before constructing Qt widgets, touching a
     // profile, or forwarding arguments to an existing viewer.
     for (int i = 1; i < argc; ++i) {

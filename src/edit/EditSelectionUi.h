@@ -65,6 +65,8 @@ struct SelectionUiBindings {
     // removedBoundsPt: bbox (pt) cua doi tuong vua xoa, rong neu khong phai Delete.
     std::function<void(const SelectionViewState&,const QHash<int,QByteArray>&,bool discard,const QVector<QRectF>& removedBoundsPt,const EditDirtyPatch& dirty)> contentChanged;
     std::function<void(const SelectionViewState&,const QString&)> saved;
+    // T12 (DE 18/12): buoc lich su noi dung hoan tat. step: 0 = thao tac moi, 1 = undo, 2 = redo, 3 = discard.
+    std::function<void(const SelectionViewState&,int step)> historyStep;
     QByteArray textFallbackFont;
     // The Qt-only host supplies the same theme-aware icons as its main toolbar.
     std::function<QIcon(const QString&)> toolbarIcon;
@@ -95,6 +97,8 @@ public:
     bool discardChanges();
     // E6 step 2k: page bytes for the lazy renderer builder; done(bytes) exactly once (empty = refused/failed).
     void requestPageBytes(int page,std::function<void(QByteArray)> done);
+    // T4: bytes of a page of document documentId, also after Edit Mode was left (edited document source is kept).
+    bool requestPageBytesFor(quint64 documentId,int page,std::function<void(QByteArray)> done);
     bool runAutomationWorkflow(const QJsonArray& steps,int timeoutMs,QJsonArray* results,
                                QString* error=nullptr);
 protected:

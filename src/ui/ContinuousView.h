@@ -423,6 +423,8 @@ private:
     // ── Coordinate helpers ────────────────────────────────────────────────────
     // Canvas Y of the top edge of page i (before scrolling).
     int pageTopY(int i) const;
+    // T17 (GOP 18/12): [first,end) cac trang co vung Y giao (y0,y1), tim bang nhi phan.
+    std::pair<int,int> visiblePageYRange(int y0, int y1) const;
     // Canvas X of the left edge of page i (centered in canvas).
     int pageLeftX(int i) const;
     // Rendered pixel width of page i.
@@ -695,6 +697,7 @@ private:
 
     // Cache trang xoay (de khong phai khoa PDFium o main thread).
     QHash<int, int> m_pageRot;
+    QImage m_overlayScratch;   // T10: buffer overlay markup dung lai giua cac khung
 
     // ── Search highlights (nhieu trang cung luc) ─────────────────────────
     QHash<int, QList<QRectF>> m_highlightsByPage;

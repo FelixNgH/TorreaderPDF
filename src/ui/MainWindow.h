@@ -37,6 +37,7 @@ class QMenu;
 #include "annotations/AnnotationLayer.h"
 #include "annotations/AnnotationTypes.h"
 #include "annotations/MarkupUndo.h"
+#include "edit/EditRoutes.h"
 #include <QJsonArray>
 #include <QJsonObject>
 
@@ -178,6 +179,11 @@ struct DocTab {
     QSet<int>        pagesNeedGenerate;     // pages needing FPDFPage_GenerateContent before save
     QString  originalPath;        // real on-disk file — Save target & tab name source
     bool     dirty = false;       // has unsaved in-memory edits (working copy != original)
+    // T1 (DE 18/12): noi dung Edit da ghi ra originalPath nhung t->doc van la ban cu (chua nap lai) ⇒ cam ghi chu thich
+    // tu doc nay (se de noi dung). Xoa khi loadTabFileNow nap lai tep.
+    bool     contentWrittenStale = false;
+    // T12 (DE 18/12): seq dong thoi gian cua thao tac NOI DUNG (cap boi MainWindowEdit qua bindings.historyStep).
+    tr::edit::TimelineSeqs contentSeqs;
     // ── TR-AG1 #4 "Không bao giờ ghi đè bản gốc" (SPEC_AGENTIC 2026-11-08 §3) ──
     // pristinePath = tệp GỐC THẬT SỰ của tab, KHÔNG đổi khi đang bật công tắc bảo
     // vệ. Cần nó để đặt tên bản sao: lần 1 "X (TorReader).pdf", lần 2
@@ -555,6 +561,13 @@ protected:
     void dragEnterEvent(QDragEnterEvent* e) override;
     void dropEvent(QDropEvent* e) override;
     void closeEvent(QCloseEvent* e) override;
+    // T16 (GOP 18/12 muc 3): giu Space tam chuyen sang Pan (tha ra tra cong cu cu).
+    void keyPressEvent(QKeyEvent* e) override;
+    void keyReleaseEvent(QKeyEvent* e) override;
+    bool m_spacePanActive = false;
+    PdfGpuView::ViewTool m_spacePanPrev = PdfGpuView::ViewTool::Pan;
+    void setViewToolNoUi(PdfGpuView::ViewTool tool);
+    PdfGpuView::ViewTool currentViewTool() const;
     bool event(QEvent* e) override;   // DB-01: tra focus ve vung xem khi cua so duoc kich hoat lan dau
     void restoreViewFocus();
     bool eventFilter(QObject* watched, QEvent* event) override;

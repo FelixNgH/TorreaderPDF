@@ -195,6 +195,7 @@ set(SOURCES
     # Core PDF engine (disabled when building AI-only without PDFium)
     $<$<NOT:$<BOOL:${TORREADER_NO_PDFIUM}>>:
     src/core/PdfDocument.cpp
+    src/core/RenderWorker.cpp
     src/core/PdfViewRotate.cpp
     # TR-T1 (2.5.0): bo cong cu PDF cho menu Tools (qpdf + PDFium)
     src/core/PdfToolKit.cpp
@@ -849,6 +850,8 @@ if(BUILD_TESTS)
         target_link_libraries(TestEditCursor PRIVATE tr_edit_ui Qt6::Test Qt6::Widgets
             Qt6::OpenGLWidgets Qt6::Svg Qt6::Concurrent pdfium ${QPDF_TARGET})
         if(WIN32)
+            # PageCache.cpp dung dbghelp (trCallerStackNames, TR_LOAD_STACK): can link khi test nay link tr_edit_ui.
+            target_link_libraries(TestEditCursor PRIVATE dbghelp)
             target_compile_definitions(TestEditCursor PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
         endif()
         add_dependencies(TestEditCursor tr_edit_module)
@@ -1661,6 +1664,15 @@ if(BUILD_TESTS)
     target_link_libraries(TestThumbKeepMap PRIVATE Qt6::Core Qt6::Test)
     add_test(NAME tr_o8_thumb_keep_map COMMAND TestThumbKeepMap)
     set_tests_properties(tr_o8_thumb_keep_map PROPERTIES TIMEOUT 60)
+    # CEO 06h55 b1: --render-worker cua chinh TorReader (QSharedMemory + PDFium rieng).
+    if(NOT TORREADER_NO_PDFIUM)
+        add_executable(TestRenderWorker tests/edit/TestRenderWorker.cpp)
+        target_link_libraries(TestRenderWorker PRIVATE Qt6::Core Qt6::Test)
+        add_dependencies(TestRenderWorker TorReader)
+        add_test(NAME tr_render_worker COMMAND TestRenderWorker)
+        set_tests_properties(tr_render_worker PROPERTIES TIMEOUT 120
+            ENVIRONMENT "TR_RENDER_WORKER_EXE=$<TARGET_FILE:TorReader>")
+    endif()
     # O8: chèn trang qua ThumbnailPanel + ThumbnailRenderPool thật (không GUI cửa sổ chính).
     if(NOT TORREADER_NO_PDFIUM)
         add_executable(TestO8ThumbInsert

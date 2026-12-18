@@ -51,4 +51,18 @@ struct MarkupUndoEntry {
 
     // PageReorder (TR-TH1): stable page ids, in visual order.
     QList<int> orderBefore, orderAfter;
+
+    // T12 (DE 18/12): so thu tu chung (dong thoi gian) — 0 = chua gan. Xem markupUndoStamp().
+    unsigned long long seq = 0;
 };
+
+// T12: bien dem don dieu dung chung cho moi muc chu thich dua vao undoStack. Dung inline (C++17) de moi
+// TU dich thay cung mot bien trong exe.
+inline unsigned long long markupUndoNextSeq() {
+    static unsigned long long counter = 0;
+    return ++counter;
+}
+inline MarkupUndoEntry markupUndoStamp(MarkupUndoEntry e) {
+    e.seq = markupUndoNextSeq();
+    return e;
+}

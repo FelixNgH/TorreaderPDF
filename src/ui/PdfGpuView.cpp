@@ -13,6 +13,7 @@
 #include "../core/PdfDocument.h"
 #include <QOpenGLExtraFunctions>
 #include <QMouseEvent>
+#include <QContextMenuEvent>
 #include <QWheelEvent>
 #include <QPainter>
 #include <QOpenGLFramebufferObject>
@@ -175,6 +176,7 @@ PdfGpuView::~PdfGpuView() {
         if (m_fillVboDepth) { glDeleteBuffers(1, &m_fillVboDepth); m_fillVboDepth = 0; }
         if (m_fillVboClip) { glDeleteBuffers(1, &m_fillVboClip); m_fillVboClip = 0; }
         if (glx && m_tileVao) { glx->glDeleteVertexArrays(1, &m_tileVao); m_tileVao = 0; }
+        if (m_tileVbo) { glDeleteBuffers(1, &m_tileVbo); m_tileVbo = 0; }
         delete m_ssFbo; m_ssFbo = nullptr; m_ssFboSize = QSize();
         for (GLuint t : m_tileTexText) if (t) glDeleteTextures(1, &t);
         for (GLuint t : m_tileTexImg) if (t) glDeleteTextures(1, &t);
@@ -398,6 +400,7 @@ void PdfGpuView::initializeGL() {
         m_tileTexLoc = m_tileProg->uniformLocation("uTex");
         m_tileIsAlphaLoc = m_tileProg->uniformLocation("uIsAlpha");
         m_tileColorLoc = m_tileProg->uniformLocation("uColor");
+        m_tileClipIdxLoc = m_tileProg->uniformLocation("uClipIdx");
     }
 
     {
@@ -420,8 +423,9 @@ void PdfGpuView::initializeGL() {
     if (!glx) return;
     glx->glGenVertexArrays(1, &m_tileVao);
     glx->glBindVertexArray(m_tileVao);
-    GLuint tileVbo;
+    GLuint tileVbo = 0;
     glGenBuffers(1, &tileVbo);
+    m_tileVbo = tileVbo;
     glBindBuffer(GL_ARRAY_BUFFER, tileVbo);
     glBufferData(GL_ARRAY_BUFFER, sizeof(tileQuad), tileQuad, GL_STATIC_DRAW);
     glEnableVertexAttribArray(0);
@@ -1522,7 +1526,7 @@ bool PdfGpuView::hasSelectableTextAt(const QPointF& widgetPos) {
         const TextSelection::PageInfo info = TextSelection::pageForCached(m_linksDoc->raw(), m_pageIndex);
         const double tolX = 4.0 / m_zoom;
         const double tolY = 6.0 / m_zoom;
-        const int idx = TextSelection::charIndexAt(info.tp, pagePt.x(), pagePt.y(), tolX, tolY);
+        const int idx = TextSelection::charIndexAtTry(info.tp, pagePt.x(), pagePt.y(), tolX, tolY);
         overText = idx >= 0;
     }
     return overText;
@@ -1540,7 +1544,8 @@ void PdfGpuView::updateViewCursor(const QPointF& widgetPos) {
     const bool overMarkup = !editing && m_markupHit && hasPageContent()
         && m_markupHit(m_pageIndex, widgetToPdf(widgetPos));
     auto shape = ViewCursorPolicy::shapeFor(editing, overMarkup || m_hoveringLink,
-                                           m_panning || m_draggingAnnot || m_resizingCorner >= 0);
+                                           m_panning || m_draggingAnnot || m_resizingCorner >= 0,
+                                           editing && property("contentEditHoverObject").toBool());
     if (!editing && !m_panning && !m_draggingAnnot && m_resizingCorner < 0) {
         if (m_sigPickMode || (m_tool != ViewTool::Pan && m_tool != ViewTool::SelectText))
             shape = Qt::CrossCursor;
@@ -1817,6 +1822,15 @@ void PdfGpuView::setSelectedGroup(const QList<QRectF>& rectsDisp, const QStringL
     update();
 }
 
+// T16 (GOP 18/12 muc 4): chuot phai (va phim Menu) mo menu annotation o day, cung mo hinh voi ContinuousView::contextMenuEvent.
+// Chuot phai voi copy selection da xu ly o mousePressEvent: bo qua o day de khong mo 2 menu.
+void PdfGpuView::contextMenuEvent(QContextMenuEvent* e) {
+    if (!hasPageContent()) { e->ignore(); return; }
+    if (m_tool == ViewTool::SelectText && m_selAnchorChar >= 0) { e->accept(); return; }
+    e->accept();
+    emit annotationContextRequested(m_pageIndex, widgetToPdf(QPointF(e->pos())), e->globalPos());
+}
+
 void PdfGpuView::mousePressEvent(QMouseEvent* e) {
     const auto cursorGuard = qScopeGuard([this, e] { updateViewCursor(e->position()); });
     if (m_sigPickMode && e->button() == Qt::LeftButton) {
@@ -1850,7 +1864,8 @@ void PdfGpuView::mousePressEvent(QMouseEvent* e) {
                 emit copySelectionRequested(e->globalPosition().toPoint());
                 return;
             }
-            emit annotationContextRequested(m_pageIndex, widgetToPdf(e->position()), e->globalPosition().toPoint());
+            // T16 (GOP 18/12 muc 4): menu annotation mo o contextMenuEvent (khong o day) de chi co 1 menu
+            // khi Edit bat (EditSelectionUi bat ContextMenu va mo menu rieng).
             return;
         }
     }
@@ -2159,9 +2174,8 @@ void PdfGpuView::updateLinkHover(const QPointF& widgetPos) {
         const QPointF dispPt = widgetToPdf(widgetPos);
         QElapsedTimer _lt; _lt.start();
         const PdfLinks::CachedPage cp = PdfLinks::cachedForPage(m_linksDoc->raw(), m_pageIndex);
-        qDebug().noquote() << "[links] hover page=" << m_pageIndex
-                           << "cached=" << (cp.ready ? 1 : 0)
-                           << "blockedMs=" << _lt.elapsed();
+        // T14 (GOP 18/12): khong ghi log moi MouseMove (flush dia dong bo tren duong nong).
+        Q_UNUSED(_lt);
         if (!cp.ready) {
             // Chua tinh link: KHONG chan giao dien, xep viec tinh nen.
             PdfLinks::requestPage(m_linksDoc->raw(), m_pageIndex);
@@ -2524,7 +2538,7 @@ void PdfGpuView::drawVectorOverlay() {
     glUniform4f(m_tileRectLoc, float(output.x()), float(output.bottom()),
                 float(output.width()), float(-output.height()));
     glUniform1f(m_tileDepthLoc, 0.f);
-    glUniform1f(m_tileProg->uniformLocation("uClipIdx"), 0.f);
+    glUniform1f(m_tileClipIdxLoc, 0.f);
     QOpenGLContext* cur = QOpenGLContext::currentContext();
     QOpenGLExtraFunctions* glx = cur ? cur->extraFunctions() : nullptr;
     if (glx) {
@@ -2731,11 +2745,14 @@ void PdfGpuView::drawVectorContent(int vpW, int vpH, double zoom, QPointF orig, 
     auto uploadClips = [&](QOpenGLShaderProgram* prog) {
         if (!prog) return;
         const QVector<QRectF>& cl = m_vecLayer->clips();
+        // T13 (GOP 18/12 muc 2): 1 lan tra vi tri mang + 1 lenh tai ca 64 phan tu (thay 64 lan tra ten + QString).
+        QVector4D arr[64];
         for (int i = 0; i < 64; ++i) {
             const QRectF r = (i < cl.size()) ? cl[i] : QRectF();
-            prog->setUniformValue(QString("uClips[%1]").arg(i).toUtf8().constData(),
-                                  QVector4D(float(r.x()), float(r.y()), float(r.width()), float(r.height())));
+            arr[i] = QVector4D(float(r.x()), float(r.y()), float(r.width()), float(r.height()));
         }
+        const int loc = prog->uniformLocation("uClips[0]");
+        if (loc >= 0) prog->setUniformValueArray(loc, arr, 64);
     };
 
     QElapsedTimer _dcT; _dcT.start();
@@ -2902,7 +2919,7 @@ void PdfGpuView::drawVectorContent(int vpW, int vpH, double zoom, QPointF orig, 
             glUniform4f(m_tileRectLoc, float(drawRect.x()), float(drawRect.y()),
                         float(drawRect.width()), float(drawRect.height()));
             glUniform1f(m_tileDepthLoc, tt.depth);
-            glUniform1f(m_tileProg->uniformLocation("uClipIdx"), tt.clipIdx);
+            glUniform1f(m_tileClipIdxLoc, tt.clipIdx);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
             if (nextTile) *nextTile = i + 1;
         }

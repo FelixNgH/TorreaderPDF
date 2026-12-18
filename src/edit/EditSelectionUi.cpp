@@ -1,5 +1,6 @@
 #include "EditSelectionUi.h"
 #include "EditPageEffectsUi.h"
+#include "EditRoutes.h"
 #include "core/EditPhaseAudit.h"
 #include "core/PdfiumLock.h"
 #include <QApplication>
@@ -60,6 +61,11 @@
 
 namespace tr::edit {
 namespace {
+
+// T3 (DE 18/12): ghi thuoc tinh cua cua so chu chi khi gia tri thuc su doi.
+void setPropIfChanged(QObject& o,const char* name,const QVariant& value){
+    if(o.property(name)!=value)o.setProperty(name,value);
+}
 class FirstUseHint final : public QFrame {
 public:
     explicit FirstUseHint(QWidget* parent):QFrame(parent) {}
@@ -207,6 +213,8 @@ struct SelectionUi::Impl {
     QPointer<QWidget> cursorViewport;
     QPointer<QWidget> hoverViewport;
     bool previousHoverMouseTracking=false;
+    // T17 (GOP 18/12): kha nang dan vector cache; reset khi clipboard doi (dataChanged), khong hoi OLE moi lan publish.
+    std::optional<bool> vectorPasteCache;
     SelectionViewState state;
     std::shared_ptr<Job> job;
     std::shared_ptr<PickJob> pickJob;
@@ -228,6 +236,8 @@ struct SelectionUi::Impl {
     std::shared_ptr<SelectionIndex> index;
     SelectionSet selection;
     QVector<ObjectId> hoverIds;
+    // T17 (GOP 18/12): nhan dang lan ve hover truoc (chi so, bien doi, overlay). Trung thi bo qua dung lai hoverPaths + update.
+    std::weak_ptr<SelectionIndex> hoverBuiltIndex;QTransform hoverBuiltTransform;QPointer<SelectionOverlay> hoverBuiltOverlay;
     QVector<QRectF> selectedBoxes;
     std::optional<QPointF> lastClickPdf;
     QRectF selectedBounds;
@@ -251,6 +261,7 @@ struct SelectionUi::Impl {
     QHash<quint64,SelectionViewState> dirtyDocuments;
     QHash<quint64,QString> savedPaths;
     QSet<quint64> editedDocuments;
+    QHash<quint64,SelectionViewState> editedSources;   // T4: nguon cuoi cua tai lieu da sua (dung khi thoat Edit Mode)
     QSet<quint64> signatureAcknowledged;
     QHash<quint64,QMetaObject::Connection> documentLifetimes;
     QSet<quint64> closedDocuments;
@@ -276,10 +287,13 @@ struct SelectionUi::Impl {
         const bool document=source.viewport && !source.path.isEmpty() && source.page>=0
             && !closedDocuments.contains(source.documentId);
         entry->setEnabled(document && source.editingAllowed);
-        entry->setToolTip(document && !source.editingAllowed
-            ?QStringLiteral("This PDF's owner does not allow editing"):entryToolTip);
+        // T3 (DE 18/12): timer 500 ms goi lai ham nay; chi ghi tooltip khi that su doi.
+        const QString tip=document && !source.editingAllowed
+            ?QStringLiteral("This PDF's owner does not allow editing"):entryToolTip;
+        if(entry->toolTip()!=tip)entry->setToolTip(tip);
         if(bindings.mainToolbar)
-            if(auto* button=bindings.mainToolbar->widgetForAction(entry))button->setToolTip(entry->toolTip());
+            if(auto* button=bindings.mainToolbar->widgetForAction(entry))
+                if(button->toolTip()!=tip)button->setToolTip(tip);
         if(authenticateOwner){
             authenticateOwner->setVisible(document && !source.editingAllowed);
             authenticateOwner->setEnabled(document && !source.editingAllowed && !ownerAuthenticationPending);
@@ -350,7 +364,8 @@ struct SelectionUi::Impl {
             if(cursorViewport)cursorViewport->setProperty("contentEditActive",false);
             cursorViewport=viewport;
         }
-        if(cursorViewport)cursorViewport->setProperty("contentEditActive",active());
+        // T3 (DE 18/12): chi ghi khi gia tri doi (cung setPropIfChanged cua publish).
+        if(cursorViewport)setPropIfChanged(*cursorViewport,"contentEditActive",active());
     }
     // BETA-111: ban xem truoc keo (PrepareDrag) la tuy chon. Khi da bi huy (chon/bam moi),
     // no khong con chan thao tac nua.
@@ -411,17 +426,18 @@ struct SelectionUi::Impl {
     void publish(const char* site="unlabelled"){
         if(tr::editphase::enabled())tr::editphase::mark(site);
         auto phase=audit("publish-state");
-        host.setProperty("contentEditStatus",active() && index && !busy()?"ready":busy()?"busy":"inactive");
-        host.setProperty("contentEditSelectionCount",selection.ids().size());host.setProperty("contentEditObjectCount",index?index->size():0);
-        host.setProperty("contentEditDirty",dirtyDocuments.contains(state.documentId));host.setProperty("contentEditDragReady",dragReady());
-        host.setProperty("contentEditActive",active());
-        host.setProperty("contentEditSelectionPdfBounds",selectedBounds);
-        host.setProperty("contentEditSelectionId",QVariant::fromValue(selection.primary()));
-        host.setProperty("contentEditSelectionFormId",QVariant::fromValue(index?index->formId(selection.primary()):ObjectId{}));
+        // T3 (DE 18/12): publish chay moi 40 ms khi Edit BAT; chi ghi thuoc tinh khi gia tri doi (tranh su kien lap).
+        setPropIfChanged(host,"contentEditStatus",active() && index && !busy()?"ready":busy()?"busy":"inactive");
+        setPropIfChanged(host,"contentEditSelectionCount",selection.ids().size());setPropIfChanged(host,"contentEditObjectCount",index?index->size():0);
+        setPropIfChanged(host,"contentEditDirty",dirtyDocuments.contains(state.documentId));setPropIfChanged(host,"contentEditDragReady",dragReady());
+        setPropIfChanged(host,"contentEditActive",active());
+        setPropIfChanged(host,"contentEditSelectionPdfBounds",selectedBounds);
+        setPropIfChanged(host,"contentEditSelectionId",QVariant::fromValue(selection.primary()));
+        setPropIfChanged(host,"contentEditSelectionFormId",QVariant::fromValue(index?index->formId(selection.primary()):ObjectId{}));
         const auto transform=index?index->pdfToDisplay()*state.displayToWidget:QTransform();
-        host.setProperty("contentEditSelectionWidgetBounds",transform.mapRect(selectedBounds));
-        host.setProperty("contentEditDragPixelSize",dragForeground.size());
-        host.setProperty("contentEditDragWidgetBounds",state.displayToWidget.mapRect(dragDisplayBounds));
+        setPropIfChanged(host,"contentEditSelectionWidgetBounds",transform.mapRect(selectedBounds));
+        setPropIfChanged(host,"contentEditDragPixelSize",dragForeground.size());
+        setPropIfChanged(host,"contentEditDragWidgetBounds",state.displayToWidget.mapRect(dragDisplayBounds));
         const bool ready=active() && state.editingAllowed && index && !blocking();
         const bool selected=!selection.ids().isEmpty();
         const auto history=historyCounts.value(state.documentId);
@@ -440,8 +456,11 @@ struct SelectionUi::Impl {
             if(action->objectName()=="contentEditUndo")enabled=enabled && history.first>0;
             if(action->objectName()=="contentEditRedo")enabled=enabled && history.second>0;
             if(action->objectName()=="contentEditPaste") {
-                const auto* mime=QApplication::clipboard()->mimeData();
-                enabled=enabled && mime && mime->hasFormat("application/x-torreader-vector-pdf");
+                if(!vectorPasteCache) {
+                    const auto* mime=QApplication::clipboard()->mimeData();
+                    vectorPasteCache=mime && mime->hasFormat("application/x-torreader-vector-pdf");
+                }
+                enabled=enabled && *vectorPasteCache;
             }
             // E6 (DE 16/12 muc 1): write the enable state only when it changes (publish runs 3-4 times per job).
             if(action->isEnabled()!=enabled)action->setEnabled(enabled);
@@ -485,6 +504,7 @@ struct SelectionUi::Impl {
         overlay->setGeometry(state.viewport->rect());
         overlay->outlines.clear();overlay->group={};
         overlay->hoverPaths.clear();
+        hoverBuiltIndex.reset();   // T17: paint xoa hoverPaths ⇒ lan hover ke tiep phai dung lai path
         if(index) {
             const auto transform=index->pdfToDisplay()*state.displayToWidget;
             overlay->hoverTransform=transform;
@@ -506,12 +526,12 @@ struct SelectionUi::Impl {
             if(!active())overlay->outlines.clear();
             overlay->movement=transform.inverted()*dragDelta*transform;
         }
-        host.setProperty("contentEditHoverCount",overlay->hoverPaths.size());
+        setPropIfChanged(host,"contentEditHoverCount",overlay->hoverPaths.size());
         overlay->background=dragBackground;overlay->foreground=dragForeground;
         overlay->imageRect=state.displayToWidget.mapRect(dragDisplayBounds);overlay->moving=drag!=Drag::None;
         overlay->dragging=pressed && drag==Drag::None && QLineF(press,current).length()>=3;
         overlay->crossing=current.x()<press.x();
-        overlay->marquee=QRectF(press,current).normalized();overlay->raise();overlay->update();if(publishNow)publish("marquee");
+        overlay->marquee=pressed?QRectF(press,current).normalized():QRectF();overlay->raise();overlay->update();if(publishNow)publish("marquee");
     }
     void replaceIndex(std::shared_ptr<SelectionIndex> next={}) {
         tr::editphase::SlowStep slowStep("ui-replace-index");
@@ -526,20 +546,25 @@ struct SelectionUi::Impl {
         hoverViewport=next;previousHoverMouseTracking=next?next->hasMouseTracking():false;
         if(next)next->setMouseTracking(true);
         hoverIds.clear();
-        host.setProperty("contentEditHoverCount",0);
+        setPropIfChanged(host,"contentEditHoverCount",0);
     }
     void updateHover(QPointF widgetPoint){
         if(!overlay || !index || busy() || !active()){
-            hoverIds.clear();host.setProperty("contentEditHoverCount",0);
+            hoverIds.clear();setPropIfChanged(host,"contentEditHoverCount",0);
             if(overlay){overlay->hoverPaths.clear();overlay->update();}
             return;
         }
         const auto transform=index->pdfToDisplay()*state.displayToWidget;
         bool invertible=false;const auto inverse=transform.inverted(&invertible);
-        if(!invertible){hoverIds.clear();host.setProperty("contentEditHoverCount",0);overlay->hoverPaths.clear();overlay->update();return;}
+        if(!invertible){hoverIds.clear();setPropIfChanged(host,"contentEditHoverCount",0);overlay->hoverPaths.clear();overlay->update();return;}
         const auto scale=std::sqrt(std::abs(transform.determinant()));
         const auto id=index->hitTest(inverse.map(widgetPoint),4./std::max(.00001,scale),filter());
-        hoverIds=id?index->group(id):QVector<ObjectId>{};
+        const auto nextIds=id?index->group(id):QVector<ObjectId>{};
+        const bool sameTarget=hoverBuiltIndex.lock()==index && hoverBuiltTransform==transform && hoverBuiltOverlay==overlay
+            && nextIds==hoverIds && !overlay->hoverPaths.isEmpty()==!nextIds.isEmpty();
+        hoverIds=nextIds;
+        if(sameTarget)return;   // T17: cung doi tuong, cung bien doi ⇒ khong dung lai path va khong ve lai toan viewport
+        hoverBuiltIndex=index;hoverBuiltTransform=transform;hoverBuiltOverlay=overlay;
         overlay->hoverPaths.clear();overlay->hoverTransform=transform;
         for(auto member:hoverIds)if(const auto* shape=index->shape(member)){
             if(shape->object.type!=ObjectType::Path && shape->object.type!=ObjectType::Text)continue;
@@ -547,14 +572,14 @@ struct SelectionUi::Impl {
             if(path.isEmpty() && shape->object.type==ObjectType::Text)path.addRect(shape->object.bounds);
             if(!path.isEmpty())overlay->hoverPaths.append({std::move(path),shape->clipPath});
         }
-        host.setProperty("contentEditHoverCount",overlay->hoverPaths.size());
+        setPropIfChanged(host,"contentEditHoverCount",overlay->hoverPaths.size());
         overlay->update();
     }
     void reset() {
         ++generation; if(job) job->cancel=true;cancelPick();if(editJob)editJob->cancel=true;
         pendingEdit.reset();
         replaceIndex();selection.clear();hoverIds.clear();selectedBoxes.clear();selectedBounds={};pressed=false;failed=false;gesturePending=false;
-        host.setProperty("contentEditHoverCount",0);
+        setPropIfChanged(host,"contentEditHoverCount",0);
         drag=Drag::None;dragDelta={};dragBackground={};dragForeground={};dragDisplayBounds={};
         if(overlay) {delete overlay;overlay=nullptr;}
     }
@@ -565,7 +590,7 @@ struct SelectionUi::Impl {
         const auto id=source.documentId;
         documentLifetimes.insert(id,QObject::connect(lifetime,&QObject::destroyed,owner,[this,id]{
             QObject::disconnect(documentLifetimes.take(id));closedDocuments.insert(id);
-            dirtyDocuments.remove(id);editedDocuments.remove(id);signatureAcknowledged.remove(id);
+            dirtyDocuments.remove(id);editedDocuments.remove(id);editedSources.remove(id);signatureAcknowledged.remove(id);
             savedPaths.remove(id);
             ownerAuthorizations.remove(id);
             historyCounts.remove(id);
@@ -731,12 +756,13 @@ struct SelectionUi::Impl {
     // running so that a background build never cancels a user preview or edit; the caller retries later.
     // E6 step 2j: done(bytes) is called exactly once: with the page bytes on success, with an empty array when
     // the request is refused or fails. Callers (the lazy renderer builder) must never wait forever.
-    bool requestPageBytes(int page,std::function<void(QByteArray)> done){
+    bool requestPageBytes(int page,std::function<void(QByteArray)> done,const std::optional<SelectionViewState>& from={}){
         const auto finish=[&](QByteArray bytes){if(done)done(std::move(bytes));};
         if(tr::editphase::enabled())
             qInfo().noquote()<<QStringLiteral("[page-bytes-request] page=%1 editJob=%2 kind=%3 editing=%4 bindings=%5").arg(page).arg(bool(editJob)).arg(editJob?int(editJob->kind):-1).arg(state.editingAllowed).arg(bool(bindings.edit));
-        if(editJob || !state.editingAllowed || page<0 || !bindings.edit){finish({});return false;}
-        auto source=state;source.page=page;
+        const bool allowed=from?from->editingAllowed:state.editingAllowed;
+        if(editJob || !allowed || page<0 || !bindings.edit){finish({});return false;}
+        auto source=from.value_or(state);source.page=page;
         VectorEditRequest request;request.kind=VectorEditRequest::Kind::BuildPageBytes;
         if(pageBytesWaiters.contains(page)){finish({});return false;}
         pageBytesWaiters.insert(page,std::move(done));
@@ -777,8 +803,9 @@ struct SelectionUi::Impl {
             pendingEdit=std::make_pair(std::move(request),source);
             return true;
         }
-        if(!save && !discard && (!index || job || pickJob))return false;
-        if(!active() && !save && !discard)return false;
+        const bool pageBuild=request.kind==VectorEditRequest::Kind::BuildPageBytes;   // T4: chay ca khi da thoat Edit Mode
+        if(!save && !discard && ((!pageBuild && !index) || job || pickJob))return false;
+        if(!active() && !save && !discard && !pageBuild)return false;
         if(request.fallbackFont.isEmpty())request.fallbackFont=bindings.textFallbackFont;
         if((request.kind==VectorEditRequest::Kind::ReplaceText || request.kind==VectorEditRequest::Kind::AddText)
             && request.fallbackFont.isEmpty()){
@@ -806,11 +833,11 @@ struct SelectionUi::Impl {
             request.kind==VectorEditRequest::Kind::Watermark || request.kind==VectorEditRequest::Kind::RemoveWatermark ||
             request.kind==VectorEditRequest::Kind::Redact;
         const bool wasDirty=dirtyDocuments.contains(source.documentId);
-        if(mutation){dirtyDocuments.insert(source.documentId,source);editedDocuments.insert(source.documentId);}
+        if(mutation){dirtyDocuments.insert(source.documentId,source);editedDocuments.insert(source.documentId);editedSources.insert(source.documentId,source);}
         editJob=std::make_shared<EditJob>();editJob->documentId=source.documentId;editJob->kind=request.kind;const auto work=editJob;const auto edit=bindings.edit;const auto serial=generation;
         g_editPendingFlag().store(true,std::memory_order_release);   // E6 (DE 16/12 muc 1): viec nen nhuong khoa tu luc vao hang
         if(save)tr::editphase::mark("save-queued",source.documentId,source.revision,source.page,serial);
-        if(request.kind!=VectorEditRequest::Kind::PrepareDrag)host.setProperty("contentEditError",QString());
+        if(request.kind!=VectorEditRequest::Kind::PrepareDrag)setPropIfChanged(host,"contentEditError",QString());
         status->setText(request.kind==VectorEditRequest::Kind::PrepareDrag?"Preparing drag preview…":save?"Saving PDF…":request.kind==VectorEditRequest::Kind::ReadText?"Reading text line…":"Editing content…");
         updateBusy();
         auto* watcher=new QFutureWatcher<VectorEditResult>(owner);
@@ -924,6 +951,11 @@ struct SelectionUi::Impl {
                 updateBusy();refresh();publish("buildPageBytes");return;
             }
             if(result.error.isEmpty() && !result.requiresSignatureWarning){
+                // T12: undo/redo chuyen muc giua hai ngan; thao tac khac la thao tac moi.
+                if(result.changed && bindings.historyStep){
+                    const int step=request.kind==VectorEditRequest::Kind::Undo?1:request.kind==VectorEditRequest::Kind::Redo?2:0;
+                    bindings.historyStep(source,step);
+                }
                 if(result.dirty)dirtyDocuments.insert(source.documentId,source);else dirtyDocuments.remove(source.documentId);
                 historyCounts.insert(source.documentId,{result.undoCount,result.redoCount});
                 if(request.kind==VectorEditRequest::Kind::Save && (request.saveAs || request.saveCurrent)){
@@ -941,7 +973,8 @@ struct SelectionUi::Impl {
                 }
             }
             if(request.kind==VectorEditRequest::Kind::Discard && result.error.isEmpty()){
-                editedDocuments.remove(source.documentId);
+                if(bindings.historyStep)bindings.historyStep(source,3);
+                editedDocuments.remove(source.documentId);editedSources.remove(source.documentId);
                 historyCounts.remove(source.documentId);
                 if(bindings.contentChanged)bindings.contentChanged(source,{},true,{},EditDirtyPatch{});
                 if(samePage(source,state))reset();
@@ -1436,7 +1469,9 @@ SelectionUi::SelectionUi(QMainWindow& host,SelectionUiBindings bindings)
         QObject::connect(d->contextMenu,&QMenu::aboutToHide,this,[this]{QTimer::singleShot(0,this,[this]{d->prepareDrag();});});
         if(d->bindings.registerCloseGuard)d->bindings.registerCloseGuard([guard=QPointer<SelectionUi>(this)](quint64 id){return !guard || guard->d->requestClose(id);});
         if(d->bindings.registerSaveHandler)d->bindings.registerSaveHandler([guard=QPointer<SelectionUi>(this)](quint64 id,bool saveAs){
-            if(!guard || !guard->handlesDocument(id))return false;
+            // T1: nhanh noi dung chi khi decideSave dinh tuyen ve ContentEdit. Handler nay chi biet noi dung
+            // (annotDirty=false); chu thich duoc MainWindow::saveFile xu ly sau khi handler tra false.
+            if(!guard || tr::edit::decideSave(false,guard->handlesDocument(id))!=tr::edit::SaveRoute::ContentEdit)return false;
             if(guard->d->currentView().documentId!=id && guard->d->bindings.activateDocument)
                 guard->d->bindings.activateDocument(id);
             const bool queued=saveAs?guard->saveAs():guard->saveCurrent();
@@ -1499,7 +1534,11 @@ SelectionUi::SelectionUi(QMainWindow& host,SelectionUiBindings bindings)
     },true);};
     QObject::connect(d->types,&QComboBox::currentIndexChanged,this,refilter);QObject::connect(d->layers,&QComboBox::currentIndexChanged,this,refilter);
     QObject::connect(d->color,&QLineEdit::editingFinished,this,refilter);QObject::connect(d->widthOn,&QCheckBox::toggled,this,refilter);QObject::connect(d->width,&QDoubleSpinBox::valueChanged,this,refilter);QObject::connect(d->dash,&QComboBox::currentIndexChanged,this,refilter);
-    d->timer.setInterval(40);QObject::connect(&d->timer,&QTimer::timeout,this,[this]{d->refresh();});
+    // T3 (DE 18/12): 40 ms CHI khi Edit BAT. Khi TAT chi cap nhat trang thai nut (refreshAccess, khong PDFium) moi 500 ms.
+    d->timer.setInterval(40);QObject::connect(&d->timer,&QTimer::timeout,this,[this]{
+        if(d->active())d->refresh();
+        else{d->refreshAccess(d->currentView(d->state.page));}
+    });
     QObject::connect(d->toggle,&QAction::toggled,this,[this](bool on){
         auto phase=d->audit("toggle");
         tr::editphase::mark(on?"toggle-on":"toggle-off",d->state.documentId,d->state.revision,d->state.page,d->generation);
@@ -1512,17 +1551,18 @@ SelectionUi::SelectionUi(QMainWindow& host,SelectionUiBindings bindings)
             QSettings settings;
             if(d->firstUseHint && !settings.value(QStringLiteral("editPdf/firstUseHintDismissed"),false).toBool())
                 d->firstUseHint->show();
-            if(d->bindings.activate)d->bindings.activate();qApp->installEventFilter(this);d->timer.start();d->refresh();
+            if(d->bindings.activate)d->bindings.activate();qApp->installEventFilter(this);d->timer.setInterval(40);d->timer.start();d->refresh();
         } else {
             if(d->firstUseHint)d->firstUseHint->hide();
             qApp->removeEventFilter(this);d->reset();d->state={};d->status->setText("Select PDF content");d->updateBusy();
             if(d->restoreStatusBarHidden && d->statusBar)d->statusBar->hide();d->restoreStatusBarHidden=false;
+            d->timer.setInterval(500);   // T3: vẫn chạy để nút Edit cập nhật, nhưng chỉ refreshAccess (không 40 ms)
             d->refresh();
         }
     });
-    QObject::connect(QApplication::clipboard(),&QClipboard::dataChanged,this,[this]{d->publish("clipboard");});
+    QObject::connect(QApplication::clipboard(),&QClipboard::dataChanged,this,[this]{d->vectorPasteCache.reset();d->publish("clipboard");});
     d->bar->installEventFilter(this);d->refreshIcons();d->layoutToolbar();
-    d->timer.start();d->refresh();d->publish("init");
+    d->timer.setInterval(500);d->timer.start();d->refresh();d->publish("init");
 }
 SelectionUi::~SelectionUi() {
     d->trackHoverViewport(nullptr);
@@ -1554,7 +1594,17 @@ bool SelectionUi::isBusy() const{return d->busy();}
 bool SelectionUi::dragReady() const{return d->dragReady();}
 bool SelectionUi::isDirty() const{return d->dirtyDocuments.contains(d->state.documentId);}
 bool SelectionUi::saveCopyTo(const QString& path,SaveMode mode){VectorEditRequest request;request.kind=VectorEditRequest::Kind::Save;request.output=path;request.saveMode=mode;return d->queueEdit(request);}
-bool SelectionUi::handlesDocument(quint64 id) const{return d->editedDocuments.contains(id) || (d->active() && d->currentView().documentId==id);}
+// T1: chi nhan Save khi tai lieu thuc su co sua noi dung Edit. Edit Mode chi BAT (chua sua) khong duoc cuop
+// Ctrl+S, neu khong luong ghi chu thich (MainWindow::saveFile) bi bo qua va mat highlight/ghi chu.
+bool SelectionUi::requestPageBytesFor(quint64 documentId,int page,std::function<void(QByteArray)> done){
+    if(d->active() && d->state.documentId==documentId)return d->requestPageBytes(page,std::move(done));
+    const auto known=d->editedSources.constFind(documentId);
+    if(known==d->editedSources.cend()){if(done)done(QByteArray());return false;}
+    return d->requestPageBytes(page,std::move(done),known.value());
+}
+// T1 (DE 18/12): chi nhan Save khi con SUA NOI DUNG CHUA LUU. editedDocuments khong bao gio xoa khi luu,
+// nen dung no se nuot Ctrl+S cua chu thich sau lan luu noi dung dau tien.
+bool SelectionUi::handlesDocument(quint64 id) const{return d->dirtyDocuments.contains(id);}
 bool SelectionUi::saveCurrent(){return d->saveCurrent();}
 bool SelectionUi::saveAs(){return d->chooseSave();}
 bool SelectionUi::saveAsTo(const QString& path,SaveMode mode){VectorEditRequest request;request.kind=VectorEditRequest::Kind::Save;request.output=path;request.saveMode=mode;request.saveAs=true;return d->queueEdit(request,d->currentView(d->state.page));}
@@ -2051,7 +2101,7 @@ bool SelectionUi::eventFilter(QObject* watched,QEvent* event) {
     d->refresh();
     if(!d->active() || !targetsViewport(watched)) return false;
     if(type==QEvent::Leave){
-        d->hoverIds.clear();d->host.setProperty("contentEditHoverCount",0);
+        d->hoverIds.clear();setPropIfChanged(d->host,"contentEditHoverCount",0);
         if(d->overlay){d->overlay->hoverPaths.clear();d->overlay->update();}return false;
     }
     if(type==QEvent::ContextMenu && d->contextMenu){
@@ -2103,7 +2153,18 @@ bool SelectionUi::eventFilter(QObject* watched,QEvent* event) {
         if(!selectAll && !escape && (!d->bindings.edit || (!cut && !copy && !paste && !undo && !redo && !save && !saveAs && !remove && !nudge))) return false;
         event->accept();
         if(type==QEvent::KeyPress) {
-            if(escape) setActive(false);
+            if(escape) {
+                // T12: Esc co 3 nac (nhu Acrobat/Bluebeam): (1) huy thao tac dang do (nhan/keo/marquee),
+                // (2) bo chon, (3) moi thoat Edit Mode. Khong con thoat Edit ngay khi con chon.
+                const bool gesture=d->pressed || d->gesturePending || (d->overlay && (d->overlay->dragging || !d->overlay->marquee.isNull()));
+                if(gesture) {
+                    d->pressed=false;d->gesturePending=false;d->cancelPick();
+                    if(d->overlay){d->overlay->dragging=false;d->overlay->crossing=false;d->overlay->marquee=QRectF();d->overlay->update();}
+                    d->changed();
+                } else if(!d->selection.ids().isEmpty()) {
+                    d->selection.clear();d->changed();
+                } else setActive(false);
+            }
             else if(selectAll && d->index) {d->gesturePending=false;d->selectMatching();}
             else if(saveAs)d->chooseSave();
             else if(save)d->saveCurrent();
@@ -2167,7 +2228,10 @@ bool SelectionUi::eventFilter(QObject* watched,QEvent* event) {
         auto* mouse=static_cast<QMouseEvent*>(event);
         if(d->passThrough)return false;
         if(d->pressed){d->current=mouse->position();d->updateDrag();d->paint();return true;}
-        d->updateHover(mouse->position());return false;
+        d->updateHover(mouse->position());
+        // T16 (GOP 18/12 muc 4): bao cho view biet dang re tren doi tuong de chon con tro di chuyen (ViewCursorPolicy).
+        if(d->cursorViewport)setPropIfChanged(*d->cursorViewport,"contentEditHoverObject",!d->hoverIds.isEmpty());
+        return false;
     }
     if(event->type()==QEvent::MouseButtonRelease && static_cast<QMouseEvent*>(event)->button()==Qt::LeftButton) {
         if(d->passThrough){d->passThrough=false;return false;}

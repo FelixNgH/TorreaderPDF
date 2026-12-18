@@ -1,5 +1,6 @@
 #pragma once
 #include <QObject>
+#include <QProcess>
 #include <QHash>
 #include <QSet>
 #include <QImage>
@@ -12,6 +13,7 @@
 #include <QThreadPool>
 #include <QTimer>
 #include <memory>
+#include <optional>
 #include <functional>
 #include <atomic>
 #include <vector>
@@ -321,7 +323,8 @@ void cancelPending();
     bool pageContentStale(int pageIndex) const { return m_contentStale.contains(pageIndex); }
     bool hasCachedPage(int pageIndex) const { return m_cache.contains(pageIndex); }
     std::shared_ptr<RenderPageContent> pageContent(int pageIndex) const { return m_pageContents.value(pageIndex); }
-    QList<int> editedPages() const { return m_pageContents.keys(); }
+    // T4: trang dang cho bytes (m_contentStale) cung la trang da sua; Discard phai xoa ca no.
+    QList<int> editedPages() const { auto pages=m_pageContents.keys(); for(int page:m_contentStale) if(!pages.contains(page)) pages.append(page); return pages; }
     // DE 22h45 item 1 (contract step 1): every setPageContent bumps the page's content revision.
     // Monotonic per page; a byte job carries the revision it was built for.
     quint64 contentRevision(int pageIndex) const { return m_contentRevisions.value(pageIndex); }
@@ -339,6 +342,9 @@ void cancelPending();
     // setCurrentPage (window = [page,page]). Continuous: ContinuousView gọi đây mỗi
     // lần cuộn. Mặc định (-1,-1) = chưa biết → fallback m_currentPage.
     void setViewportRange(int first, int last);
+    // DE 09h00+: trang dang xem (primary) do Continuous bao cho renderer. Trang CHUA DEM object chi
+    // di qua worker khi KHONG phai trang dang xem (trang dang xem ve trong tien trinh chinh nhu cu).
+    void setPrimaryPageHint(int page) { m_primaryPageHint = page; }
     // 0928: trang nào đang có quyền ưu tiên khoá PDFium (đọc được từ luồng nền).
     int urgentPage() const { return m_urgentPage.load(std::memory_order_acquire); }
     void setTileCache(std::shared_ptr<TileCacheFile> cache);
@@ -353,12 +359,37 @@ void cancelPending();
     // Passes through to ProgressiveRenderTask without bumping the full-quality gate.
     // priority: 0 = trang chinh + 1 lan can (lam TRUOC), 2 = trang xa (xep SAU).
     void requestPageForContinuous(int pageIndex, double scale, int priority = 2);
+    // DE 08h30: trang nặng vẽ ở MỘT tiến trình con sống suốt phiên (torreader.exe --render-worker-serve).
+    struct HeavyJob {
+        int      page = -1;
+        double   scale = 0;
+        int      w = 0;
+        int      h = 0;
+        double   longPt = 0;
+        bool     hideOwn = false;
+        quint64  contentRev = 0;
+        std::shared_ptr<QAtomicInt> pageGen;
+        int      gen = 0;
+        QString  pdfPath;
+        QString  key;      // khoá QSharedMemory của việc này
+        quint64  seq = 0;  // số thứ tự việc (chống trần thời gian nhầm việc)
+    };
+    void heavyWorkerEnsure(const QString& pdfPath);
+    void heavyWorkerFeed(QProcess* proc);
+    void heavyWorkerShutdown();
+    void heavyWorkerRelease(const HeavyJob& j);
+    void heavyWorkerSubmit(HeavyJob job);
+    void heavyWorkerDispatch();
+    void heavyWorkerStart(HeavyJob job);
+    void heavyWorkerLine(const QByteArray& line);
+    void drainContinuousQueue();
 
     static std::atomic<int> s_renderCount;
     FPDF_PAGE acquirePage(int pageIndex);
     // Cap doi cua acquirePage() — giam borrow cua trang trong PageCache (SPEC R1).
     void releasePage(int pageIndex);
-    void setPageObjectCount(int pageIndex, int count) { m_pageObjectCount[pageIndex] = count; }
+    // T5 (GOP 18/12): m_pageObjectCount duoc ghi tu luong render va doc tu luong thumbnail ⇒ luon qua m_pageObjectMx.
+    void setPageObjectCount(int pageIndex, int count) { QMutexLocker lk(&m_pageObjectMx); m_pageObjectCount[pageIndex] = count; }
 
     // 🔴🔴 2026-09-01 — GOC CUA "tao Note/Text xong khong hien gi".
     // Render chay tren POOL HANDLE: mot ban sao tai lieu RIENG (`FPDF_LoadMemDocument` tren
@@ -386,7 +417,11 @@ void cancelPending();
         QMutexLocker lk(&m_annotDirtyMx);
         return m_annotDirtyPages.contains(pageIndex);
     }
-    int  pageObjectCount(int pageIndex) const { return m_pageObjectCount.value(pageIndex, 0); }
+    int  pageObjectCount(int pageIndex) const { QMutexLocker lk(&m_pageObjectMx); return m_pageObjectCount.value(pageIndex, 0); }
+    // [zoomms] trang da biet la nang (so object > kHeavyObjectThreshold, dem sau lan render dau).
+    bool pageIsHeavy(int pageIndex) const { return pageObjectCount(pageIndex) > kHeavyObjectThreshold; }
+    // [zoomms] da dem object cua trang chua (lan render dau da chay)
+    bool pageObjectCountKnown(int pageIndex) const { QMutexLocker lk(&m_pageObjectMx); return m_pageObjectCount.contains(pageIndex); }
     void setPageAnnotRender(int page, bool on) { m_pageAnnotRender[page] = on; }
     void setPageAnnotOverlay(int page, bool on) { m_pageAnnotOverlay[page] = on; }
     int pageAnnotRenderOf(int page) const  { return m_pageAnnotRender.value(page, true) ? 1 : 0; }
@@ -599,7 +634,23 @@ private:
 
     // Heavy page detection: caches FPDFPage_CountObjects result per page
     QHash<int, int> m_pageObjectCount;
+    mutable QMutex m_pageObjectMx;   // T5: bao ve m_pageObjectCount (render ghi, thumbnail doc)
     static constexpr int kHeavyObjectThreshold = 100000;
+
+public:
+    // DE 09h00: trang nang vẽ ở tiến trình con là MẶC ĐỊNH BẬT (đo zoom ra hình median 3-4 ms).
+    // TR_HEAVY_WORKER=0 để tắt (đường cũ trong tiến trình chính).
+    static bool heavyWorkerEnabled();
+    // T7 (DE 18/12): true khi tong cache anh vuot ngan sach. Chi khi do moi bo anh nguon sau downscale.
+    static bool cacheOverBudget() { return s_globalCacheBytes.load(std::memory_order_relaxed) > maxCacheBytes(); }
+    // DE 09h00+: so object de phan loai trang nang = object cap tren + object CON cua form XObject
+    // (mac dinh BAT; TR_HEAVY_RECURSIVE=0 tat). Trang checkback 2: 90 cap tren nhung form con 839k.
+    static bool heavyRecursiveEnabled();
+    static int heavyObjectCount(FPDF_PAGE page);
+    // DE 18/12: ngưỡng ĐỊNH TUYẾN trang sang tiến trình con (chỉ quyết định chuyển worker, không đổi phân loại
+    // khác). Mặc định = kHeavyObjectThreshold (hành vi cũ). TR_HEAVY_ROUTE_OBJ=<n> để thử nghiệm (A/B).
+    static int heavyRouteThreshold();
+private:
 
     std::shared_ptr<QAtomicInt> m_fullRenderGen;
     std::shared_ptr<QAtomicInt> m_progressiveGen;
@@ -625,6 +676,16 @@ private:
         int    priority;   // 0 = lam truoc (trang chinh/lan can), 2 = xa
     };
     QList<ContJob>              m_continuousQueue;
+    // CEO 06h55 bước 2: trang mà tiến trình con thất bại ⇒ lần sau vẽ trong tiến trình chính.
+    QSet<int>                   m_heavyWorkerSkip;
+    QSet<int>                   m_heavyInFlight;   // trang nang dang co tien trinh con ve (khong mo them khi zoom)
+    // DE 08h30: tien trinh con phien + viec dang ve (m_hwCur, khong huy khi zoom) + khe cho 1 viec (m_hwNext).
+    QProcess*                   m_hwProc = nullptr;
+    QString                     m_hwPath;
+    QByteArray                  m_hwBuf;
+    std::optional<HeavyJob>     m_hwCur;
+    std::optional<HeavyJob>     m_hwNext;
+    quint64                     m_hwSeq = 0;
     // R2: cac trang co lop vector ready+complete -> khong phai phat lenh render full-quality
     // cho chung nua (chi ap dung cho trang chinh single-page; continuous khong doi).
     QSet<int>                   m_suppressedFullQuality;
@@ -633,6 +694,7 @@ private:
     // va do la goc cua "mo file cho 30 giay". Nang len 6 de con cho GIU render trang dang hien.
     static constexpr int        kMaxContinuousRenders = 6;   // moc TOT 31/08
     QHash<int, bool>            m_pageAnnotRender;
+    int                         m_primaryPageHint = -1;
     QHash<int, bool>            m_pageAnnotOverlay;
     QSet<int>                   m_annotDirtyPages;   // xem markAnnotDirty()
     mutable QMutex              m_annotDirtyMx;

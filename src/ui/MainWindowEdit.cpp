@@ -1,6 +1,7 @@
 #include "MainWindow.h"
 #include "BrandTheme.h"
 #include "ContinuousView.h"
+#include "ThumbnailPanel.h"
 #include "MarkupHitRoute.h"
 #include "ConvertDialogs.h"
 #include "edit/EditGate.h"
@@ -13,6 +14,8 @@
 #include <QLibrary>
 #include <QDateTime>
 #include <QTimer>
+#include "core/ExtFeatures.h"
+#include "edit/EditRoutes.h"
 #include <QDebug>
 #include <QFile>
 #include <QAction>
@@ -172,6 +175,18 @@ void MainWindow::setupContentEditing() {
                 tab->renderer->requestPage(page,tab->view->zoom()*tab->view->devicePixelRatioF());
         }
     });
+    // T12 (DE 18/12): lich su noi dung theo dong thoi gian chung (seq cap tu markupUndoNextSeq).
+    bindings.historyStep=[this](const SelectionViewState& source,int step){
+        for(auto* tab:m_openDocs)if(tab && tab->serial==source.documentId){
+            switch(step){
+            case 0: tab->contentSeqs.recordNew(markupUndoNextSeq());break;
+            case 1: tab->contentSeqs.recordUndo();break;
+            case 2: tab->contentSeqs.recordRedo();break;
+            default: tab->contentSeqs.clear();break;
+            }
+            break;
+        }
+    };
     bindings.contentChanged=[this,preparePage,deferredPages,deferredTimer](const SelectionViewState& source,const QHash<int,QByteArray>& pages,bool discard,const QVector<QRectF>& removedBoundsPt,const EditDirtyPatch& dirty){
         tr::editphase::Scope contentPhase("window-content-changed",source.documentId,source.revision,source.page,0);
         DocTab* tab=nullptr;for(auto* candidate:m_openDocs)if(candidate && candidate->serial==source.documentId){tab=candidate;break;}
@@ -179,6 +194,9 @@ void MainWindow::setupContentEditing() {
         auto changed=discard?tab->renderer->editedPages():pages.keys();
         // E6 step 2r: a live edit (Properties) ships only its dirty patch; that page still needs handling.
         if(!discard && dirty.page>=0 && !dirty.image.isNull() && !changed.contains(dirty.page))changed.append(dirty.page);
+        // T11 (GOP 18/12 muc 1): trang noi dung da doi ⇒ thumbnail cu khong con dung; bo va xep lai ve.
+        if(tab==currentTab() && m_thumbPanel)
+            for(int page:changed)m_thumbPanel->invalidatePage(page);
         for(int page:changed){
             // E6 step 2r: no bytes for this page ⇒ the sharp patch is the display; bytes are built lazily.
             const bool liveOnly=!discard && !pages.contains(page);
@@ -266,7 +284,20 @@ void MainWindow::setupContentEditing() {
     };
     bindings.saved=[this](const SelectionViewState& source,const QString& path){
         for(auto* tab:m_openDocs)if(tab && tab->serial==source.documentId){
-            tab->originalPath=path;tab->dirty=false;updateTabDirty(tab);break;
+            // T1 (DE 18/12): luong Edit ghi snapshot noi dung, KHONG ghi chu thich (MainWindow::saveFile).
+            // Con chu thich/ghi chu chua luu thi KHONG xoa dirty, de nguoi dung khong tin la da luu du.
+            // Gop that (chu thich + noi dung cung luc) con mo: xem docs/khung/YEU_CAU_T1.md.
+            tab->originalPath=path;
+            tab->contentWrittenStale=true;   // T1: t->doc con ban cu; chu thich KHONG duoc ghi tu doc nay
+            if(!tab->dirty){updateTabDirty(tab);}
+            else{
+                // T1 (CEO 20h00 gop): chu thich dirty van con sau khi noi dung da ghi xong. Ghi lai tu doc cu
+                // se de noi dung Edit (contentWrittenStale) ⇒ KHONG tu chay saveFile; bao nguoi dung.
+                updateTabDirty(tab);
+                // T1: KHÔNG gợi ý mở lại tệp — nạp lại tab làm mất chú thích chưa lưu (YEU_CAU_T1.md).
+                showToast(QStringLiteral("Nội dung đã lưu. Chú thích chưa lưu (tránh ghi đè nội dung). Đừng đóng hoặc mở lại tệp lúc này: chú thích chưa lưu sẽ mất."), 5000);
+            }
+            break;
         }
     };
     bindings.registerCloseGuard=[this](std::function<bool(quint64)> guard){m_contentEditCloseGuard=std::move(guard);};

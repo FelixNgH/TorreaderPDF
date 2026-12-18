@@ -82,6 +82,13 @@ int charIndexAt(FPDF_TEXTPAGE tp, double x, double y, double tolX, double tolY) 
     return FPDFText_GetCharIndexAtPos(tp, x, y, tolX, tolY);
 }
 
+int charIndexAtTry(FPDF_TEXTPAGE tp, double x, double y, double tolX, double tolY) {
+    if (!tp) return -1;
+    TryPdfiumLock lock(__FILE__, __LINE__);
+    if (!lock.held()) return -1;
+    return FPDFText_GetCharIndexAtPos(tp, x, y, tolX, tolY);
+}
+
 int nearestCharAt(FPDF_TEXTPAGE tp, double x, double y, double tolY) {
     if (!tp) return -1;
     TimedPdfiumLock lock(__FILE__, __LINE__);

@@ -212,6 +212,8 @@ protected:
     void paintGL() override;
     void wheelEvent(QWheelEvent*) override;
     void mousePressEvent(QMouseEvent*) override;
+    // T16 (GOP 18/12 muc 4): menu chuot phai di qua contextMenuEvent (nhu ContinuousView), khong phat tu mousePress.
+    void contextMenuEvent(QContextMenuEvent*) override;
     void mouseMoveEvent(QMouseEvent*) override;
     void mouseReleaseEvent(QMouseEvent*) override;
     void mouseDoubleClickEvent(QMouseEvent*) override;
@@ -284,7 +286,7 @@ private:
     GLuint  m_fillVao = 0, m_fillVboPos = 0, m_fillVboCol = 0, m_fillVboDepth = 0, m_fillVboClip = 0;
     QOpenGLShaderProgram* m_tileProg = nullptr;
     int m_tileMvpLoc = -1, m_tileRectLoc = -1, m_tileDepthLoc = -1, m_tileTexLoc = -1;
-    int m_tileIsAlphaLoc = -1, m_tileColorLoc = -1;
+    int m_tileIsAlphaLoc = -1, m_tileColorLoc = -1, m_tileClipIdxLoc = -1;   // T13: uClipIdx cache 1 lan (khong tra cuu moi tile)
     QVector<GLuint> m_tileTexText;
     QVector<GLuint> m_tileTexImg;
     quint32 m_tileTexGen = 0xFFFFFFFFu;
@@ -296,6 +298,7 @@ private:
     bool m_tileNoBudget = false;
     quint64 m_tileTexUid = 0;   // uid cua VectorLayer da nap texture — doi lop la phai cap lai
     GLuint m_tileVao = 0;
+    GLuint m_tileVbo = 0;   // T13: VBO cua quad tile, giu handle de glDeleteBuffers khi huy
     bool    shouldUseVectorOverlay() const;
     // Mau nen ban cua GL clear — dung chung cho cho xoa nen truoc khi ve chu (W3).
     QColor  deskBgColor() const;  // DB-01: lay theo token mat ban (cung ContinuousView)

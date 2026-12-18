@@ -54,6 +54,8 @@ QRectF pageRectToDispPt(const PageInfo& info, const QRectF& r);
 // Chi so ky tu tai diem (PDF user space). tol tinh point, nen suy tu zoom de o
 // zoom nho van bam duoc chu (tol = so pixel / zoom). Tra -1 neu khong trung.
 int charIndexAt(FPDF_TEXTPAGE tp, double x, double y, double tolX, double tolY);
+// T3 (DE 18/12): ban cho GUI (hover con tro). Khong lay duoc khoa PDFium ⇒ tra -1 ngay, khong cho.
+int charIndexAtTry(FPDF_TEXTPAGE tp, double x, double y, double tolX, double tolY);
 
 // Neu charIndexAt khong trung: lay ky tu GAN NHAT theo phuong ngang tren CUNG
 // DONG (cung baseline). Tra -1 neu khong co dong nao khe (vung rong trang).

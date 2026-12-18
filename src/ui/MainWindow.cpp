@@ -1,6 +1,7 @@
 #include <QPainter>
 #include <QRadialGradient>
 #include "MainWindow.h"
+#include "edit/EditRoutes.h"
 #include "ui/AnnotDeletePolicy.h"
 #include "core/AtomicFileReplace.h"
 #include "core/BonUiTiming.h"
@@ -309,13 +310,46 @@ static QString makeTmpPath(const QString& pdfPath) {
 #endif
 
 // PID con song? Windows: OpenProcess + STILL_ACTIVE. Khac: kill(pid,0).
+// Khoa song theo ten (DE 23h55 muc 5): moi tien trinh TorReader giu mutex "Local\TorReader-live-<pid>"
+// suot doi song. Mutex nam trong kernel nen OS tu dong dong handle khi tien trinh chet (ke ca bi kill),
+// va khong nham khi PID duoc tai dung cho tien trinh khac.
+#ifdef Q_OS_WIN
+static HANDLE s_liveMutex = nullptr;   // giu suot doi tien trinh, khong dong
+static QString liveMutexName(qint64 pid) {
+    return QStringLiteral("Local\\TorReader-live-%1").arg(pid);
+}
+static void holdLiveMutex() {
+    if (s_liveMutex) return;
+    const std::wstring name = liveMutexName(QCoreApplication::applicationPid()).toStdWString();
+    s_liveMutex = CreateMutexW(nullptr, FALSE, name.c_str());
+}
+static bool liveMutexExists(qint64 pid) {
+    const std::wstring name = liveMutexName(pid).toStdWString();
+    HANDLE m = OpenMutexW(SYNCHRONIZE, FALSE, name.c_str());
+    if (!m) return false;
+    CloseHandle(m);
+    return true;
+}
+#endif
+
 static bool processAlive(qint64 pid) {
     if (pid <= 0) return false;
 #ifdef Q_OS_WIN
+    if (liveMutexExists(pid)) return true;   // khoa ten: tien trinh TorReader con song
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
     if (!h) return GetLastError() == ERROR_ACCESS_DENIED;   // co tien trinh nhung khong mo duoc: coi la song
     DWORD code = 0;
-    const bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+    bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+    // PID có thể bị tái dùng bởi tiến trình khác (sau khi TorReader bị kill): chỉ coi là
+    // "còn sống" khi tiến trình đó là TorReader; nếu không, bản nháp mồ côi vẫn được dọn.
+    if (alive) {
+        wchar_t image[MAX_PATH * 2] = {0};
+        DWORD n = static_cast<DWORD>(sizeof(image) / sizeof(image[0]));
+        if (QueryFullProcessImageNameW(h, 0, image, &n)) {
+            const QString base = QFileInfo(QString::fromWCharArray(image, static_cast<int>(n))).fileName();
+            alive = base.startsWith(QLatin1String("TorReader"), Qt::CaseInsensitive);
+        }
+    }
     CloseHandle(h);
     return alive;
 #else
@@ -358,9 +392,12 @@ bool removeWorkingCopy(const QString& path) {
 // (tệp đang bị tiến trình khác khoá thì QFile::remove thất bại ⇒ bỏ qua).
 // 10 phút (CEO 17/12): mỗi lượt treo để lại bản 514 MB; 13 tệp = 6,6 GB đầy ổ C.
 // Gồm cả tệp phụ `<ten>.tortmp.<hậu tố>` (vd `.ownaptmp`, QTemporaryFile) còn sót khi tiến trình bị giết.
+// Ngưỡng tuổi của bản nháp mồ côi (ms). Đặt thành hằng số có tên để test/đọc mã thấy ngay.
+static constexpr qint64 kOrphanDraftAgeMs = 10LL * 60 * 1000;
+
 void sweepOrphanTempDrafts() {
     const QDir tmp = QDir::temp();
-    const qint64 cutoff = QDateTime::currentMSecsSinceEpoch() - 10LL * 60 * 1000;
+    const qint64 cutoff = QDateTime::currentMSecsSinceEpoch() - kOrphanDraftAgeMs;
     int removed = 0;
     for (const QFileInfo& fi : tmp.entryInfoList({QStringLiteral("*.tortmp*")}, QDir::Files)) {
         if (!fi.fileName().contains(QLatin1String(".tortmp"), Qt::CaseInsensitive)) continue;
@@ -450,6 +487,9 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     trstartup::Scope startupTiming("window-constructor");
     {
         static bool s_orphanSweepDone = false;   // một lần mỗi tiến trình
+#ifdef Q_OS_WIN
+        holdLiveMutex();   // giữ khoá sống TRƯỚC khi quét: tiến trình khác không coi bản nháp của ta là mồ côi
+#endif
         if (!s_orphanSweepDone) { s_orphanSweepDone = true; sweepOrphanTempDrafts(); }
     }
     m_editor     = std::make_unique<PdfEditor>(this);
@@ -2658,11 +2698,12 @@ void MainWindow::setupActionBar() {
     // Owner 30/11: BO tinh nang xoay khoi ban phat hanh 2.5.0 (xoay ket tren may co GPU that) - an nut, bo phim, khong cai bo loc phim.
     for (QAction* a : {rotCcwAct, rotCwAct}) { a->setVisible(false); a->setEnabled(false); a->setShortcuts({}); }
 
+    // T16 (GOP 18/12 muc 3): buoc zoom nhan cap so (x1.25) thay vi cong tuyen tinh ±0.15 (25% nhay qua 60%, 400% gan nhu khong doi).
     connect(zoomOutBtn, &QToolButton::clicked, this, [this] {
-        if (auto* t = currentTab()) onZoomChanged(t->zoom - 0.15);
+        if (auto* t = currentTab()) onZoomChanged(t->zoom / 1.25);
     });
     connect(zoomInBtn,  &QToolButton::clicked, this, [this] {
-        if (auto* t = currentTab()) onZoomChanged(t->zoom + 0.15);
+        if (auto* t = currentTab()) onZoomChanged(t->zoom * 1.25);
     });
     // Gõ tay số % trong ô zoom (B4)
     connect(m_zoomCombo->lineEdit(), &QLineEdit::editingFinished, this, [this] {
@@ -4359,6 +4400,12 @@ void MainWindow::saveFile(DocTab* t) {
         showToast("No unsaved changes", 2000);
         return;
     }
+    // T1 (DE 18/12): noi dung Edit da ghi ra tep nhung t->doc chua nap lai ⇒ ghi chu thich tu doc nay se de noi dung.
+    if (tr::edit::decideAnnotSave(t->contentWrittenStale) == tr::edit::AnnotSaveRoute::RefuseStale) {
+        // T1: KHÔNG bảo người dùng mở lại tệp — nạp lại tab làm MẤT chú thích chưa lưu (YEU_CAU_T1.md).
+        showToast(QStringLiteral("Nội dung Edit đã lưu; chú thích chưa lưu để tránh ghi đè nội dung. Đừng đóng hoặc mở lại tệp lúc này: chú thích chưa lưu sẽ mất."), 5000);
+        return;
+    }
     BusyCursor busy;   // UX gate 28/10: luu dong bo 0,5-0,6 s tren tai lieu nhieu binh luan => con tro cho
     // ── TR-AG1 #4 (SPEC_AGENTIC §3): "Không bao giờ ghi đè bản gốc" ──────────
     // Bật công tắc ⇒ ĐỔI ĐÍCH GHI sang "<tên> (TorReader).pdf" / "(TorReader 2).pdf"
@@ -5003,7 +5050,7 @@ void MainWindow::ensureForeignAnnotLayer(DocTab* t, int pageIndex) {
                 return;
             }
             PageCache::PageBorrow _b(t->doc->raw(), pageIndex);   // RAII — cap doi acquire
-            objCount = FPDFPage_CountObjects(pg);
+            objCount = PdfRenderer::heavyObjectCount(pg);
             t->renderer->setPageObjectCount(pageIndex, objCount);
         }
         if (objCount > 400000) {
@@ -6043,6 +6090,25 @@ void MainWindow::refreshAnnotVisuals(DocTab* t, int page) {
     // vào đúng cửa sổ tab mới đang mở — tại thời điểm trang 3 còn CHƯA có ảnh nào.
     // 🔴 LƯỢT 39b: cổng cũ áp dụng TOT CẢ trang => normal pages (< 100k obj)
     // mà raster cache bị evict VẪN bị defer vô hạn nếu không có vector layer.
+    // [zoomms] TR_HEAVY_WORKER=1: trang lan can CHUA dem object va chua co anh ⇒ khong quet chu thich
+    // (FPDF_LoadPage trang nang giu khoa PDFium chinh ~4 s). Hoan toi khi trang hien thi (refresh lai).
+    static const bool heavyWorkerOn = PdfRenderer::heavyWorkerEnabled();
+    if (heavyWorkerOn && t->renderer && page != t->currentPage
+        && !t->renderer->pageObjectCountKnown(page)
+        && t->renderer->bestCachedForPage(page).isNull()) {
+        qDebug().noquote() << "[zoomms] visuals SKIP uncounted lan can page=" << page;
+        return;
+    }
+    // [zoomms] TR_HEAVY_WORKER=1 (DE 08h00 + 08h30): trang NANG khong phai trang dang xem ⇒ KHONG
+    // bao gio FPDF_LoadPage o tien trinh chinh (pdfium load ~3,4 s giu khoa PDFium; do: zoom ra bi
+    // khung hinh trong 4 s). Anh cua trang nang do tien trinh con ve; chu thich quet khi trang thanh trang hien tai.
+    // DE 09h00+: TRONG LUC ZOOM khong nap chu thich cua trang nang ngay ca khi la trang dang xem (prefetch
+    // FPDF_LoadPage ~3,4 s giu khoa PDFium o tien trinh chinh); xong zoom thi quet lai khi refresh.
+    if (heavyWorkerOn && t->renderer && t->renderer->pageIsHeavy(page)
+        && (page != t->currentPage || contZoomPendingNow())) {
+        qDebug().noquote() << "[zoomms] visuals SKIP heavy page=" << page << "zoom=" << contZoomPendingNow();
+        return;
+    }
     // Fix: Chỉ defer nếu trang là MONSTER (≥100k obj). Regular pages: rebuild ngay.
     const bool isMonster = t->renderer && t->renderer->pageObjectCount(page) >= 100000;
     const bool pageIsCurrentAndVecReady = (page == t->currentPage && t->vecLayers.contains(page));
@@ -6276,7 +6342,7 @@ static void dropUndoSidecar(const MarkupUndoEntry& e) {
 void MainWindow::pushUndo(DocTab* t, const MarkupUndoEntry& e) {
     for (const auto& old : t->redoStack) dropUndoSidecar(old);   // P3: sidecar mồ côi
     t->redoStack.clear();
-    t->undoStack.append(e);
+    t->undoStack.append(markupUndoStamp(e));   // T12: hanh dong MOI ⇒ gan seq dong thoi gian
     while (t->undoStack.size() > 100) {
         dropUndoSidecar(t->undoStack.first());                   // P3: mục bị cắt → dọn sidecar
         t->undoStack.removeFirst();
@@ -6439,11 +6505,17 @@ bool MainWindow::undoOneEntry() {
 // TR-AA1 — Ctrl+Z / nút ↶: nếu đỉnh stack là TurnBoundary (một lượt của Bon
 // Agent) thì gỡ TRỌN N thay đổi của lượt bằng ĐÚNG MỘT lần undo.
 void MainWindow::doUndo() {
-    if(auto* edit=findChild<QAction*>("contentEditEntry");edit && edit->isChecked()){
-        if(auto* undo=findChild<QAction*>("contentEditUndo");undo && undo->isEnabled())undo->trigger();
-        return;
-    }
+    // T12 (DE 18/12, CEO 20h00): Edit BAT ⇒ dong thoi gian chung: muc MOI HON duoc hoan tac truoc (noi dung vs chu thich).
     auto* t = currentTab();
+    if(auto* edit=findChild<QAction*>("contentEditEntry")){
+        auto* undo=findChild<QAction*>("contentEditUndo");
+        const unsigned long long markupSeq=t?tr::edit::markupTopUndoSeq<MarkupUndoEntry>(t->undoStack):0;
+        const unsigned long long contentSeq=t?t->contentSeqs.undoTop():0;
+        if(tr::edit::decideUndoTimeline(edit->isChecked(),undo && undo->isEnabled(),contentSeq,markupSeq)==tr::edit::UndoRoute::Content){undo->trigger();return;}
+        // Job noi dung dang chay (action tat tam): thao tac noi dung moi hon ⇒ bo qua phim, khong hoan tac chu thich.
+        const bool contentIsNext=tr::edit::decideUndoTimeline(true,true,contentSeq,markupSeq)==tr::edit::UndoRoute::Content;
+        if(tr::edit::contentBusyBlocks(edit->isChecked(),undo && undo->isEnabled(),contentIsNext,contentSeq>0)) return;
+    }
     if (t && deferForMarkup(t, [this, t] { if (currentTab() == t) doUndo(); })) return;
     qDebug().noquote() << "[undo] doUndo goi: hasTab=" << (t != nullptr)
                        << "undoStack=" << (t ? t->undoStack.size() : -1)
@@ -6485,11 +6557,16 @@ void MainWindow::pushTurnBoundary(DocTab* t, int count) {
 }
 
 void MainWindow::doRedo() {
-    if(auto* edit=findChild<QAction*>("contentEditEntry");edit && edit->isChecked()){
-        if(auto* redo=findChild<QAction*>("contentEditRedo");redo && redo->isEnabled())redo->trigger();
-        return;
-    }
+    // T12 (DE 18/12, CEO 20h00): doi xung doUndo — muc lam lai la muc hoan tac SAU CUNG trong ca hai ngan.
     auto* t = currentTab();
+    if(auto* edit=findChild<QAction*>("contentEditEntry")){
+        auto* redo=findChild<QAction*>("contentEditRedo");
+        const unsigned long long markupSeq=t?tr::edit::markupTopUndoSeq<MarkupUndoEntry>(t->redoStack):0;
+        const unsigned long long contentSeq=t?t->contentSeqs.redoTop():0;
+        if(tr::edit::decideRedoTimeline(edit->isChecked(),redo && redo->isEnabled(),contentSeq,markupSeq)==tr::edit::UndoRoute::Content){redo->trigger();return;}
+        const bool contentIsNext=tr::edit::decideRedoTimeline(true,true,contentSeq,markupSeq)==tr::edit::UndoRoute::Content;
+        if(tr::edit::contentBusyBlocks(edit->isChecked(),redo && redo->isEnabled(),contentIsNext,contentSeq>0)) return;
+    }
     if (t && deferForMarkup(t, [this, t] { if (currentTab() == t) doRedo(); })) return;
     if (!t || t->pageReorderBusy || !t->annotMgr || t->redoStack.isEmpty()) return;
     int count = 1;
@@ -8070,28 +8147,41 @@ void MainWindow::onExtractAll() {
     // Map page index → first bookmark title that targets it (PDFium outline walk).
     FPDF_DOCUMENT doc = t->doc->raw();
     QHash<int, QString> pageTitle;
+    // T14/T17 (GOP 18/12): moi lenh FPDF_* duyet cay muc luc giu s_pdfiumMutex (QMutex KHONG de quy ⇒ khong long khoa
+    // qua de quy: moi nut khoa rieng, ha de quy NGOAI khoa).
     std::function<void(FPDF_BOOKMARK)> walk = [&](FPDF_BOOKMARK bm) {
         while (bm) {
-            unsigned long len = FPDFBookmark_GetTitle(bm, nullptr, 0);
-            std::vector<char> buf(len + 2, 0);
-            FPDFBookmark_GetTitle(bm, buf.data(), len);
-            QString title = QString::fromUtf16(
-                reinterpret_cast<const char16_t*>(buf.data())).trimmed();
-            FPDF_DEST dest = FPDFBookmark_GetDest(doc, bm);
-            if (!dest) {
-                FPDF_ACTION a = FPDFBookmark_GetAction(bm);
-                if (a && FPDFAction_GetType(a) == PDFACTION_GOTO)
-                    dest = FPDFAction_GetDest(doc, a);
+            FPDF_BOOKMARK child = nullptr;
+            FPDF_BOOKMARK next = nullptr;
+            {
+                TimedPdfiumLock lock(__FILE__, __LINE__);
+                unsigned long len = FPDFBookmark_GetTitle(bm, nullptr, 0);
+                std::vector<char> buf(len + 2, 0);
+                FPDFBookmark_GetTitle(bm, buf.data(), len);
+                QString title = QString::fromUtf16(
+                    reinterpret_cast<const char16_t*>(buf.data())).trimmed();
+                FPDF_DEST dest = FPDFBookmark_GetDest(doc, bm);
+                if (!dest) {
+                    FPDF_ACTION a = FPDFBookmark_GetAction(bm);
+                    if (a && FPDFAction_GetType(a) == PDFACTION_GOTO)
+                        dest = FPDFAction_GetDest(doc, a);
+                }
+                int page = dest ? FPDFDest_GetDestPageIndex(doc, dest) : -1;
+                if (page >= 0 && !title.isEmpty() && !pageTitle.contains(page))
+                    pageTitle.insert(page, title);
+                child = FPDFBookmark_GetFirstChild(doc, bm);
+                next = FPDFBookmark_GetNextSibling(doc, bm);
             }
-            int page = dest ? FPDFDest_GetDestPageIndex(doc, dest) : -1;
-            if (page >= 0 && !title.isEmpty() && !pageTitle.contains(page))
-                pageTitle.insert(page, title);
-            if (FPDF_BOOKMARK child = FPDFBookmark_GetFirstChild(doc, bm))
-                walk(child);
-            bm = FPDFBookmark_GetNextSibling(doc, bm);
+            if (child) walk(child);
+            bm = next;
         }
     };
-    walk(FPDFBookmark_GetFirstChild(doc, nullptr));
+    {
+        TimedPdfiumLock lock(__FILE__, __LINE__);
+        const FPDF_BOOKMARK first = FPDFBookmark_GetFirstChild(doc, nullptr);
+        lock.unlock();
+        walk(first);
+    }
 
     const QString base  = sanitize(fi.completeBaseName());
     const int     width = QString::number(total).size();
@@ -8380,6 +8470,7 @@ void MainWindow::loadTabFileNow(DocTab* t, const QString& path, bool structureCh
     QElapsedTimer o8t; o8t.start();
     auto o8p = [&](const char* n){ if (o8tr) std::fprintf(stderr, "[o8] %s %lld ms\n", n, (long long)o8t.restart()); };
     const int oldPageCount = (t->doc && t->doc->isOpen()) ? t->doc->pageCount() : 0;
+    t->contentWrittenStale = false;   // T1: tep vua nap la nguon su that moi cho t->doc
     // 0927 LƯỢT 8: đường "LƯU RỒI NẠP LẠI" dùng CHUNG `shutdownTab()` — trước đây nó
     // tự chế thứ tự riêng và SAI theo đúng kiểu đã gặp: `t->doc->close()` (PageCache
     // forgetDocument + FPDF_CloseDocument + UnmapViewOfFile) chạy TRƯỚC
@@ -9397,7 +9488,10 @@ void MainWindow::openFile(const QString& path, bool interactiveErrors) {
 
         // Success — finish setup on main thread
         // 1.6 (C): chi luu anh xem truoc khi tep KHONG mat khau / ma hoa.
-        tab->previewStore = tab->doc->password() == nullptr && FPDF_GetSecurityHandlerRevision(tab->doc->raw()) < 0;
+        // T17 (GOP 18/12): FPDF_* phai giu s_pdfiumMutex.
+        bool previewOk = false;
+        if (tab->doc) { TimedPdfiumLock lock(__FILE__, __LINE__); previewOk = FPDF_GetSecurityHandlerRevision(tab->doc->raw()) < 0; }
+        tab->previewStore = tab->doc->password() == nullptr && previewOk;
         // Anh cache lech ti le so voi trang 0 that (hiem: khoa khop ma noi dung la) ⇒ bo, dung ve de len sai ti le.
         if (!tab->previewImgs.isEmpty() && tab->doc->pageCount() > 0) {
             const QSizeF ps = tab->doc->pageSize(0);
@@ -10402,6 +10496,8 @@ void MainWindow::clearAllSearchHighlights() {
 // ── Tab switching / closing ───────────────────────────────────────────────────
 
 void MainWindow::onTabChanged(int) {
+    // T16 (GOP 18/12 muc 3): doi tab khi dang giu Space ⇒ huy Space-pan (khong ap cong cu cu len tab moi khi tha Space).
+    m_spacePanActive = false;
     updateWelcomeChrome();
     hideNotePopup();
     m_selPage = -1;
@@ -11392,6 +11488,15 @@ void MainWindow::closeEvent(QCloseEvent* e) {
                 if (!t->dirty) continue;
                 m_docTabs->setCurrentWidget(t->view);
                 onSaveFile();
+            }
+            // T1 (DE 18/12): luu that bai (vd. chu thich bi tu choi sau khi noi dung da ghi) ⇒ KHONG thoat,
+            // nếu không ban chu thích trong bộ nhớ bị bỏ.
+            int stillDirty = 0;
+            for (auto* t : m_openDocs) if (t->dirty) ++stillDirty;
+            if (tr::edit::exitBlockedAfterSave(stillDirty)) {
+                showToast(QStringLiteral("Chưa thoát: còn %1 tài liệu chưa lưu được (xem thông báo lưu)").arg(stillDirty), 5000);
+                e->ignore();
+                return;
             }
         }
     }
@@ -12730,6 +12835,13 @@ bool MainWindow::docHasAnyText(FPDF_DOCUMENT doc, int currentPage) {
     // 0927 LƯỢT 10 (--no-textpage): mau nay cung mo FPDFText_LoadPage tren TAI LIEU
     // CHINH (3 trang dau + trang hien tai) ⇒ chan de khong bo sót mot noi nao.
     if (trNoTextPage()) return false;
+    // T9 (GOP 18/12 muc 3): neu bo dem "co chu" da biet 1 trong cac trang mau ⇒ tra true ngay, khong khoa PDFium.
+    {
+        const auto h = reinterpret_cast<OcrTextCache::DocHandle>(doc);
+        for (int p = 0; p < 3; ++p)
+            if (OcrTextCache::hasTextStatus(h, p) == 1) return true;
+        if (currentPage >= 0 && OcrTextCache::hasTextStatus(h, currentPage) == 1) return true;
+    }
     // Chi kiem MAU (3 trang dau + trang hien tai) de khoi nap toan bo file
     // tren luong giao dien — file nhieu trang (CAD) se treo khi Ctrl+F.
     // Mau du de quyet dinh co hoi OCR hay khong: tai lieu tu khoa co chu o
@@ -13080,6 +13192,41 @@ void MainWindow::pushToolToViews(PdfGpuView::ViewTool tool, int sidebarId) {
     qInfo().noquote() << QStringLiteral("[tool] state toolbarSelect=%1 pickBtn=%2")
         .arg(m_selectTextAct && m_selectTextAct->isChecked() ? "on" : "off",
              m_thumbPanel && m_thumbPanel->activeTool() == 0 ? "on" : "off");
+}
+
+// T16 (GOP 18/12 muc 3): Space giu = Pan tam thoi. Chi doi cong cu cua view (khong dong vao UI nut/sidebar),
+// tha Space thi tra ve cong cu truoc do. Phim lap lai (autorepeat) bi bo qua.
+PdfGpuView::ViewTool MainWindow::currentViewTool() const {
+    if (m_continuousView && m_continuousView->isVisible()) return m_continuousView->tool();
+    if (auto* t = const_cast<MainWindow*>(this)->currentTab(); t && t->view) return t->view->tool();
+    return PdfGpuView::ViewTool::Pan;
+}
+
+void MainWindow::setViewToolNoUi(PdfGpuView::ViewTool tool) {
+    if (auto* t = currentTab(); t && t->view) t->view->setTool(tool);
+    if (m_continuousView) m_continuousView->setTool(tool);
+}
+
+void MainWindow::keyPressEvent(QKeyEvent* e) {
+    if (e->key() == Qt::Key_Space && !e->isAutoRepeat() && !m_spacePanActive && currentTab()
+        && currentViewTool() != PdfGpuView::ViewTool::Pan) {
+        m_spacePanPrev = currentViewTool();
+        m_spacePanActive = true;
+        setViewToolNoUi(PdfGpuView::ViewTool::Pan);
+        e->accept();
+        return;
+    }
+    QMainWindow::keyPressEvent(e);
+}
+
+void MainWindow::keyReleaseEvent(QKeyEvent* e) {
+    if (e->key() == Qt::Key_Space && !e->isAutoRepeat() && m_spacePanActive) {
+        m_spacePanActive = false;
+        setViewToolNoUi(m_spacePanPrev);
+        e->accept();
+        return;
+    }
+    QMainWindow::keyReleaseEvent(e);
 }
 
 void MainWindow::maybeAskOcrForSearch(const QString& query, Qt::CaseSensitivity cs) {

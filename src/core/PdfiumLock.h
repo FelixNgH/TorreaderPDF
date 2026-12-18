@@ -75,6 +75,11 @@ inline std::atomic<bool>& g_contZoomPendingFlag() {
     return f;
 }
 inline bool contZoomPendingNow() { return g_contZoomPendingFlag().load(std::memory_order_acquire); }
+// [zoomms] Tong thoi gian CHO va GIU khoa pdfium trong luot zoom hien tai (moi luong cong don).
+// ContinuousView reset khi nac dau tien, in khi sharp ready. Chi de chan doan.
+inline std::atomic<qint64>& g_zoomLockWaitMs() { static std::atomic<qint64> v{0}; return v; }
+inline std::atomic<qint64>& g_zoomLockHoldMs() { static std::atomic<qint64> v{0}; return v; }
+inline std::atomic<int>&    g_zoomLockCount()  { static std::atomic<int> v{0}; return v; }
 
 // 🔴 0928 LƯỢT 18 (VIỆC 2): trang ma view chinh DANG CHO ANH (primary, chua co anh).
 // Do log r17: thumbnail cung trang giu khoa 1335 ms (FPDF_LoadPage) trong luc render
@@ -119,6 +124,9 @@ public:
 private:
     bool m_on;
 };
+
+// DE 18/12: ten ham cua luong goi (chan doan, dinh nghia trong PageCache.cpp).
+QString trCallerStackNames();
 
 // Log MỖI lát giữ khoá >= 50 ms. Yêu cầu 0928 việc 6:
 //   [khoa] giu ms=<n> tai=<ham> uuTien=<muc> trang=<n>
@@ -198,8 +206,9 @@ public:
     TimedPdfiumLock(const char* file, int line, int page = -1)
         : m_file(file), m_line(line), m_page(page) {
         QElapsedTimer w; w.start();
-        s_pdfiumMutex.lock(); m_prevTag = g_pdfiumHolderTag().exchange(m_file, std::memory_order_acq_rel);
+        s_pdfiumMutex.lock();
         const qint64 waited = w.elapsed();
+        if (contZoomPendingNow()) { g_zoomLockWaitMs().fetch_add(waited); g_zoomLockCount().fetch_add(1); }
         m_hold.start(); m_prevTag = g_pdfiumHolderTag().exchange(m_file, std::memory_order_acq_rel);
         const bool isMain = (QThread::currentThread() == QCoreApplication::instance()->thread());
         // 🔴 TIEU CHI SO 1 CUA OWNER (31/08): KHONG BAO GIO duoc not-responding.
@@ -216,6 +225,7 @@ public:
     void unlock() {
         if (!m_locked) return;
         const qint64 held = m_hold.elapsed();
+        if (contZoomPendingNow()) g_zoomLockHoldMs().fetch_add(held);
         g_pdfiumHolderTag().store(m_prevTag, std::memory_order_release); s_pdfiumMutex.unlock();
         m_locked = false;
         logKhoaSlice(held, m_file, m_page);

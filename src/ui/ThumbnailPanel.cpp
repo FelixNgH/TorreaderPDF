@@ -1,4 +1,5 @@
 #include "ThumbnailPanel.h"
+#include "edit/EditRoutes.h"
 #include "PageOrderUtil.h"
 #include "ToolsSidebar.h"
 #include "BrandTheme.h"
@@ -879,6 +880,33 @@ void ThumbnailPanel::resizeEvent(QResizeEvent* event) {
 // rơi thành tuần tự 0,1,2,… nên trang 181 phải chờ 180 lượt (~27 s).
 // Nay duyệt `visualItemRect` của từng hàng và lấy đúng dải giao với
 // `viewport()->rect()` — không đoán bằng công thức chia lưới, không đụng header.
+// T15.2 (DE 18/12): m_iconCache co chan. Tren nguong thi bo cac trang xa trang dang xem nhat
+// (lan xem lai se ve lai, khong mat du lieu).
+void ThumbnailPanel::invalidatePage(int pageIndex) {
+    if (!m_list || pageIndex < 0 || pageIndex >= m_list->count()) return;
+    m_iconCache.remove(pageIndex);
+    m_draftThumbs.remove(pageIndex);
+    m_pendingThumbs.remove(pageIndex);
+    m_list->item(pageIndex)->setIcon(QIcon());
+    if (m_thumbPool && m_thumbPool->isOpen())
+        m_thumbPool->requestThumbnail(pageIndex, 0);
+}
+
+void ThumbnailPanel::cacheIcon(int page, const QIcon& icon) {
+    constexpr int kIconCacheMax = 256;
+    m_iconCache.insert(page, icon);
+    if (m_iconCache.size() <= kIconCacheMax) return;
+    const int center = m_currentPage >= 0 ? m_currentPage : page;
+    while (m_iconCache.size() > kIconCacheMax) {
+        std::vector<int> keys;
+        keys.reserve(m_iconCache.size());
+        for (auto it = m_iconCache.cbegin(); it != m_iconCache.cend(); ++it) keys.push_back(it.key());
+        const int worst = tr::edit::farthestFromCenter(keys, center);
+        if (worst < 0) break;
+        m_iconCache.remove(worst);
+    }
+}
+
 void ThumbnailPanel::requestVisibleThumbnails() {
     if (!m_list->isVisible()) return;
     int n = m_list->count();
@@ -1048,7 +1076,7 @@ void ThumbnailPanel::setDocument(PdfDocument* doc, PdfRenderer* renderer,
         auto* item = m_list->item(j);
         if (!item) continue;
         item->setIcon(*it);
-        m_iconCache.insert(j, *it);
+        cacheIcon(j, *it);
         const QList<QSize> sizes = it->availableSizes();
         fitThumbItem(item, sizes.isEmpty() ? QSize() : sizes.first(), m_thumbScale, m_thumbImgH);
         ++reused;
@@ -1070,8 +1098,11 @@ void ThumbnailPanel::setDocument(PdfDocument* doc, PdfRenderer* renderer,
     m_scrollDebounce.setInterval(50);
     m_scrollConn = connect(m_list->verticalScrollBar(), &QScrollBar::valueChanged,
             this, [this]() { m_scrollDebounce.start(); });
-    connect(&m_scrollDebounce, &QTimer::timeout, this,
-            [this]() { requestVisibleThumbnails(); });
+    if (!m_scrollDebounceWired) {   // T15.3: chi noi mot lan, khong moi lan doi tab
+        m_scrollDebounceWired = true;
+        connect(&m_scrollDebounce, &QTimer::timeout, this,
+                [this]() { requestVisibleThumbnails(); });
+    }
 
     // Request thumbnails for the current visible region
     QTimer::singleShot(0, this, [this]() { requestVisibleThumbnails(); });
@@ -1458,7 +1489,7 @@ void ThumbnailPanel::finishFullRender(int pageIndex, const QImage& thumbImg, int
     if (!item->icon().isNull() && !m_draftThumbs.contains(pageIndex)) return;   // luc do da co thumbnail that
     m_draftThumbs.remove(pageIndex);
     item->setIcon(QIcon(QPixmap::fromImage(thumbImg)));
-    m_iconCache.insert(pageIndex, item->icon());   // O8: ảnh thật phải vào cache để cuộn lại/chèn trang không vẽ lại
+    cacheIcon(pageIndex, item->icon());   // O8: ảnh thật phải vào cache để cuộn lại/chèn trang không vẽ lại
     fitThumbItem(item, thumbImg.size(), m_thumbScale, m_thumbImgH);
     if (m_doc && m_doc->pageCount() <= 3 && !m_docCardPending) { m_docCardPending = true; QTimer::singleShot(80, this, [this] { m_docCardPending = false; updateDocCard(); }); }
     ++m_dbgAccepted;
@@ -1547,7 +1578,7 @@ void ThumbnailPanel::onPageReady(int pageIndex, const QImage& image, quint64 epo
         if (item->icon().isNull()) ++m_dbgAccepted;
         m_draftThumbs.remove(pageIndex);
         item->setIcon(QIcon(QPixmap::fromImage(image)));
-        if (!draft) m_iconCache.insert(pageIndex, item->icon());
+        if (!draft) cacheIcon(pageIndex, item->icon());
         fitThumbItem(item, image.size(), m_thumbScale, m_thumbImgH);
         if (m_doc && m_doc->pageCount() <= 3 && !m_docCardPending) { m_docCardPending = true; QTimer::singleShot(80, this, [this] { m_docCardPending = false; updateDocCard(); }); }
     }
@@ -1574,7 +1605,7 @@ void ThumbnailPanel::flushPendingThumbs() {
             if (auto* item = m_list->item(pg)) {
                 if (item->icon().isNull()) ++m_dbgAccepted;
                 item->setIcon(QIcon(QPixmap::fromImage(it.value().second)));
-                m_iconCache.insert(pg, item->icon());
+                cacheIcon(pg, item->icon());
                 fitThumbItem(item, it.value().second.size(), m_thumbScale, m_thumbImgH);
                 if (m_doc && m_doc->pageCount() <= 3 && !m_docCardPending) { m_docCardPending = true; QTimer::singleShot(80, this, [this] { m_docCardPending = false; updateDocCard(); }); }
             }

@@ -55,6 +55,8 @@ public:
     void setCommentsProgress(int scanned, int total);
     void setAnnotMgr(AnnotationManager* mgr, int pageCount);
     void setCurrentPage(int pageIndex);
+    // T11 (GOP 18/12): trang vua sua noi dung ⇒ bo anh thumbnail cu va xep lai ve.
+    void invalidatePage(int pageIndex);
     void setActiveToolButton(int id);
     int  activeTool() const { return m_activeTool; }
     // Goi dung luong dien tu khi bam nut cong cu trong luoi (probe + dieu khien
@@ -315,6 +317,10 @@ private:
     // O8: ảnh nhỏ bản cuối theo chỉ số trang, KHÔNG bị xoá khi trang rời vùng xem
     // (requestVisibleThumbnails chỉ gỡ icon của item). Dùng để chèn trang không vẽ lại.
     QHash<int, QIcon>        m_iconCache;
+    // T15.2 (DE 18/12): tran m_iconCache; vuot nguong thi bo trang xa trang dang xem nhat.
+    void cacheIcon(int page, const QIcon& icon);
+    // T15.3: noi tin hieu debounce chi mot lan (truoc: moi lan setDocument noi them mot ket noi).
+    bool m_scrollDebounceWired = false;
     quint64 m_acceptEpoch = 0;
     int m_dbgAccepted = 0;
     int m_dbgCacheRestored = 0;   // O8: số trang lấy lại ảnh nhỏ từ cache (không vẽ lại)

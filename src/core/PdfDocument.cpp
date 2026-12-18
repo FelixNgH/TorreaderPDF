@@ -246,7 +246,7 @@ bool PdfDocument::openFrom(const QString& filePath, const QString& password) {
                     m_fileSize = sz.QuadPart;
                     {
                         BoundedPdfiumLock lock(__FILE__, __LINE__);
-                        m_doc = FPDF_LoadMemDocument(m_mapView, static_cast<int>(sz.QuadPart),
+                        m_doc = FPDF_LoadMemDocument64(m_mapView, static_cast<size_t>(sz.QuadPart),   // T14: 64-bit (tep > 2 GB khong tran int)
                                                      pwd.isEmpty() ? nullptr : pwd.constData()); g_pdfiumDocOpen.fetchAndAddOrdered(1);
                         if (m_doc) PdfCloseTrace::docOpen(m_doc, "PdfDocument::open");
                         if (m_doc) {
@@ -291,7 +291,7 @@ bool PdfDocument::openFrom(const QString& filePath, const QString& password) {
                 m_fileSize = static_cast<unsigned long>(st.st_size);
                 {
                     BoundedPdfiumLock lock(__FILE__, __LINE__);
-                    m_doc = FPDF_LoadMemDocument(m_mapView, static_cast<int>(st.st_size),
+                    m_doc = FPDF_LoadMemDocument64(m_mapView, static_cast<size_t>(st.st_size),   // T14: 64-bit (khong build tren Windows)
                                                  pwd.isEmpty() ? nullptr : pwd.constData()); g_pdfiumDocOpen.fetchAndAddOrdered(1);
                     if (m_doc) PdfCloseTrace::docOpen(m_doc, "PdfDocument::open");
                     if (m_doc) {
@@ -331,17 +331,24 @@ bool PdfDocument::openFrom(const QString& filePath, const QString& password) {
                                    pwd.isEmpty() ? nullptr : pwd.constData()); g_pdfiumDocOpen.fetchAndAddOrdered(1);
         if (!m_doc) m_needPassword = (FPDF_GetLastError() == FPDF_ERR_PASSWORD);
         if (m_doc) PdfCloseTrace::docOpen(m_doc, "PdfDocument::open");
-        if (m_doc) {
-            m_pageCount = FPDF_GetPageCount(m_doc);
-            m_pageSizes.resize(m_pageCount);
-            for (int i = 0; i < m_pageCount; ++i) {
+        if (m_doc) m_pageCount = FPDF_GetPageCount(m_doc);
+    }
+    if (m_doc) {
+        m_pageSizes.resize(m_pageCount);
+        // T14 (GOP 18/12): khong giu s_pdfiumMutex suot ca tep; doc kich thuoc theo lat 256 trang, moi lat khoa rieng
+        // de luong GUI xen duoc giua cac lat.
+        constexpr int kPageSizeSlice = 256;
+        for (int first = 0; first < m_pageCount; first += kPageSizeSlice) {
+            BoundedPdfiumLock slice(__FILE__, __LINE__);
+            const int end = qMin(first + kPageSizeSlice, m_pageCount);
+            for (int i = first; i < end; ++i) {
                 double w = 0, h = 0;
                 FPDF_GetPageSizeByIndex(m_doc, i, &w, &h);
                 m_pageSizes[i] = {w, h};
             }
-            m_pageBoxOrigins.fill(QPointF(0.0, 0.0), m_pageCount);
-            m_pageBoxKnown.fill(false, m_pageCount);
         }
+        m_pageBoxOrigins.fill(QPointF(0.0, 0.0), m_pageCount);
+        m_pageBoxKnown.fill(false, m_pageCount);
     }
     if (!m_doc) return false;
     m_filePath = filePath;
@@ -493,9 +500,8 @@ QSizeF PdfDocument::pageSize(int pageIndex) const {
         qDebug() << "[PdfDoc] pageSize(" << pageIndex << ") OUT OF RANGE, total=" << m_pageSizes.size();
         return {};
     }
-    QSizeF s = m_pageSizes[pageIndex];
-    qDebug() << "[PdfDoc] pageSize(" << pageIndex << ") =" << s;
-    return s;
+    // T14 (GOP 18/12): duong nong (goi moi lan ve/chuot) — khong ghi log moi lan (flush dia dong bo).
+    return m_pageSizes[pageIndex];
 }
 
 QPointF PdfDocument::pageBoxOrigin(int pageIndex) const {
@@ -551,6 +557,8 @@ void PdfDocument::updatePageBoxOrigin(int pageIndex, QPointF origin) {
 
 bool PdfDocument::hasRasterPages() const {
     if (!m_doc) return false;
+    // T17 (GOP 18/12): moi lenh goi PDFium phai giu s_pdfiumMutex.
+    TimedPdfiumLock lock(__FILE__, __LINE__);
     for (int i = 0; i < pageCount(); ++i) {
         FPDF_PAGE page = FPDF_LoadPage(m_doc, i);
         FPDF_TEXTPAGE text = FPDFText_LoadPage(page);

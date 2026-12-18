@@ -3,12 +3,26 @@
 #include "EditPhaseAudit.h"
 #include "PdfRenderer.h"
 #include <QTimer>
+#include <QProcess>
+#include <QSharedMemory>
 #include <malloc.h>
 #include <set>
 #include <map>
 #include <QWaitCondition>
 #include "PdfCoords.h"
 #include "PageCache.h"
+
+// DE 18/12 (ưu tiên 1): mặc định TẮT — bật mặc định làm thumbnail trống cho trang nặng chưa xem (T15.1).
+// TR_HEAVY_WORKER=1 (khác 0) để bật thử nghiệm.
+bool PdfRenderer::heavyWorkerEnabled()
+{
+    static const bool on = [] {
+        const QByteArray v = qgetenv("TR_HEAVY_WORKER");
+        return !v.isEmpty() && v.toInt() != 0;
+    }();
+    return on;
+}
+
 #include "PdfPageRenderGuard.h"
 #include "PdfiumLock.h"
 #include "StartupTiming.h"
@@ -88,6 +102,7 @@ public:
         m_m.lock(); if (&m_m == &s_pdfiumMutex) m_prevTag = g_pdfiumHolderTag().exchange(m_label, std::memory_order_acq_rel);
         const qint64 waited = w.elapsed();
         m_hold.start();
+        if (&m_m == &s_pdfiumMutex && contZoomPendingNow()) { g_zoomLockWaitMs().fetch_add(waited); g_zoomLockCount().fetch_add(1); }
         if (waited > 300) {
             const bool isMain = (QThread::currentThread() == QCoreApplication::instance()->thread());
             qDebug().noquote() << "[lockwait] ms=" << waited << "at" << m_label
@@ -101,6 +116,7 @@ public:
     }
     ~TimedMutexLocker() {
         const qint64 e = m_hold.elapsed();
+        if (&m_m == &s_pdfiumMutex && contZoomPendingNow()) g_zoomLockHoldMs().fetch_add(e);
         if (&m_m == &s_pdfiumMutex) g_pdfiumHolderTag().store(m_prevTag, std::memory_order_release); m_m.unlock();
         if (e > 300)
             qDebug().noquote() << "[lockhold] ms=" << e << "at" << m_label;
@@ -110,6 +126,39 @@ public:
 };
 
 #include "OwnAnnotHideGuard.h"
+
+// DE 18/12: nguong dinh tuyen sang tien trinh con. Mac dinh 40 000 (MANHOLE max 3,5 s -> 0,67 s; hoi quy
+// TestEditCursor day du bang nhau: 86 pass / 3 fail, 3 fail la baseline). TR_HEAVY_ROUTE_OBJ=100000 de quay lai cu.
+int PdfRenderer::heavyRouteThreshold()
+{
+    static const int v = [] {
+        const int e = qEnvironmentVariableIntValue("TR_HEAVY_ROUTE_OBJ");
+        return e > 0 ? e : 40000;
+    }();
+    return v;
+}
+
+bool PdfRenderer::heavyRecursiveEnabled()
+{
+    static const bool on = [] {
+        const QByteArray v = qgetenv("TR_HEAVY_RECURSIVE");
+        return v.isEmpty() || v.toInt() != 0;
+    }();
+    return on;
+}
+
+int PdfRenderer::heavyObjectCount(FPDF_PAGE page)
+{
+    const int nObj = FPDFPage_CountObjects(page);
+    if (!heavyRecursiveEnabled()) return nObj;
+    int n = nObj;
+    for (int q = 0; q < nObj; ++q) {
+        FPDF_PAGEOBJECT o = FPDFPage_GetObject(page, q);
+        if (o && FPDFPageObj_GetType(o) == FPDF_PAGEOBJ_FORM) n += FPDFFormObj_CountObjects(o);
+    }
+    return n;
+}
+
 
 // ── [closeorder] 0927 LƯỢT 2: FORM FILL ───────────────────────────────────────
 // PDFium (fpdf_formfill.h) noi ro:
@@ -443,7 +492,7 @@ void PageRenderTask::run() {
         // kFullRenderMaxPx cho MOI trang (trang nang cung ve 4000px) — dung y do la
         // thay doi HANH VI CANH DO, dung khi tach phan.
         if (!trNoPreCount()) { QElapsedTimer ct; ct.start();
-          const int nObj = FPDFPage_CountObjects(page);
+          const int nObj = PdfRenderer::heavyObjectCount(page);
           if (!m_renderer->isClosing())   // L33h: đừng ghi hash của renderer đang đóng (luồng nền)
             m_renderer->setPageObjectCount(m_req.pageIndex, nObj);
           qDebug() << "[heavycap] pre-count page=" << m_req.pageIndex << "objects=" << nObj
@@ -479,7 +528,7 @@ void PageRenderTask::run() {
             }
         }
         FPDFBitmap_Destroy(bmp);
-        int objCount = FPDFPage_CountObjects(page);
+        int objCount = PdfRenderer::heavyObjectCount(page);
         emit pageObjectCount(m_req.pageIndex, objCount);
         // R1: cap doi acquirePage() — tra borrow (still inside s_pdfiumMutex).
         if(!m_content)m_renderer->releasePage(m_req.pageIndex);
@@ -817,7 +866,7 @@ void ProgressiveRenderTask::run() {
         // long-khoa: emit cuoi chi chay khi ve xong, trang 4000px khong bao gio xong).
         // 0927 LƯỢT 10 (--no-precount): BO khoi dem o ca nhanh POOL handle.
         if (!trNoPreCount()) { QElapsedTimer ct; ct.start();
-          const int nObj = FPDFPage_CountObjects(poolPage);
+          const int nObj = PdfRenderer::heavyObjectCount(poolPage);
           if (!m_renderer->isClosing())   // L33h: đừng ghi hash của renderer đang đóng (luồng nền)
             m_renderer->setPageObjectCount(m_req.pageIndex, nObj);
           qDebug() << "[heavycap] pre-count page=" << m_req.pageIndex << "objects=" << nObj
@@ -998,7 +1047,7 @@ void ProgressiveRenderTask::run() {
 
             _ahGuard.reset();
 
-            int objCount = FPDFPage_CountObjects(poolPage);
+            int objCount = PdfRenderer::heavyObjectCount(poolPage);
             emit pageObjectCount(m_req.pageIndex, objCount);
 
             PdfCloseTrace::closePage(m_poolHandle, poolPage,
@@ -1087,10 +1136,13 @@ void ProgressiveRenderTask::run() {
         // 0927 LƯỢT 10 (--no-precount): BO khoi dem o ca nhanh PageCache.
         if (!trNoPreCount()) { QElapsedTimer ct; ct.start();
           const int nObj = FPDFPage_CountObjects(m_fpdfPage);
+          // DE 09h00+: so cong them object CON cua form (mac dinh BAT, TR_HEAVY_RECURSIVE=0 tat).
+          // Ly do: trang 2 cua checkback (90 object cap tren) bi xem la "nhe" du form con 839k.
+          const int nHeavy = PdfRenderer::heavyObjectCount(m_fpdfPage);
           if (!m_renderer->isClosing())   // L33h: đừng ghi hash của renderer đang đóng (luồng nền)
-            m_renderer->setPageObjectCount(m_req.pageIndex, nObj);
+            m_renderer->setPageObjectCount(m_req.pageIndex, nHeavy);
           qDebug() << "[heavycap] pre-count page=" << m_req.pageIndex << "objects=" << nObj
-                   << "ms=" << ct.elapsed();
+                   << "heavyCount=" << nHeavy << "ms=" << ct.elapsed();
           // [zoomms] CHAN DOAN (mac dinh tat): TR_DIAG_OBJTYPES=1 dem doi tuong theo loai
           // (1 text, 2 path, 3 image, 4 shading, 5 form) va do thoi gian duyet. Chi de do.
           { static const bool diagObjTypes = qEnvironmentVariableIsSet("TR_DIAG_OBJTYPES");
@@ -1816,6 +1868,7 @@ double PdfRenderer::contTargetLongPx(double longSidePt) {
 }
 
 bool PdfRenderer::isHeavyPage(int pageIndex) {
+    QMutexLocker lk(&m_pageObjectMx);
     auto it = m_pageObjectCount.constFind(pageIndex);
     if (it != m_pageObjectCount.constEnd())
         return it.value() > kHeavyObjectThreshold;
@@ -1857,15 +1910,20 @@ PdfRenderer::PdfRenderer(QObject* parent)
     m_mainPool.setThreadPriority(QThread::LowPriority);
     auto* idle = &m_pageCacheIdle;
     idle->setSingleShot(true);
-    idle->setInterval(250);
-    connect(this, &PdfRenderer::continuousPageReady, idle, [idle] { idle->start(); });
-    connect(this, &PdfRenderer::pageReady, idle, [idle] { idle->start(); });
-    connect(this, &PdfRenderer::regionReady, idle, [idle] { idle->start(); });
-    connect(idle, &QTimer::timeout, this, [this, idle] {
+    // T8 (DE 18/12): trang CAD nang (FPDF_LoadPage 3-6 s) khong bi dong 250 ms sau moi lan ve. Con trong ngan sach
+    // RAM thi cho 5 s; vuot ngan sach thi van don nhanh (250 ms).
+    auto arm = [idle] {
+        idle->setInterval(PageCache::totalBytes() > PageCache::kMaxBytes ? 250 : 5000);
+        idle->start();
+    };
+    connect(this, &PdfRenderer::continuousPageReady, idle, arm);
+    connect(this, &PdfRenderer::pageReady, idle, arm);
+    connect(this, &PdfRenderer::regionReady, idle, arm);
+    connect(idle, &QTimer::timeout, this, [this, arm] {
         if (isClosing() || !m_doc || !m_doc->isOpen()) return;
         // Keep retrying while thumbnail/vector tasks still borrow pages.
         if (trdoc::inflight(m_doc->raw()) || PageCache::totalBytes() > PageCache::kMaxBytes)
-            idle->start();
+            arm();
         const auto doc = m_doc->raw();
         auto task = std::make_shared<trdoc::Task>(doc, "release rendered page cache");
         m_mainPool.start(QRunnable::create([this, doc, task] {
@@ -1900,6 +1958,7 @@ PdfRenderer::~PdfRenderer() {
     // 🔴🔴 0929 LƯỢT 33h: phần nặng (①②③) đã chạy trên LUỒNG NỀN qua shutdownHeavy()
     // (closeJob ở MainWindow::onTabClose) ⇒ ở đây là no-op (guard). Nếu ~PdfRenderer
     // chạy trên UI (thoát app) thì shutdownHeavy() làm nốt tại đây — đúng luồng.
+    heavyWorkerShutdown();
     shutdownHeavy();
     if (s_renderCount.load() > 0)
         qDebug() << "[Renderer] total FPDF_RenderPageBitmap calls:" << s_renderCount.load();
@@ -1976,7 +2035,7 @@ void PdfRenderer::setDocument(PdfDocument* doc) {
         PageCache::setBigOpenUntil(bytes < (12LL << 20) ? 0 : m_openMs.load(std::memory_order_relaxed) + 25000);
     }
     clearCache();
-    m_pageObjectCount.clear();
+    { QMutexLocker lk(&m_pageObjectMx); m_pageObjectCount.clear(); }
     m_pageAnnotRender.clear();
     m_pageAnnotOverlay.clear();
     // 🔴 LƯỢT 33e (muc 5 — freeze J 1766 ms): setDocument chay tren GUI KHONG con
@@ -2295,7 +2354,8 @@ void PdfRenderer::evictCache() {
     int vpLo = m_vpFirst.load(std::memory_order_relaxed);
     int vpHi = m_vpLast.load(std::memory_order_relaxed);
     if (vpLo < 0 || vpHi < vpLo) { vpLo = vpHi = m_currentPage; }
-    const int kVpMargin = 0;
+    // T7 (DE 18/12): kVpMargin 0 ⇒ 1 (giữ thêm một trang đệm quanh viewport).
+    const int kVpMargin = 1;
     const int protLo = vpLo - kVpMargin, protHi = vpHi + kVpMargin;
     auto distToVp = [&](int page) {
         if (page < vpLo) return vpLo - page;
@@ -2312,11 +2372,18 @@ void PdfRenderer::evictCache() {
     // Mo tai lieu duoc giu TOI THIEU 3 trang de khong bi vet sach — duoi ap luc bo
     // nho cung con noi trang.
     const int kMinKeep = 0;
+    // DE 08h30 (bo sung): anh NET cua trang nang (vẽ ở tiến trình con, ~8–11 s mỗi lần) không
+    // bị bỏ khi vượt ngân sách: bỏ đi là zoom ra lại phải vẽ lại. Chỉ bật cùng TR_HEAVY_WORKER.
+    static const bool keepHeavy = heavyWorkerEnabled();
     for (const auto& kv : byDist) {
+        // T7 (DE 18/12): dưới ngân sách thì DỪNG — trước đây không có điều kiện này nên mọi trang ngoài
+        // viewport bị xoá dù RAM còn trống (kể cả trang vừa preload page±1).
+        if (s_globalCacheBytes.load(std::memory_order_relaxed) <= budget) break;
         const int page = kv.second;
         // TUYET DOI khong don trang DANG XEM / trong cua so bao ve: don no di thi
         // no render lai roi lai bi don, vong lap vo tan va man hinh khong bao gio net.
         if (page >= protLo && page <= protHi) continue;
+        if (keepHeavy && pageIsHeavy(page)) continue;
         if (m_cache.size() <= kMinKeep) break;
         qint64 sz = static_cast<qint64>(m_cache[page].sizeInBytes());
         m_cacheBytes -= sz;
@@ -2325,9 +2392,19 @@ void PdfRenderer::evictCache() {
     }
     // A visible image belongs to its view even if it is too large for the RAM cache.
     if (s_globalCacheBytes.load() > budget) {
-        s_globalCacheBytes.fetch_sub(m_cacheBytes);
-        m_cacheBytes = 0;
-        m_cache.clear();
+        if (keepHeavy) {
+            for (auto it = m_cache.begin(); it != m_cache.end();) {
+                if (pageIsHeavy(it.key())) { ++it; continue; }
+                const qint64 sz = static_cast<qint64>(it.value().sizeInBytes());
+                m_cacheBytes -= sz;
+                s_globalCacheBytes.fetch_sub(sz);
+                it = m_cache.erase(it);
+            }
+        } else {
+            s_globalCacheBytes.fetch_sub(m_cacheBytes);
+            m_cacheBytes = 0;
+            m_cache.clear();
+        }
     }
 }
 
@@ -2787,6 +2864,206 @@ bool PdfRenderer::requestFromCacheOnlyForContinuous(int pageIndex, double scale)
     return false;
 }
 
+void PdfRenderer::drainContinuousQueue()
+{
+    // CEO 06h55 bước 2: tách từ lambda "destroyed" của ProgressiveRenderTask để cả đường tiến trình con dùng chung.
+    if (!m_continuousQueue.isEmpty()) {
+        // VIỆC 2: rut ra job UU TIEN NHAT (priority nho nhat). Cung muc uu tien
+        // thi lay LIFO (moi nhat truoc).
+        int bestIdx = 0;
+        for (int i = 1; i < m_continuousQueue.size(); ++i)
+            if (m_continuousQueue[i].priority < m_continuousQueue[bestIdx].priority)
+                bestIdx = i;
+        const ContJob nx = m_continuousQueue.takeAt(bestIdx);
+        qDebug() << "[perf] cont DEQUEUE page=" << nx.page
+                 << "prio=" << nx.priority << "con lai=" << m_continuousQueue.size();
+        const int queueGen = m_continuousGen->loadRelaxed();
+        if (!m_closing.load()) {
+            const auto dequeueContext = trstartup::dispatch::capture(this, m_doc, nullptr,
+                nx.page, queueGen, m_continuousGen.get());
+            trstartup::dispatch::mark("renderer-cont-dequeue", "enqueue", dequeueContext);
+            QMetaObject::invokeMethod(this, [this, nx, queueGen, dequeueContext] {
+                trstartup::dispatch::Scope timing("renderer-cont-dequeue", dequeueContext);
+                if (!m_closing.load() && queueGen == m_continuousGen->loadRelaxed())
+                    requestPageForContinuous(nx.page, nx.scale, nx.priority);
+            }, Qt::QueuedConnection);
+        }
+    }
+}
+
+// DE 08h30 bước 1-3: MỘT tiến trình con phiên (torreader.exe --render-worker-serve) cho mỗi
+// renderer. Việc đang vẽ (m_hwCur) KHÔNG bị huỷ khi zoom; yêu cầu mới THAY khe chờ (m_hwNext).
+// Kết quả xong vẫn được giữ khi đã stale (cùng nội dung, cùng trang) — xem heavyWorkerLine.
+// Mọi lỗi (tiến trình chết, không khởi động được, việc lỗi) ⇒ trang vào m_heavyWorkerSkip và
+// vẽ trong tiến trình chính như cũ.
+void PdfRenderer::heavyWorkerEnsure(const QString& pdfPath)
+{
+    if (m_hwProc && m_hwPath == pdfPath) return;
+    if (m_hwProc) heavyWorkerShutdown();   // khác tệp (không xảy ra trong thực tế): dựng lại
+    auto* proc = new QProcess(this);
+    m_hwProc = proc;
+    m_hwPath = pdfPath;
+    m_hwBuf.clear();
+    connect(proc, &QProcess::readyReadStandardOutput, this, [this, proc] {
+        if (proc == m_hwProc) heavyWorkerFeed(proc);
+    });
+    connect(proc, &QProcess::finished, this, [this, proc](int, QProcess::ExitStatus) {
+        if (proc != m_hwProc) { proc->deleteLater(); return; }
+        heavyWorkerFeed(proc);                 // dòng OK cuối cùng (nếu còn trong bộ đệm)
+        m_hwProc = nullptr;
+        proc->deleteLater();
+        qDebug() << "[heavy-worker] tien trinh con thoat ⇒ viec dang cho ve trong tien trinh chinh";
+        auto fallBack = [this](const HeavyJob& j) {
+            m_heavyInFlight.remove(j.page);
+            heavyWorkerRelease(j);
+            if (m_closing.load()) return;
+            m_heavyWorkerSkip.insert(j.page);
+            QMetaObject::invokeMethod(this, [this, page = j.page, scale = j.scale] {
+                requestPageForContinuous(page, scale);
+            }, Qt::QueuedConnection);
+        };
+        if (m_hwCur) { const HeavyJob j = *m_hwCur; m_hwCur.reset(); fallBack(j); }
+        if (m_hwNext) { const HeavyJob j = *m_hwNext; m_hwNext.reset(); fallBack(j); }
+        drainContinuousQueue();
+    });
+    // TR_HEAVY_WORKER_EXE: exe chua che do --render-worker-serve (mac dinh: chinh tien trinh nay). Dung khi
+    // chay test (TestEditCursor.exe khong co che do nay) de worker khong that bai roi ve tien trinh chinh.
+    static const QString workerExe = qEnvironmentVariable("TR_HEAVY_WORKER_EXE");
+    proc->start(workerExe.isEmpty() ? QCoreApplication::applicationFilePath() : workerExe,
+                {QStringLiteral("--render-worker-serve"), pdfPath});
+}
+
+// Tách các dòng "OK/ERR" trong bộ đệm và chuyển cho heavyWorkerLine.
+void PdfRenderer::heavyWorkerFeed(QProcess* proc)
+{
+    m_hwBuf.append(proc->readAllStandardOutput());
+    int nl = -1;
+    while ((nl = m_hwBuf.indexOf('\n')) >= 0) {
+        const QByteArray line = m_hwBuf.left(nl);
+        m_hwBuf.remove(0, nl + 1);
+        heavyWorkerLine(line);
+        if (proc != m_hwProc) return;          // dòng vừa xử lý đã đóng tiến trình
+    }
+}
+
+void PdfRenderer::heavyWorkerShutdown()
+{
+    if (!m_hwProc) return;
+    QProcess* proc = m_hwProc;
+    m_hwProc = nullptr;
+    m_hwCur.reset();
+    m_hwNext.reset();
+    m_hwBuf.clear();
+    disconnect(proc, nullptr, this, nullptr);
+    // Trạng thái của tiến trình con không cần giữ (chỉ là bản vẽ tạm): giết là đủ.
+    if (proc->state() != QProcess::NotRunning) proc->kill();
+    delete proc;
+}
+
+// Trả phần đếm của một việc (không ghi ảnh).
+void PdfRenderer::heavyWorkerRelease(const HeavyJob& j)
+{
+    m_continuousRunning.fetch_sub(1);
+    if (m_contPageGen.value(j.page) == j.pageGen) m_contPageGen.remove(j.page);
+}
+
+// Yêu cầu mới của một trang nặng: đang có việc ⇒ thay khe chờ (việc đang vẽ giữ nguyên).
+void PdfRenderer::heavyWorkerSubmit(HeavyJob job)
+{
+    if (m_hwCur) {
+        if (m_hwNext) heavyWorkerRelease(*m_hwNext);   // việc chờ bị thay thế
+        m_hwNext = job;
+        qDebug() << "[heavy-worker] cho: page=" << job.page << "(thay khe cho)";
+        return;
+    }
+    heavyWorkerStart(job);
+    heavyWorkerDispatch();
+}
+
+void PdfRenderer::heavyWorkerDispatch()
+{
+    while (!m_hwCur && m_hwNext) {
+        const HeavyJob next = *m_hwNext;
+        m_hwNext.reset();
+        heavyWorkerStart(next);
+    }
+}
+
+void PdfRenderer::heavyWorkerStart(HeavyJob job)
+{
+    heavyWorkerEnsure(job.pdfPath);
+    if (!m_hwProc || m_hwProc->state() == QProcess::NotRunning) {
+        qDebug() << "[heavy-worker] FAIL khoi dong page=" << job.page << "-> ve trong tien trinh chinh";
+        m_heavyInFlight.remove(job.page);
+        heavyWorkerRelease(job);
+        m_heavyWorkerSkip.insert(job.page);
+        QMetaObject::invokeMethod(this, [this, page = job.page, scale = job.scale] {
+            requestPageForContinuous(page, scale);
+        }, Qt::QueuedConnection);
+        return;
+    }
+    static std::atomic<unsigned> s_seq{0};
+    job.key = QStringLiteral("TR-HW-%1-%2")
+                  .arg(QCoreApplication::applicationPid()).arg(++s_seq);
+    job.seq = ++m_hwSeq;
+    qDebug() << "[heavy-worker] start page=" << job.page << "px=" << job.w << "x" << job.h;
+    m_hwCur = job;
+    m_heavyInFlight.insert(job.page);
+    m_hwProc->write(QStringLiteral("%1 %2 %3 %4 %5\n")
+                        .arg(job.page).arg(job.w).arg(job.h).arg(job.hideOwn ? 1 : 0).arg(job.key)
+                        .toLatin1());
+    // Trần thời gian cho MỘT việc: treo ⇒ giết tiến trình; nhánh finished đưa việc về tiến trình chính.
+    const quint64 seq = job.seq;
+    QTimer::singleShot(60000, this, [this, seq] {
+        if (m_hwCur && m_hwCur->seq == seq && m_hwProc) m_hwProc->kill();
+    });
+}
+
+// Một dòng "OK <w> <h> heavy=<n>" hoặc "ERR <lý do>" cho việc đang vẽ.
+void PdfRenderer::heavyWorkerLine(const QByteArray& line)
+{
+    if (!m_hwCur) return;
+    const HeavyJob job = *m_hwCur;
+    m_hwCur.reset();
+    m_heavyInFlight.remove(job.page);
+    const bool ok = line.startsWith("OK ");
+    QImage img;
+    if (ok) {
+        const int at = line.indexOf("heavy=");
+        if (at >= 0) {
+            const int n = line.mid(at + 6).trimmed().toInt();
+            setPageObjectCount(job.page, n);
+            emit objectCountReady(job.page, n);
+        }
+        QSharedMemory shm(job.key);
+        if (shm.attach(QSharedMemory::ReadOnly) && shm.size() >= job.w * job.h * 4)
+            img = QImage(static_cast<const uchar*>(shm.constData()), job.w, job.h, job.w * 4,
+                         QImage::Format_ARGB32).copy();
+        shm.detach();
+    }
+    const bool stale = job.pageGen->loadRelaxed() != job.gen;
+    heavyWorkerRelease(job);
+    // Ket qua da ve XONG van duoc giu khi zoom da doi (cung noi dung, cung trang): ban net o
+    // ti le cu tot hon khung trong khi cho; ben xem se xin ve lai o ti le moi.
+    if (ok && !img.isNull() && !m_closing.load() && contentRevision(job.page) == job.contentRev
+        && !pageContent(job.page)) {
+        const double doneScale = job.longPt > 0 ? double(qMax(job.w, job.h)) / job.longPt : job.scale;
+        qDebug() << "[heavy-worker] done page=" << job.page << "px=" << job.w << "x" << job.h;
+        cacheInsert(job.page, img);
+        evictCache();
+        noteFirstFrame();
+        emit continuousPageReady(job.page, img, doneScale);
+    } else if (!(ok && !img.isNull()) && !stale && !m_closing.load()) {
+        qDebug() << "[heavy-worker] FAIL page=" << job.page << "-> ve trong tien trinh chinh";
+        m_heavyWorkerSkip.insert(job.page);
+        QMetaObject::invokeMethod(this, [this, page = job.page, scale = job.scale] {
+            requestPageForContinuous(page, scale);
+        }, Qt::QueuedConnection);
+    }
+    heavyWorkerDispatch();
+    drainContinuousQueue();
+}
+
 void PdfRenderer::requestPageForContinuous(int pageIndex, double scale, int priority)
 {
     const auto requestContext = trstartup::dispatch::capture(this, m_doc, nullptr, pageIndex, -1, nullptr);
@@ -2848,7 +3125,9 @@ void PdfRenderer::requestPageForContinuous(int pageIndex, double scale, int prio
 
     // VIỆC A: Dedup — nếu trang này đang render rồi, không dispatch lần thứ hai.
     // Chỉ kiểm tra, không thêm vào queue — render lần đầu sẽ phát kết quả cho tất cả.
-    if (m_contPageGen.contains(pageIndex)) {
+    // Trang ddang cho trong khe cho cua tien trinh con: cho phep di tiep de yeu cau moi THAY khe cho.
+    const bool heavyPending = m_hwNext && m_hwNext->page == pageIndex;
+    if (m_contPageGen.contains(pageIndex) && !heavyPending) {
         qDebug() << "[dedup] gop yeu cau trung page=" << pageIndex;
         return;
     }
@@ -2868,6 +3147,54 @@ void PdfRenderer::requestPageForContinuous(int pageIndex, double scale, int prio
         }
         qDebug() << "[perf] cont QUEUE page=" << pageIndex
                  << "prio=" << priority << "depth=" << m_continuousQueue.size();
+        return;
+    }
+    // CEO 06h55 bước 2 (TR_HEAVY_WORKER=1): trang NẶNG đã đếm object ⇒ vẽ ở TIẾN TRÌNH CON, không giữ
+    // s_pdfiumMutex của tiến trình chính. Chỉ khi tệp còn nguyên trên đĩa (không sửa trong bộ nhớ, không
+    // overlay riêng); thất bại ⇒ trang vào m_heavyWorkerSkip và vẽ trong tiến trình chính như cũ.
+    static const bool heavyWorker = heavyWorkerEnabled();
+    // DE 18/12 (chan doan, chi khi TR_HEAVY_WHY=1): ly do trang nang KHONG di tien trinh con.
+    if (heavyWorker && qEnvironmentVariableIsSet("TR_HEAVY_WHY")
+        && (pageIsHeavy(pageIndex) || !pageObjectCountKnown(pageIndex))) {
+        qDebug().noquote() << "[heavy-why] page=" << pageIndex
+                           << "routeThreshold=" << heavyRouteThreshold()
+                           << "heavy=" << pageIsHeavy(pageIndex)
+                           << "known=" << pageObjectCountKnown(pageIndex)
+                           << "primHint=" << m_primaryPageHint
+                           << "skip=" << m_heavyWorkerSkip.contains(pageIndex)
+                           << "content=" << (pageContent(pageIndex) != nullptr)
+                           << "annotRender=" << m_pageAnnotRender.value(pageIndex, true)
+                           << "path=" << !m_doc->filePath().isEmpty()
+                           << "closing=" << m_closing.load();
+    }
+    // Trang DA BIET la nang: worker. Trang CHUA DEM: worker chi khi KHONG phai trang dang xem (trang dang xem
+    // ve trong tien trinh chinh nhu cu — test continuousEditActivateReadyA1 hong neu worker that bai).
+    if (heavyWorker && ((pageObjectCountKnown(pageIndex) && pageObjectCount(pageIndex) > heavyRouteThreshold())
+                        || (!pageObjectCountKnown(pageIndex) && pageIndex != m_primaryPageHint))
+        && !m_heavyWorkerSkip.contains(pageIndex)
+        && !pageContent(pageIndex) && m_pageAnnotRender.value(pageIndex, true)
+        && !m_doc->filePath().isEmpty() && !m_closing.load()) {
+        // Dang ve trang nay trong tien trinh con: giu nguyen (khong xep lai). Yeu cau khac trang
+        // hoac kich thuoc khac chi THAY khe cho (heavyWorkerSubmit), khong huy viec dang ve.
+        if (m_heavyInFlight.contains(pageIndex)) return;
+        const double longPt = qMax(pgSz.width(), pgSz.height());
+        const int ww = qMax(1, int(pgSz.width() * renderedScale));
+        const int hh = qMax(1, int(pgSz.height() * renderedScale));
+        std::shared_ptr<QAtomicInt> wGen = std::make_shared<QAtomicInt>(0);
+        m_contPageGen[pageIndex] = wGen;
+        HeavyJob job;
+        job.page = pageIndex;
+        job.scale = scale;
+        job.w = ww;
+        job.h = hh;
+        job.longPt = longPt;
+        job.hideOwn = pageAnnotOverlayOf(pageIndex) != 0;
+        job.contentRev = contentRevision(pageIndex);
+        job.pageGen = wGen;
+        job.gen = wGen->loadRelaxed();
+        job.pdfPath = m_doc->filePath();
+        m_continuousRunning.fetch_add(1);
+        heavyWorkerSubmit(job);
         return;
     }
     m_continuousRunning.fetch_add(1);
@@ -2923,28 +3250,7 @@ void PdfRenderer::requestPageForContinuous(int pageIndex, double scale, int prio
         m_continuousRunning.fetch_sub(1);
         if (m_contPageGen.contains(pageIndex) && m_contPageGen[pageIndex] == pageGen)
             m_contPageGen.remove(pageIndex);
-        if (!m_continuousQueue.isEmpty()) {
-            // VIỆC 2: rut ra job UU TIEN NHAT (priority nho nhat). Cung muc uu tien
-            // thi lay LIFO (moi nhat truoc).
-            int bestIdx = 0;
-            for (int i = 1; i < m_continuousQueue.size(); ++i)
-                if (m_continuousQueue[i].priority < m_continuousQueue[bestIdx].priority)
-                    bestIdx = i;
-            const ContJob nx = m_continuousQueue.takeAt(bestIdx);
-            qDebug() << "[perf] cont DEQUEUE page=" << nx.page
-                     << "prio=" << nx.priority << "con lai=" << m_continuousQueue.size();
-            const int queueGen = m_continuousGen->loadRelaxed();
-            if (!m_closing.load()) {
-                const auto dequeueContext = trstartup::dispatch::capture(this, m_doc, nullptr,
-                    nx.page, queueGen, m_continuousGen.get());
-                trstartup::dispatch::mark("renderer-cont-dequeue", "enqueue", dequeueContext);
-                QMetaObject::invokeMethod(this, [this, nx, queueGen, dequeueContext] {
-                    trstartup::dispatch::Scope timing("renderer-cont-dequeue", dequeueContext);
-                    if (!m_closing.load() && queueGen == m_continuousGen->loadRelaxed())
-                        requestPageForContinuous(nx.page, nx.scale, nx.priority);
-                }, Qt::QueuedConnection);
-            }
-        }
+        drainContinuousQueue();
     }, Qt::QueuedConnection);
 
     connect(ptask, &ProgressiveRenderTask::finished, this,
@@ -3210,7 +3516,7 @@ void PdfRenderer::clearCache() {
     m_regionCache.clear();
     m_regionOrder.clear();
     m_regionCacheBytes = 0;
-    m_pageObjectCount.clear();
+    { QMutexLocker lk(&m_pageObjectMx); m_pageObjectCount.clear(); }
     m_pageAnnotOverlay.clear();
     m_suppressedFullQuality.clear();
     m_fullRenderRunning = false;
@@ -3268,7 +3574,7 @@ void PdfRenderer::invalidatePage(int pageIndex) {
             rit = m_regionCache.erase(rit);
         } else ++rit;
     }
-    m_pageObjectCount.remove(pageIndex);
+    { QMutexLocker lk(&m_pageObjectMx); m_pageObjectCount.remove(pageIndex); }
     m_generation->fetchAndAddOrdered(1);
     m_fullRenderGen->fetchAndAddOrdered(1);
     m_progressiveGen->fetchAndAddOrdered(1);
@@ -3344,8 +3650,10 @@ bool PdfRenderer::requestPageContentBuild(int pageIndex) {
                         if (self && self->m_staleReplay.contains(pageIndex)) self->requestPageContentBuild(pageIndex);
                     });
                 } else {
+                    // T4: het luot thu thi tra trang ve duong hien thi cu; khong de m_contentStale ket mai.
                     self->m_staleReplay.remove(pageIndex);
                     self->m_contentBuildTries.remove(pageIndex);
+                    self->m_contentStale.remove(pageIndex);
                 }
                 return;
             }
