@@ -1695,9 +1695,36 @@ if(BUILD_TESTS)
         target_link_libraries(TestO8ThumbInsert PRIVATE tr_edit_ui Qt6::Test Qt6::Widgets
             Qt6::OpenGLWidgets Qt6::Svg Qt6::Concurrent pdfium ${QPDF_TARGET} OpenSSL::Crypto)
         if(WIN32)
+            # PageCache.cpp dung dbghelp (trCallerStackNames) — link thieu lam TestO8ThumbInsert khong link tren Windows.
+            target_link_libraries(TestO8ThumbInsert PRIVATE dbghelp)
             target_compile_definitions(TestO8ThumbInsert PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
         endif()
         add_test(NAME tr_o8_thumb_insert COMMAND TestO8ThumbInsert)
+        # T1b (DE 19/12): snapshot chu thich giu QuadPoints. Cung bo nguon voi TestO8ThumbInsert (AnnotationManager).
+        add_executable(TestAnnotSnapshotQuads
+            tests/edit/TestAnnotSnapshotQuads.cpp
+            src/ui/ThumbnailPanel.cpp src/ui/SearchPanel.cpp src/ui/OcrPanel.cpp
+            src/ui/ToolsSidebar.cpp src/ui/ToolsPanel.cpp src/core/PdfSigner.cpp
+            src/ui/BrandTheme.cpp src/ui/PageThumbListWidget.cpp src/ui/SignaturePanel.cpp
+            src/ui/NoteInputDialog.cpp src/ui/ToolCatalog.cpp
+            src/core/OcrEngine.cpp src/core/PageOrderPdf.cpp src/core/PdfViewRotate.cpp src/core/VirtualPrinter.cpp
+            src/annotations/AnnotationManager.cpp
+            src/core/PdfDocument.cpp src/core/PdfRenderer.cpp src/core/PdfEditor.cpp
+            src/core/ThumbnailRenderPool.cpp src/core/PageCache.cpp src/core/TileCacheFile.cpp
+            src/core/PdfLinks.cpp src/core/VectorLayer.cpp src/core/VectorCacheFile.cpp
+            src/core/VectorGpuRenderer.cpp src/core/ForeignAnnotLayer.cpp
+            src/core/GeomSimplify.cpp src/core/EarlyOpen.cpp src/core/EarlyPreview.cpp
+            src/core/OcrTextLayer.cpp
+            src/core/AtomicFileReplace.cpp
+            resources/resources.qrc)
+        target_include_directories(TestAnnotSnapshotQuads PRIVATE src tests)
+        target_link_libraries(TestAnnotSnapshotQuads PRIVATE tr_edit_ui Qt6::Test Qt6::Widgets
+            Qt6::OpenGLWidgets Qt6::Svg Qt6::Concurrent pdfium ${QPDF_TARGET} OpenSSL::Crypto)
+        if(WIN32)
+            target_compile_definitions(TestAnnotSnapshotQuads PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+            target_link_libraries(TestAnnotSnapshotQuads PRIVATE dbghelp)
+        endif()
+        add_test(NAME tr_annot_snapshot_quads COMMAND TestAnnotSnapshotQuads)
         set_tests_properties(tr_o8_thumb_insert PROPERTIES TIMEOUT 180
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>/../plugins")

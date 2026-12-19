@@ -2492,8 +2492,15 @@ bool AnnotationManager::removeAnnot(int pageIndex, int index) {
     // LÁT C 0902: doc uid TRUOC khi xoá (xoá xong la het doc duoc). Annot NGOAI
     // (khong TRUID) khong co delta → rev lech → MainWindow nap lai ca trang nhu cu.
     const QString uidBefore = annotUid_locked(page, index);
+    // T12 (DE 19/12): doc TRID cua annot CUA TA truoc khi go, de bo /AP trong bo nho sau khi go.
+    QString tridBefore;
+    if (FPDF_ANNOTATION a0 = FPDFPage_GetAnnot(page, index)) {
+        tridBefore = readAnnotString(a0, "TRID");
+        FPDFPage_CloseAnnot(a0);
+    }
     bool needsGen = false;
     bool ok = removeAnnot_locked(page, index, &needsGen);
+    if (ok) forgetOwnNoteAp(pageIndex, tridBefore);
     if (ok && !uidBefore.isEmpty()) {
         AnnotVisual av; av.uid = uidBefore;
         QMutexLocker dl(&m_deltaMutex);
@@ -2512,6 +2519,30 @@ bool AnnotationManager::removeAnnot(int pageIndex, int index) {
         bumpPageRevision(pageIndex);
     }
     return ok;
+}
+
+// T12 (DE 19/12): bo /AP cua annot CUA TA da go. Nguon su that la bo nho (m_ownApInMem); sidecar chi de
+// phuc hoi, nen cung cat dong tuong ung khoi sidecar de nguon 2 khong nap lai khoa cu.
+void AnnotationManager::forgetOwnNoteAp(int pageIndex, const QString& trid) {
+    if (trid.isEmpty()) return;
+    const QString key = ownApKey(pageIndex, trid);
+    m_ownApInMem.remove(key);
+    m_ownApBox.remove(key);
+    QFile side(m_path + QStringLiteral(".traownap"));
+    if (side.open(QIODevice::ReadOnly)) {
+        const QByteArray prefix = QByteArray::number(pageIndex) + '\t' + trid.toUtf8() + '\t';
+        QByteArray keep;
+        for (const QByteArray& ln : side.readAll().split('\n'))
+            if (!ln.isEmpty() && !ln.startsWith(prefix)) keep += ln + '\n';
+        side.close();
+        QFile wr(side.fileName());
+        if (wr.open(QIODevice::WriteOnly | QIODevice::Truncate)) wr.write(keep);
+    }
+    const QString pfx = QString::number(pageIndex) + QLatin1Char(':');
+    bool pageHasOwn = false;
+    for (auto it = m_ownApInMem.constBegin(); it != m_ownApInMem.constEnd() && !pageHasOwn; ++it)
+        pageHasOwn = it.key().startsWith(pfx);
+    if (!pageHasOwn) m_apOwnPending.remove(pageIndex);
 }
 
 bool AnnotationManager::setAnnotStyle(int pageIndex, int index, QColor color, float width, bool fill, int fillAlpha) {
@@ -2617,6 +2648,14 @@ AnnotSnapshot AnnotationManager::snapshotAnnot_locked(FPDF_PAGE page, int pageIn
                 s.ink.append(qp);
             }
         }
+        // T1b: giu QuadPoints (Highlight...) de addSnapshot dung lai dung hinh.
+        const int nQuads = FPDFAnnot_CountAttachmentPoints(annot);
+        for (int q = 0; q < nQuads; ++q) {
+            FS_QUADPOINTSF qp{};
+            if (!FPDFAnnot_GetAttachmentPoints(annot, q, &qp)) continue;
+            s.quadPoints << QPointF(qp.x1, qp.y1) << QPointF(qp.x2, qp.y2)
+                         << QPointF(qp.x3, qp.y3) << QPointF(qp.x4, qp.y4);
+        }
         s.tool = readAnnotString(annot, "TRTOOL");
         s.isDraft = FPDFAnnot_HasKey(annot, "TRSD") != 0;
         s.valid = true;
@@ -2657,6 +2696,15 @@ bool AnnotationManager::addSnapshot(int pageIndex, const AnnotSnapshot& s) {
             std::vector<FS_POINTF> pts;
             for (const auto& p : stroke) pts.push_back(FS_POINTF{ static_cast<float>(p.x()), static_cast<float>(p.y()) });
             if (pts.size() >= 2) FPDFAnnot_AddInkStroke(annot, pts.data(), pts.size());
+        }
+        // T1b: dung lai QuadPoints (4 diem/quad) — thieu thi Highlight thanh hinh chu nhat.
+        for (int q = 0; q + 3 < s.quadPoints.size(); q += 4) {
+            FS_QUADPOINTSF qp{};
+            qp.x1 = float(s.quadPoints[q].x());     qp.y1 = float(s.quadPoints[q].y());
+            qp.x2 = float(s.quadPoints[q + 1].x()); qp.y2 = float(s.quadPoints[q + 1].y());
+            qp.x3 = float(s.quadPoints[q + 2].x()); qp.y3 = float(s.quadPoints[q + 2].y());
+            qp.x4 = float(s.quadPoints[q + 3].x()); qp.y4 = float(s.quadPoints[q + 3].y());
+            FPDFAnnot_AppendAttachmentPoints(annot, &qp);
         }
         // Insert Image: dung lai Stamp can gan lai anh goc (giu kenh alpha).
         if (s.subtype == FPDF_ANNOT_STAMP && !s.stamp.isNull()) {
@@ -4345,6 +4393,56 @@ void AnnotationManager::discardAnnotBackup(const QString& backupPath) {
     if (!backupPath.isEmpty()) QFile::remove(backupPath);
 }
 
+bool AnnotationManager::replaceAllAnnots(const QString& target, const QString& source, QString* err) {
+    const QString tmp = target + QStringLiteral(".graft-tmp");
+    struct GraftTmpGuard {
+        QString p;
+        ~GraftTmpGuard() { if (!p.isEmpty()) QFile::remove(p); }
+    } guard{ tmp };
+    try {
+        QPDF dest;
+        dest.processFile(target.toUtf8().constData());
+        QPDF src;
+        src.processFile(source.toUtf8().constData());
+        auto dPages = QPDFPageDocumentHelper(dest).getAllPages();
+        auto sPages = QPDFPageDocumentHelper(src).getAllPages();
+        if (dPages.size() != sPages.size())
+            throw std::runtime_error("page count differs");
+        for (size_t p = 0; p < dPages.size(); ++p) {
+            QPDFObjectHandle pageDest = dPages[p].getObjectHandle();
+            QPDFObjectHandle sAnnots = sPages[p].getObjectHandle().getKey("/Annots");
+            if (!sAnnots.isArray() || sAnnots.getArrayAsVector().empty()) {
+                if (pageDest.hasKey("/Annots")) pageDest.removeKey("/Annots");
+                continue;
+            }
+            auto newArr = QPDFObjectHandle::newArray();
+            for (auto& a : sAnnots.getArrayAsVector()) {
+                // PDFium ghi annot DIRECT trong /Annots; copyForeignObject chi nhan object gian tiep.
+                QPDFObjectHandle ind = a.isIndirect() ? a : src.makeIndirectObject(a);
+                QPDFObjectHandle copy = dest.copyForeignObject(ind);
+                // /P trỏ về trang: nối lại vào trang đích, không kéo cả trang nguồn sang.
+                if (copy.isDictionary() && copy.hasKey("/P")) copy.replaceKey("/P", pageDest);
+                newArr.appendItem(copy);
+            }
+            pageDest.replaceKey("/Annots", newArr);
+        }
+        QPDFWriter w(dest, tmp.toUtf8().constData());
+        w.setObjectStreamMode(qpdf_o_generate);
+        w.setStreamDataMode(qpdf_s_preserve);
+        w.write();
+    } catch (const std::exception& e) {
+        if (err) *err = QStringLiteral("replaceAllAnnots: QPDF lỗi — ") + QString::fromUtf8(e.what());
+        return false;
+    }
+    extern bool replaceFileAtomically(const QString& srcTmp, const QString& dest, QString* errOut);
+    QString rerr;
+    if (!replaceFileAtomically(tmp, target, &rerr)) {
+        if (err) *err = QStringLiteral("replaceAllAnnots: ") + rerr;
+        return false;
+    }
+    return true;
+}
+
 bool AnnotationManager::saveDocument(const QString& targetPath) {
     return saveDocumentWrite(targetPath) && saveDocumentPatch(targetPath);
 }
@@ -4381,8 +4479,15 @@ bool AnnotationManager::saveDocumentWrite(const QString& targetPath) {
     }
     // KHONG forgetDocument o day: giu dem am de thao tac sau save khong phai nap lai.
     // Doc se duoc forget khi dong/mo lai (PdfDocument::close / setDocument).
+    // T3 (DE 19/12): do pha giu khoa de biet cost nam o dau (flush generate hay FPDF_SaveAsCopy).
+    const qint64 tSinceLockStartMs = _w.elapsed();
+    QElapsedTimer _sc; _sc.start();
     bool ok = FPDF_SaveAsCopy(m_doc, &fw.base, FPDF_NO_INCREMENTAL) != 0;
+    const qint64 tCopyMs = _sc.elapsed();
     lock.unlock();
+    if (tCopyMs >= 100)
+        qDebug().noquote() << "[savephase] FPDF_SaveAsCopy ms=" << tCopyMs << "at" << __FILE__ << ":" << __LINE__
+                           << "lockAcquiredAfterMs=" << tSinceLockStartMs;
 
     file.close();
     if (!ok) { m_lastError = "FPDF_SaveAsCopy failed"; if (outPath != savePath) QFile::remove(outPath); return false; }

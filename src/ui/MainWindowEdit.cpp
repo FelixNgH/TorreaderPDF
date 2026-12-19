@@ -18,6 +18,7 @@
 #include "edit/EditRoutes.h"
 #include <QDebug>
 #include <QFile>
+#include <QDir>
 #include <QAction>
 #include <QToolBar>
 #include <QLayout>
@@ -175,6 +176,16 @@ void MainWindow::setupContentEditing() {
                 tab->renderer->requestPage(page,tab->view->zoom()*tab->view->devicePixelRatioF());
         }
     });
+    // T12 (DE 19/12 muc 5): muc undo MOI HON la chu thich => Ctrl+Z khong bi Edit nuot (doUndo hoan tac chu thich).
+    bindings.undoGoesToMarkup=[this](const SelectionViewState& source)->bool{
+        for(auto* tab:m_openDocs)if(tab && tab->serial==source.documentId){
+            auto* undo=findChild<QAction*>("contentEditUndo");
+            const unsigned long long markupSeq=tr::edit::markupTopUndoSeq<MarkupUndoEntry>(tab->undoStack);
+            const unsigned long long contentSeq=tab->contentSeqs.undoTop();
+            return markupSeq>0 && tr::edit::decideUndoTimeline(true,undo && undo->isEnabled(),contentSeq,markupSeq)==tr::edit::UndoRoute::Markup;
+        }
+        return false;
+    };
     // T12 (DE 18/12): lich su noi dung theo dong thoi gian chung (seq cap tu markupUndoNextSeq).
     bindings.historyStep=[this](const SelectionViewState& source,int step){
         for(auto* tab:m_openDocs)if(tab && tab->serial==source.documentId){
@@ -291,11 +302,36 @@ void MainWindow::setupContentEditing() {
             tab->contentWrittenStale=true;   // T1: t->doc con ban cu; chu thich KHONG duoc ghi tu doc nay
             if(!tab->dirty){updateTabDirty(tab);}
             else{
+                tab->annotPendingAfterSave=true;   // T1b (lối 2): cho nap lai tep roi moi ghi chu thich
                 // T1 (CEO 20h00 gop): chu thich dirty van con sau khi noi dung da ghi xong. Ghi lai tu doc cu
                 // se de noi dung Edit (contentWrittenStale) ⇒ KHONG tu chay saveFile; bao nguoi dung.
                 updateTabDirty(tab);
-                // T1: KHÔNG gợi ý mở lại tệp — nạp lại tab làm mất chú thích chưa lưu (YEU_CAU_T1.md).
-                showToast(QStringLiteral("Nội dung đã lưu. Chú thích chưa lưu (tránh ghi đè nội dung). Đừng đóng hoặc mở lại tệp lúc này: chú thích chưa lưu sẽ mất."), 5000);
+                // T1b bước 2 (DE 19/12): flush chú thích của tài liệu cũ (còn trong bộ nhớ) ra tệp tạm,
+                // rồi thay /Annots của tệp nội dung vừa ghi bằng bản đó (QPDF), nạp lại tab.
+                // Lỗi bất kỳ ⇒ tệp nội dung giữ nguyên, chú thích còn trong bộ nhớ, báo người dùng như cũ.
+                bool grafted=false;
+                if(tab->annotMgr && tab->doc && tab->doc->isOpen()){
+                    const QString flushTmp=QDir::temp().filePath(QFileInfo(path).completeBaseName()+QStringLiteral("_t1b_annots.tortmp"));
+                    for(int pg:tab->pagesNeedGenerate)tab->annotMgr->generateContentForPage(pg);
+                    tab->pagesNeedGenerate.clear();
+                    tab->annotMgr->setDocument(tab->doc->raw(),flushTmp);
+                    const bool wrote=tab->annotMgr->saveDocumentWrite() && QFileInfo(flushTmp).size()>0;
+                    tab->annotMgr->setDocument(tab->doc->raw(),tab->doc->filePath());
+                    QString graftErr;
+                    if(wrote && AnnotationManager::replaceAllAnnots(path,flushTmp,&graftErr))grafted=true;
+                    else qWarning().noquote()<<"[T1b] ghi lai chu thich that bai:"<<graftErr<<tab->annotMgr->userError();
+                    QFile::remove(flushTmp);
+                }
+                if(grafted){
+                    tab->annotPendingAfterSave=false;
+                    loadTabFileNow(tab,path,false,-1,nullptr,false,nullptr);   // nap lai tep: contentWrittenStale ve false
+                    tab->dirty=false;
+                    updateTabDirty(tab);
+                    showToast(QStringLiteral("Đã lưu nội dung và chú thích."), 2500);
+                }else{
+                    // T1: KHÔNG gợi ý mở lại tệp — nạp lại tab làm mất chú thích chưa lưu (YEU_CAU_T1.md).
+                    showToast(QStringLiteral("Nội dung đã lưu. Chú thích chưa lưu (tránh ghi đè nội dung). Đừng đóng hoặc mở lại tệp lúc này: chú thích chưa lưu sẽ mất."), 5000);
+                }
             }
             break;
         }

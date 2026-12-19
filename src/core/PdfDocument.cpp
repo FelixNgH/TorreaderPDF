@@ -177,6 +177,7 @@ PdfDocument::~PdfDocument() {
 bool PdfDocument::open(const QString& filePath, const QString& password) {
     close();
     static QAtomicInteger<int> s_shadowSeq{0};
+    QElapsedTimer tOpenStep; tOpenStep.start();   // T3: do thoi gian mo tai lieu tren luong giao dien (log [opentime])
     QString src = filePath;
     QVector<int> orig;
     TileCacheFile::setRotationSalt(filePath, 0);
@@ -199,6 +200,7 @@ bool PdfDocument::open(const QString& filePath, const QString& password) {
         }
     }
     const bool ok = openFrom(src, password);
+    qDebug().noquote() << "[opentime] openFrom ms=" << tOpenStep.elapsed() << "file=" << src;
     if (ok) {
         m_filePath = filePath;   // danh tinh tai lieu van la tep that, du noi dung lay tu ban sao tam
         m_password = password.toUtf8();

@@ -1961,6 +1961,25 @@ bool MainWindow::probeCreateText(int page, double xPt, double yPt, double wPt, d
                                           "PROBE TEXT", "probe");
 }
 
+
+// T12 (DE 19/12 muc 5): probe-only. Di DUNG duong UI (textBoxRequested): queueNoteMarkup day muc AddNote
+// vao undo stack. probeCreateText cu goi createInlineNote truc tiep ⇒ KHONG co muc undo.
+bool MainWindow::probeCreateTextUndoable(int page, double xPt, double yPt, double wPt, double hPt, const QString& text) {
+    auto* tb = currentTab();
+    if (!tb || !tb->annotMgr || !tb->annotLayer) return false;
+    const QRectF rectPdf(xPt, yPt, wPt, hPt);
+    MarkupUndoEntry ue; ue.kind = MarkupUndoEntry::AddNote; ue.page = page;
+    ue.noteRect = rectPdf; ue.noteText = text; ue.noteAuthor = QStringLiteral("probe");
+    ue.noteColor = m_annotStyle.strokeColor; ue.noteFontSize = m_annotStyle.fontSize;
+    ue.noteWithBackground = false; ue.noteIsPopup = false;
+    const QColor textColor = m_annotStyle.strokeColor;
+    const float fontSize = m_annotStyle.fontSize;
+    queueNoteMarkup(tb, page, [tb, page, rectPdf, text, textColor, fontSize] {
+        return tb->annotMgr->tryCreateInlineNote(page, rectPdf, text, QStringLiteral("probe"),
+                                                  false, textColor, fontSize);
+    }, ue, true);
+    return true;
+}
 void MainWindow::probeScrollToPage(int p) {
     if (m_continuousView) m_continuousView->scrollToPage(p, "probeScrollToPage");
 }
@@ -4401,7 +4420,10 @@ void MainWindow::saveFile(DocTab* t) {
         return;
     }
     // T1 (DE 18/12): noi dung Edit da ghi ra tep nhung t->doc chua nap lai ⇒ ghi chu thich tu doc nay se de noi dung.
-    if (tr::edit::decideAnnotSave(t->contentWrittenStale) == tr::edit::AnnotSaveRoute::RefuseStale) {
+    // DE 19/12: nhanh chu thich cua saveFile di qua planSaveFlow (cung ham da co test saveFlowKeepsAnnotDirty).
+    // Luc toi day: handler Edit da tra false ⇒ chi con chu thich dirty ⇒ planSaveFlow(true,false,stale) la
+    // AnnotRefusedStale hoac AnnotWrite. Khong doi hanh vi so voi decideAnnotSave.
+    if (tr::edit::planSaveFlow(true, false, t->contentWrittenStale) == tr::edit::SaveFlowStep::AnnotRefusedStale) {
         // T1: KHÔNG bảo người dùng mở lại tệp — nạp lại tab làm MẤT chú thích chưa lưu (YEU_CAU_T1.md).
         showToast(QStringLiteral("Nội dung Edit đã lưu; chú thích chưa lưu để tránh ghi đè nội dung. Đừng đóng hoặc mở lại tệp lúc này: chú thích chưa lưu sẽ mất."), 5000);
         return;
@@ -4412,6 +4434,10 @@ void MainWindow::saveFile(DocTab* t) {
     // cạnh tệp gốc; mọi bước còn lại (ghi tmp, thay tệp, mở lại, xoá bản nháp) dùng
     // CHUNG đường cũ nên không có đường ghi thứ hai. Tắt ⇒ đi tiếp y nguyên.
     QString original = t->originalPath;
+    if (t->bgSaveBusy) {   // T3: luu ghi nen truoc chua xong ⇒ khong chong lan (tep tam dung chung)
+        showToast(QStringLiteral("Save already in progress…"), 1500);
+        return;
+    }
     if (!m_pendingCopyDest.isEmpty()) {
         // Lần lưu trước CHƯA xong (đường lưu của 2.5.0 chia nhiều nhịp). Không
         // được tính lại đích giữa chừng — sẽ ghi đè đúng bản sao vừa tạo.
@@ -4439,18 +4465,46 @@ void MainWindow::saveFile(DocTab* t) {
 
     // 2. Flush the in-memory document (page edits + annotations) to a temp file
     //    (the document is still open, so FPDF_SaveAsCopy can read it).
-    auto saveFailed = [this, t, tmp]() {
-        // P1b (0921): bao RO ly do — nhat la khi /AP FreeText ngoai khong va duoc.
-        // tmp la ban nhap, KHONG duoc thay the tep goc ⇒ don no di.
-        QFile::remove(tmp);
-        QMessageBox::warning(this, "Save",
-            "Couldn't save — your original file has not been changed.\n\n" + t->annotMgr->userError());
-        onSaveAsFile();
-    };
+    auto saveFailed = [this, t, tmp]() { saveFileFail(t, tmp); };
     if (t->annotMgr) {
         t->annotMgr->setDocument(t->doc->raw(), tmp);
         if (m_saveSync) {
             if (!t->annotMgr->saveDocument()) { saveFailed(); return; }
+        } else if (qEnvironmentVariableIntValue("TR_SAVE_WRITE_BG") > 0) {
+            // T3 (DE 19/12, co flag TR_SAVE_WRITE_BG=1, mac dinh TAT): ghi chu thich tren luong nen, cong chan input
+            // cai TRUOC khi ghi. Khi ghi xong, tiep tuc dung nhu duong dong bo (saveFileAfterWrite).
+            struct BgWriteGate : QObject {
+                bool eventFilter(QObject*, QEvent* e) override {
+                    switch (e->type()) {
+                    case QEvent::KeyPress: case QEvent::KeyRelease: case QEvent::ShortcutOverride: case QEvent::Shortcut:
+                    case QEvent::MouseButtonPress: case QEvent::MouseButtonRelease: case QEvent::MouseButtonDblClick:
+                    case QEvent::Wheel: case QEvent::ContextMenu: case QEvent::Close:
+                    case QEvent::TabletPress: case QEvent::TouchBegin: case QEvent::TouchUpdate: case QEvent::TouchEnd:
+                        return true;
+                    default: return false;
+                    }
+                }
+            };
+            auto* bgGate = new BgWriteGate;
+            qApp->installEventFilter(bgGate);
+            auto* ww = new QFutureWatcher<bool>(this);
+            AnnotationManager* wmgr = t->annotMgr.get();
+            connect(ww, &QFutureWatcher<bool>::finished, this,
+                    [this, ww, bgGate, t, original, prevFile, tmp, dirtyPages]() {
+                const bool ok = ww->result();
+                // T3: bgSaveBusy GIU den het chuoi vá (patch); xoa o watcher vá, hoac som hon neu khong co vá.
+                ww->deleteLater();
+                qApp->removeEventFilter(bgGate); delete bgGate;
+                if (!m_openDocs.contains(t)) { t->bgSaveBusy = false; return; }   // tab da dong: khong con chuoi vá
+                if (!ok) { t->bgSaveBusy = false; saveFileFail(t, tmp); return; }   // ghi nen loi: nha co
+                saveFileAfterWrite(t, original, prevFile, tmp, dirtyPages);
+            });
+            t->bgSaveBusy = true;   // T3: danh dau dang ghi nen (luu moi se doi)
+            // T3 (DE 19/12): dang ky viec luu nen voi tai lieu TRUOC khi xep hang (moi trdoc::Task), de PdfDocument::close
+            // cho luu xong roi moi FPDF_CloseDocument. Khong co dang ky nay: dong tab giua chung ⇒ sap (xem KET 19/12).
+            trdoc::Task saveTask(t->doc->raw(), "saveFile/bgWrite");
+            ww->setFuture(QtConcurrent::run([wmgr, saveTask = std::move(saveTask)]() { return wmgr->saveDocumentWrite(); }));
+            return;   // phan con lai o completion
         } else if (!t->annotMgr->saveDocumentWrite()) { saveFailed(); return; }
     }
 
@@ -4459,39 +4513,7 @@ void MainWindow::saveFile(DocTab* t) {
     // ghi: thao tac chen vao se mat khi mo lai). Probe dong bo (m_saveSync) chay lien nhu cu.
     // v139: va /AP bang QPDF (~180 ms voi FreeText cua ta) cung tach thanh nhip rieng sau khi ghi tmp.
     if (m_saveSync) { finishSave(t, original, prevFile, tmp, dirtyPages); return; }
-    struct Gate : QObject {
-        bool eventFilter(QObject*, QEvent* e) override {
-            switch (e->type()) {
-            case QEvent::KeyPress: case QEvent::KeyRelease: case QEvent::ShortcutOverride: case QEvent::Shortcut:
-            case QEvent::MouseButtonPress: case QEvent::MouseButtonRelease: case QEvent::MouseButtonDblClick:
-            case QEvent::Wheel: case QEvent::ContextMenu: case QEvent::Close:
-            case QEvent::TabletPress: case QEvent::TouchBegin: case QEvent::TouchUpdate: case QEvent::TouchEnd:
-                return true;
-            default: return false;
-            }
-        }
-    };
-    auto* gate = new Gate;
-    qApp->installEventFilter(gate);
-    QTimer::singleShot(0, this, [=]() {
-        if (!m_openDocs.contains(t)) { qApp->removeEventFilter(gate); delete gate; return; }
-        if (!t->annotMgr) { saveStage(t, original, prevFile, tmp, dirtyPages, gate, 0, 0); return; }
-        // UX_THAT 6.3: va /AP bang QPDF (mo+va+ghi+thay tep ~205-215 ms voi 1 FreeText cua ta) chay o luong nen —
-        // chi doc/ghi tep tmp bang QPDF, khong cham PDFium/Qt; cong chan input van giu, UI chi ve lai.
-        auto* w = new QFutureWatcher<bool>(this);
-        AnnotationManager* mgr = t->annotMgr.get();
-        connect(w, &QFutureWatcher<bool>::finished, this, [=]() {
-            const bool ok = w->result();
-            w->deleteLater();
-            if (!ok) {
-                qApp->removeEventFilter(gate); delete gate;
-                if (m_openDocs.contains(t)) saveFailed();
-                return;
-            }
-            saveStage(t, original, prevFile, tmp, dirtyPages, gate, 0, 0);   // tu kiem tra m_openDocs
-        });
-        w->setFuture(QtConcurrent::run([mgr]() { return mgr->saveDocumentPatch(); }));
-    });
+    saveFileAfterWrite(t, original, prevFile, tmp, dirtyPages);   // T3 buoc tach 2: phan sau ghi (noi dung cu, khong doi)
 }
 
 // 1029 (checklist 6.1): TimedPdfiumLock o day tung cho 1-11 ms tren luong GUI khi luong nen dang giu khoa
@@ -4562,6 +4584,55 @@ void MainWindow::finishSave(DocTab* t, const QString& original, const QString& p
     cancelForeignAnnotTasks(t);
     stopThumbPool(t);
     saveCommit(t, original, prevFile, tmp, dirtyPages);
+}
+
+// T3 (DE 19/12, buoc tach saveFile 2): phan sau ghi tmp (cong chan input + ghi /AP) - noi dung cu cua saveFile, khong doi hanh vi.
+void MainWindow::saveFileAfterWrite(DocTab* t, const QString& original, const QString& prevFile, const QString& tmp, const QSet<int>& dirtyPages) {
+struct Gate : QObject {
+    bool eventFilter(QObject*, QEvent* e) override {
+        switch (e->type()) {
+        case QEvent::KeyPress: case QEvent::KeyRelease: case QEvent::ShortcutOverride: case QEvent::Shortcut:
+        case QEvent::MouseButtonPress: case QEvent::MouseButtonRelease: case QEvent::MouseButtonDblClick:
+        case QEvent::Wheel: case QEvent::ContextMenu: case QEvent::Close:
+        case QEvent::TabletPress: case QEvent::TouchBegin: case QEvent::TouchUpdate: case QEvent::TouchEnd:
+            return true;
+        default: return false;
+        }
+    }
+};
+auto* gate = new Gate;
+qApp->installEventFilter(gate);
+QTimer::singleShot(0, this, [=]() {
+    if (!m_openDocs.contains(t)) { qApp->removeEventFilter(gate); delete gate; return; }
+    if (!t->annotMgr) { saveStage(t, original, prevFile, tmp, dirtyPages, gate, 0, 0); return; }
+    // UX_THAT 6.3: va /AP bang QPDF (mo+va+ghi+thay tep ~205-215 ms voi 1 FreeText cua ta) chay o luong nen —
+    // chi doc/ghi tep tmp bang QPDF, khong cham PDFium/Qt; cong chan input van giu, UI chi ve lai.
+    auto* w = new QFutureWatcher<bool>(this);
+    AnnotationManager* mgr = t->annotMgr.get();
+    connect(w, &QFutureWatcher<bool>::finished, this, [=]() {
+        if (t) t->bgSaveBusy = false;   // T3: het chuoi luu nen (vá xong, thanh cong hoac loi)
+        const bool ok = w->result();
+        w->deleteLater();
+        if (!ok) {
+            qApp->removeEventFilter(gate); delete gate;
+            if (m_openDocs.contains(t)) saveFileFail(t, tmp);
+            return;
+        }
+        saveStage(t, original, prevFile, tmp, dirtyPages, gate, 0, 0);   // tu kiem tra m_openDocs
+    });
+    w->setFuture(QtConcurrent::run([mgr]() { return mgr->saveDocumentPatch(); }));
+});
+}
+
+// T3 (DE 19/12, buoc tach saveFile): noi dung cu cua lambda saveFailed, khong doi hanh vi.
+void MainWindow::saveFileFail(DocTab* t, const QString& tmp) {
+    // P1b (0921): bao RO ly do — nhat la khi /AP FreeText ngoai khong va duoc.
+    // tmp la ban nhap, KHONG duoc thay the tep goc ⇒ don no di.
+    QFile::remove(tmp);
+    qWarning().noquote() << "[save] saveFailed userError=" << t->annotMgr->userError();   // T12 chan doan
+    QMessageBox::warning(this, "Save",
+        "Couldn't save — your original file has not been changed.\n\n" + t->annotMgr->userError());
+    onSaveAsFile();
 }
 
 void MainWindow::saveCommit(DocTab* t, const QString& original, const QString& prevFile,
@@ -4638,7 +4709,7 @@ QString MainWindow::probeSaveViaGui(QString* errOut) {
     qWarning().noquote() << "[probeSave] goi onSaveFile, target=" << target
                          << " annotMgr=" << (t->annotMgr ? "co" : "khong")
                          << " pagesNeedGenerate=" << t->pagesNeedGenerate.size();
-    m_saveSync = true;
+    m_saveSync = qEnvironmentVariableIntValue("TR_PROBE_ASYNC_SAVE") <= 0;   // TR_PROBE_ASYNC_SAVE=1 ⇒ luu duong that (khong dong bo)
     onSaveFile();
     m_saveSync = false;
     qWarning().noquote() << "[probeSave] onSaveFile xong, size="
@@ -6773,7 +6844,11 @@ void MainWindow::applyMarkupRefresh(DocTab* t, int page, bool touchedPageObjects
 void MainWindow::updateUndoActions() {
     if(auto* edit=findChild<QAction*>("contentEditEntry");edit && edit->isChecked()){
         auto* undo=findChild<QAction*>("contentEditUndo");auto* redo=findChild<QAction*>("contentEditRedo");
-        if(m_undoAct)m_undoAct->setEnabled(undo && undo->isEnabled());
+        // T12 (DE 19/12): nut Undo cung bat khi con muc CHU THICH de hoan tac (doUndo chon ngan theo thoi gian).
+        // Truoc day chi phu thuoc hoan tac noi dung ⇒ chu thich cuoi cung khong go duoc bang nut khi Edit BAT.
+        auto* tUndo = currentTab();
+        const bool markupUndo = tUndo && !tUndo->undoStack.isEmpty();
+        if(m_undoAct)m_undoAct->setEnabled((undo && undo->isEnabled()) || markupUndo);
         if(m_redoAct)m_redoAct->setEnabled(redo && redo->isEnabled());
         return;
     }
@@ -8471,6 +8546,7 @@ void MainWindow::loadTabFileNow(DocTab* t, const QString& path, bool structureCh
     auto o8p = [&](const char* n){ if (o8tr) std::fprintf(stderr, "[o8] %s %lld ms\n", n, (long long)o8t.restart()); };
     const int oldPageCount = (t->doc && t->doc->isOpen()) ? t->doc->pageCount() : 0;
     t->contentWrittenStale = false;   // T1: tep vua nap la nguon su that moi cho t->doc
+    t->annotPendingAfterSave = false; // T1b: cờ "chờ ghi chú thích sau saved" thuộc tài liệu CŨ
     // 0927 LƯỢT 8: đường "LƯU RỒI NẠP LẠI" dùng CHUNG `shutdownTab()` — trước đây nó
     // tự chế thứ tự riêng và SAI theo đúng kiểu đã gặp: `t->doc->close()` (PageCache
     // forgetDocument + FPDF_CloseDocument + UnmapViewOfFile) chạy TRƯỚC

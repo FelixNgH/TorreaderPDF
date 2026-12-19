@@ -182,6 +182,11 @@ struct DocTab {
     // T1 (DE 18/12): noi dung Edit da ghi ra originalPath nhung t->doc van la ban cu (chua nap lai) ⇒ cam ghi chu thich
     // tu doc nay (se de noi dung). Xoa khi loadTabFileNow nap lai tep.
     bool     contentWrittenStale = false;
+    // T3 (DE 19/12): luu ghi nen dang chay tren tab nay ⇒ luu moi phai doi (chong lan tep tam, xem KET).
+    bool     bgSaveBusy = false;
+    // T1b (DE 19/12 03h20, lối 2): chú thích còn dirty SAU khi nội dung Edit đã ghi xong ⇒ chờ nạp lại tệp
+    // rồi mới ghi chú thích. Bật ở bindings.saved (MainWindowEdit.cpp), tắt ở loadTabFileNow.
+    bool     annotPendingAfterSave = false;
     // T12 (DE 18/12): seq dong thoi gian cua thao tac NOI DUNG (cap boi MainWindowEdit qua bindings.historyStep).
     tr::edit::TimelineSeqs contentSeqs;
     // ── TR-AG1 #4 "Không bao giờ ghi đè bản gốc" (SPEC_AGENTIC 2026-11-08 §3) ──
@@ -371,6 +376,8 @@ public:
     // Bai do TAO ANNOT (2026-09-01): di DUNG duong ma nguoi dung di khi bam nut Note/Text.
     bool probeCreateNote(int page, double xPt, double yPt);
     bool probeCreateText(int page, double xPt, double yPt, double wPt, double hPt);
+    // T12 (DE 19/12 muc 5): cung duong UI textBoxRequested (queueNoteMarkup ⇒ day muc AddNote vao undo).
+    bool probeCreateTextUndoable(int page, double xPt, double yPt, double wPt, double hPt, const QString& text);
     // 🔴 Chup DUNG khung nhin dang hoat dong. `QWidget::grab()` KHONG lay duoc noi dung ve
     // bang GPU (QOpenGLWidget) — do duoc: so pixel giong het nhau qua moi luot, ke ca khi
     // app that su co doi. Phai dung grabFramebuffer() cua chinh widget GL.
@@ -388,6 +395,7 @@ public:
     QString probeExtToolTips();                       // tooltip 3 nút (bằng chứng tiếng Anh)
     QString probeAnnotState();                        // đếm + nội dung annot trang hiện tại
     QString probeUndoRedoCounts(int nUndo, int nRedo); // Undo/Redo bằng đúng doUndo/doRedo
+    QAction* probeUndoAction() const { return m_undoAct; }   // T12 probe: nut hoan tac tren thanh cong cu
     QString probeSavePagePng(int page1, const QString& pngPath);  // vẽ trang qua render_page của app
     QString probeAddMarkup(int page, const QString& kind, const QRectF& rect, const QColor& color);
     int  probePageCount() const { return currentTab() ? currentTab()->doc->pageCount() : 0; }
@@ -783,6 +791,10 @@ private:
     void saveStage(DocTab* t, const QString& original, const QString& prevFile, const QString& tmp,
                    const QSet<int>& dirtyPages, QObject* gate, int stage, int waitedMs);
     void saveCommit(DocTab* t, const QString& original, const QString& prevFile, const QString& tmp, const QSet<int>& dirtyPages);
+    // T3 (DE 19/12, buoc tach saveFile): thong bao loi luu va don tep nhap (noi dung cu cua saveFile, khong doi).
+    void saveFileFail(DocTab* t, const QString& tmp);
+    // T3 (DE 19/12, buoc tach saveFile 2): phan sau ghi tmp (cong chan input + ghi /AP), khong doi hanh vi.
+    void saveFileAfterWrite(DocTab* t, const QString& original, const QString& prevFile, const QString& tmp, const QSet<int>& dirtyPages);
     bool m_saveSync = false;   // probe dong bo: khong tach nhip
     QList<DocTab*>   m_openDocs;
     // 🔴 0928 LƯỢT 16 — băng thumbnail khi `delete t` của tab đang đóng còn chạy

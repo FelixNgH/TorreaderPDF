@@ -1795,6 +1795,22 @@ bool SelectionUi::runAutomationWorkflow(const QJsonArray& steps,int timeoutMs,QJ
                 return fail(QStringLiteral("Deleting the selection did not remove its objects from the page index"));
             continue;
         }
+        // T4 (DE 19/12): duong Properties THAT tu workflow (truoc day khong co duong UI nao tao Properties).
+        if(op==QStringLiteral("setStroke")){
+            if(d->selection.ids().isEmpty())return fail(QStringLiteral("setStroke requires at least one selected object"));
+            const double width=step.value(QStringLiteral("strokeWidth")).toDouble(-1.0);
+            if(!(width>0 && width<=100))return fail(QStringLiteral("setStroke strokeWidth must be >0 and <=100"));
+            VectorEditRequest request;request.kind=VectorEditRequest::Kind::Properties;
+            request.properties.strokeWidth=float(width);
+            request.ids=d->selection.ids().values();
+            if(!d->queueEdit(request))return fail(QStringLiteral("Could not queue stroke change"));
+            if(!waitFor([&]{return !d->busy();},QStringLiteral("stroke change")))return false;
+            const QString operationError=d->host.property("contentEditError").toString();
+            if(!operationError.isEmpty())return fail(operationError);
+            if(!record(step,d->dirtyDocuments.contains(d->state.documentId),QStringLiteral("strokeWidth=%1").arg(width)))
+                return fail(QStringLiteral("Could not record setStroke"));
+            continue;
+        }
         if(op==QStringLiteral("undo") || op==QStringLiteral("redo")){
             auto* action=d->host.findChild<QAction*>(op==QStringLiteral("undo")?"contentEditUndo":"contentEditRedo");
             if(!action || !action->isEnabled())return fail(QStringLiteral("Unavailable Edit history action: ")+op);
@@ -2150,6 +2166,9 @@ bool SelectionUi::eventFilter(QObject* watched,QEvent* event) {
         const bool cut=key->matches(QKeySequence::Cut),copy=key->matches(QKeySequence::Copy),paste=key->matches(QKeySequence::Paste),undo=!redo && key->matches(QKeySequence::Undo),save=key->matches(QKeySequence::Save),saveAs=key->matches(QKeySequence::SaveAs);
         const bool remove=(key->key()==Qt::Key_Delete || key->key()==Qt::Key_Backspace) && !d->selection.ids().isEmpty();
         const bool nudge=!d->selection.ids().isEmpty() && (key->key()==Qt::Key_Left || key->key()==Qt::Key_Right || key->key()==Qt::Key_Up || key->key()==Qt::Key_Down);
+        // T12 (DE 19/12 muc 5): Ctrl+Z ma muc moi nhat la CHU THICH => khong nuot, de shortcut goi doUndo.
+        if(undo && d->bindings.edit && d->bindings.undoGoesToMarkup && d->bindings.current
+           && d->bindings.undoGoesToMarkup(d->bindings.current(-1)))return false;
         if(!selectAll && !escape && (!d->bindings.edit || (!cut && !copy && !paste && !undo && !redo && !save && !saveAs && !remove && !nudge))) return false;
         event->accept();
         if(type==QEvent::KeyPress) {

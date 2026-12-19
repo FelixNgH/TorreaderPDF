@@ -67,6 +67,8 @@ struct SelectionUiBindings {
     std::function<void(const SelectionViewState&,const QString&)> saved;
     // T12 (DE 18/12): buoc lich su noi dung hoan tat. step: 0 = thao tac moi, 1 = undo, 2 = redo, 3 = discard.
     std::function<void(const SelectionViewState&,int step)> historyStep;
+    // T12 (DE 19/12 muc 5): true => Ctrl+Z (Edit BAT) phai roi xuong hoan tac CHU THICH (MainWindow::doUndo), khong nuot.
+    std::function<bool(const SelectionViewState&)> undoGoesToMarkup;
     QByteArray textFallbackFont;
     // The Qt-only host supplies the same theme-aware icons as its main toolbar.
     std::function<QIcon(const QString&)> toolbarIcon;

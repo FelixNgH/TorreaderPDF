@@ -102,6 +102,9 @@ struct AnnotSnapshot {
     QString uid;
     QString tool;   // /TRTOOL (Cloud/Arrow/Line... la INK + nhan rieng) — undo giu nhan
     QVector<QVector<QPointF>> ink;
+    // T1b (DE 19/12): QuadPoints (Highlight/Underline/...) — 4 diem moi quad, theo thu tu x1y1..x4y4.
+    // Thieu truong nay thi chup/nap lai Highlight bien thanh hinh chu nhat (mat hinh dung cua chu).
+    QVector<QPointF> quadPoints;
     // Insert Image (SPEC_INSERT_IMAGE_2026-08-30): hic anh goc cua Stamp annot
     // (pixel giu kenh alpha) de snapshot/addSnapshot hoan tac dugoc.
     QImage  stamp;
@@ -216,6 +219,9 @@ public:
     // vao BAT KY annot nao roi tu saveDocument(). Khong con trong API.
 
     bool removeAnnot(int pageIndex, int index);
+    // T12 (DE 19/12): gỡ chú thích CỦA TA (FreeText /TRID) ⇒ bỏ /AP của nó khỏi bộ nhớ vá và trang khỏi m_apOwnPending,
+    // nếu không lúc save patchOwnNoteAp báo "Couldn't write a comment" (patched==0) và Ctrl+S thất bại.
+    void forgetOwnNoteAp(int pageIndex, const QString& trid);
     int removeNotePageObjects(int pageIndex, unsigned int noteId);
     bool setAnnotStyle(int pageIndex, int index, QColor color, float width, bool fill, int fillAlpha = 255);
     bool rebuildTextNote(int pageIndex, int index, QColor newColor, float newFontSize);
@@ -350,6 +356,12 @@ public:
     bool restoreAnnotFromBackup(int pageIndex, int insertAt, const QString& backupPath);
     // Xoá sidecar sau khi dùng xong.
     void discardAnnotBackup(const QString& backupPath);
+
+    // T1b (DE 19/12, lối 2 bước 2): thay /Annots của MỌI trang trong `target` bằng /Annots của `source`
+    // (QPDF, deep-copy giữ stream; ghi tmp rồi thay tệp nguyên tử). Dùng sau khi nội dung Edit đã ghi:
+    // `source` là bản flush chú thích của tài liệu cũ; `target` là tệp nội dung mới. Số trang phải bằng nhau.
+    // Chỉ đụng /Annots; nội dung trang của `target` giữ nguyên. Trả false + err nếu lỗi (tệp giữ nguyên).
+    static bool replaceAllAnnots(const QString& target, const QString& source, QString* err = nullptr);
 
     // ⚠️ 0927 LƯỢT 6: KHÔNG còn cần bật để sửa FreeText ngoài từ GUI (đã mở
     // khoá chính thức ở guardWrite/retextNote). Giữ lại setter + cờ để

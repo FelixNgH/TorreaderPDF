@@ -11,14 +11,14 @@
 #include <QWaitCondition>
 #include "PdfCoords.h"
 #include "PageCache.h"
+#include "HeavyWorkerFlag.h"
 
 // DE 18/12 (ưu tiên 1): mặc định TẮT — bật mặc định làm thumbnail trống cho trang nặng chưa xem (T15.1).
 // TR_HEAVY_WORKER=1 (khác 0) để bật thử nghiệm.
 bool PdfRenderer::heavyWorkerEnabled()
 {
     static const bool on = [] {
-        const QByteArray v = qgetenv("TR_HEAVY_WORKER");
-        return !v.isEmpty() && v.toInt() != 0;
+        return tr::core::heavyWorkerFromEnvValue(qgetenv("TR_HEAVY_WORKER"));
     }();
     return on;
 }

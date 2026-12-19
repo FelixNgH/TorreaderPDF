@@ -200,10 +200,11 @@ inline bool beginClose(FPDF_DOCUMENT doc, int ms, const char* where) {
     if (!doc) return true;
     const int n = inflight(doc);
     if (n <= 0) { qDebug().noquote() << "[dongdoc] cho vec=0 ms=0 tai=" << where; return true; }
+    const QString kindsBefore = liveKinds(doc);   // T3: ten viec nen dang cho (de biet ai lam UI cho)
     cancelAll(doc);
     int left = n; qint64 waited = 0;
     const bool ok = waitIdle(doc, ms, &left, &waited);
-    qDebug().noquote() << "[dongdoc] cho vec=" << n << " ms=" << waited << " tai=" << where;
+    qDebug().noquote() << "[dongdoc] cho vec=" << n << " ms=" << waited << " tai=" << where << " kinds=[" << kindsBefore << "]";
     if (!ok)
         qCritical().noquote() << "[dongdoc] QUA TRAN " << ms << "ms — con " << left
                               << " viec nen [" << liveKinds(doc) << "], KHONG DONG doc tai="
