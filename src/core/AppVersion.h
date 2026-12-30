@@ -8,9 +8,7 @@
 #pragma once
 
 #ifndef TR_DISPLAY_VERSION
-#  if defined(TR_EDIT_BETA) && TR_EDIT_BETA
-#    define TR_DISPLAY_VERSION FELIXPDF_VERSION "-edit-beta"
-#  elif defined(TR_BETA_NO_AI)
+#  if defined(TR_BETA_NO_AI)
 #    ifndef TR_BETA_LABEL
 #      define TR_BETA_LABEL " beta1"
 #    endif
@@ -19,3 +17,12 @@
 #    define TR_DISPLAY_VERSION FELIXPDF_VERSION
 #  endif
 #endif
+
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QFileInfo>
+
+// Gio dung cua tep exe, hien canh so phien ban o ban beta de phan biet cac goi cung so.
+inline QString trBuildStamp() {
+    return {};
+}

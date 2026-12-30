@@ -16,6 +16,7 @@
 #include "PdfToolKit.h"
 #include "PdfiumLock.h"
 #include "PdfiumLock.h"
+#include "core/SharedPdfFile.h"   // DE 28/12 muc 3
 
 #include <QColor>
 #include <QDate>
@@ -792,8 +793,9 @@ Result run(const QString& srcPath, const QString& opId, const QVariantMap& param
         {
             QMutexLocker lk(&s_pdfiumMutex);
     TR_HOLDER_TAG();
-            FPDF_DOCUMENT doc = FPDF_LoadDocument(srcPath.toUtf8().constData(),
-                                                  pwd.isEmpty() ? nullptr : pwd.constData());
+            // DE 28/12 muc 3: tep giu bang FILE_SHARE_DELETE de Save (rename) khong bi win32=32.
+            tr::core::SharedPdfFile sharedFile;   // song den sau FPDF_CloseDocument
+            FPDF_DOCUMENT doc = sharedFile.load(srcPath, pwd.isEmpty() ? nullptr : pwd.constData());
             if (!doc) { r.message = QStringLiteral("Cannot open the PDF in the renderer."); return r; }
             for (int i = 0; i < n; ++i) {
                 FPDF_PAGE pg = FPDF_LoadPage(doc, i);

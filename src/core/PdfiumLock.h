@@ -6,16 +6,46 @@
 #include <QDebug>
 #include <QAtomicInteger>
 #include <atomic>
+#include <climits>
 #include <optional>
 #include <chrono>
 #include <deque>
 #include <thread>
 #include <QDateTime>
 #include <QMap>
+#include <QSet>
 #include <QMutexLocker>
 #include <QString>
 
 extern QMutex s_pdfiumMutex;
+
+// DE 22/12 (muc 1b, DAO UU TIEN KHOA): luong nen bi ha uu tien (LowPriority, tien trinh Idle)
+// co the KHONG duoc CPU de nha s_pdfiumMutex trong khi luong UI dang cho khoa. Nang luong goi
+// len NormalPriority TRONG LUC GIU khoa, tra lai muc cu khi nha. Luong UI bo qua (khong doi gi).
+class PdfiumHoldBoost {
+    QThread*           m_th = nullptr;
+    QThread::Priority  m_prev = QThread::InheritPriority;
+public:
+    PdfiumHoldBoost() = default;
+    void raise() {
+        if (m_th) return;
+        QThread* th = QThread::currentThread();
+        if (!th || th == QCoreApplication::instance()->thread()) return;
+        const auto p = th->priority();
+        if (p != QThread::IdlePriority && p != QThread::LowestPriority && p != QThread::LowPriority) return;
+        m_prev = p;
+        th->setPriority(QThread::NormalPriority);
+        m_th = th;
+    }
+    void restore() {
+        if (!m_th) return;
+        m_th->setPriority(m_prev);
+        m_th = nullptr;
+    }
+    ~PdfiumHoldBoost() { restore(); }
+    PdfiumHoldBoost(const PdfiumHoldBoost&) = delete;
+    PdfiumHoldBoost& operator=(const PdfiumHoldBoost&) = delete;
+};
 
 // ══════════════════════════════════════════════════════════════════════════════
 // 🔴 0928 LƯỢT 13 — HÀNG CHỜ CÓ MỨC ƯU TIÊN, VẪN MỘT KHOÁ CHUNG.
@@ -42,6 +72,23 @@ inline std::atomic<int>& g_pdfiumUrgentCounter() {
     return n;
 }
 inline bool pdfiumUrgentPending() { return g_pdfiumUrgentCounter().load(std::memory_order_acquire) > 0; }
+
+// DE 28/12 (tre markup 8-19 s): lenh SUA (markup/undo) dang cho trong hang doi. Khac g_pdfiumUrgentCounter
+// (trang hien thi cung dung tile), so dem nay chi tang khi co lenh sua CHO KHOA. Tile ve o thay, nha khoa
+// ngay sau moi lat (xem TileRenderPdfium.cpp) de lenh sua lay duoc khoa.
+inline std::atomic<int>& g_pdfiumEditCounter() {
+    static std::atomic<int> n{0};
+    return n;
+}
+inline bool pdfiumEditPending() { return g_pdfiumEditCounter().load(std::memory_order_acquire) > 0; }
+// RAII: giu 1 lenh sua trong hang cho; giai phong khi lenh bi go khoi hang (xong hoac huy).
+class EditPendingScope {
+public:
+    EditPendingScope() { g_pdfiumEditCounter().fetch_add(1, std::memory_order_acq_rel); }
+    ~EditPendingScope() { g_pdfiumEditCounter().fetch_sub(1, std::memory_order_acq_rel); }
+    EditPendingScope(const EditPendingScope&) = delete;
+    EditPendingScope& operator=(const EditPendingScope&) = delete;
+};
 // BETA-128 step 12b (diagnostic): label of the last code path that took s_pdfiumMutex through a
 // tagged locker. Written only by the lockers below; read by the edit waiter when TR_EDIT_PHASE_AUDIT
 // is set, so a slow PrepareDrag can name the holder. Not a lock; a racy sample is acceptable for diagnosis.
@@ -66,6 +113,57 @@ inline std::atomic<bool>& g_editPendingFlag() {
     return f;
 }
 inline bool editPendingNow() { return g_editPendingFlag().load(std::memory_order_acquire); }
+// DE 28/12 muc B: moc mili-giay (steady clock) lan sua/undo gan nhat. Tai trang nang (FPDF_LoadPage 1-2 s)
+// khong ngat duoc, nen viec nen chi bat dau tai trang khi KHONG co sua trong 2 s qua.
+inline std::atomic<qint64>& g_editLastMs() { static std::atomic<qint64> v{0}; return v; }
+inline void markEditActivity() {
+    g_editLastMs().store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch()).count(),
+                         std::memory_order_release);
+}
+inline bool editRecentNow(qint64 windowMs = 2000) {
+    const qint64 now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now().time_since_epoch()).count();
+    return now - g_editLastMs().load(std::memory_order_acquire) < windowMs;
+}
+// DE 29/12 20h17 (muc 1): mot cho dung chung cho moi luong nen. "Che do sua dang bat" (ContinuousView dat
+// theo property contentEditActive) va khoang trang dang nhin (TileView dat moi lan tinh o can ve).
+// Luong nen nap trang CHUA co trong PageCache chi duoc chay khi KHONG (sua dang bat VA trang ngoai khung nhin).
+inline std::atomic<bool>& g_editModeOnFlag() { static std::atomic<bool> f{false}; return f; }
+inline void setEditModeOn(bool on) { g_editModeOnFlag().store(on, std::memory_order_release); }
+// DE 30/12 muc 1: che do sua dang bat (ContinuousView). Thay cua so 2 s cho nap nen NGOAI khung nhin.
+inline bool editModeOnNow() { return g_editModeOnFlag().load(std::memory_order_acquire); }
+
+// DE 30/12 muc 1: khung nhin = TAP trang dang thay (khong phai khoang min..max: trang nam giua hai trang
+// dang thay bi coi la trong khung).
+inline QMutex& fgPagesMutex() { static QMutex m; return m; }
+inline QSet<int>& fgPagesSet() { static QSet<int> s; return s; }
+inline void setForegroundPages(const QSet<int>& pages) {
+    QMutexLocker l(&fgPagesMutex());
+    fgPagesSet() = pages;
+}
+inline bool pageInForeground(int page) {
+    QMutexLocker l(&fgPagesMutex());
+    return fgPagesSet().contains(page);
+}
+// Trang nen nap duoc CHI KHI khong co sua dang dien ra (sua dang bat ma trang nam ngoai khung nhin ⇒ chan).
+inline bool backgroundLoadBlocked(int page) {
+    const bool editing = g_editModeOnFlag().load(std::memory_order_acquire) || pdfiumEditPending();
+    return editing && !pageInForeground(page);
+}
+
+// DE 29/12 muc 2: moc chuot/phim cuoi. Anh thu nho / o ngoai vung nhin chi bat dau khi KHONG co chuot/phim trong 2 s.
+inline std::atomic<qint64>& g_inputLastMs() { static std::atomic<qint64> v{0}; return v; }
+inline void markInputActivity() {
+    g_inputLastMs().store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch()).count(),
+                          std::memory_order_release);
+}
+inline bool inputRecentNow(qint64 windowMs = 2000) {
+    const qint64 now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now().time_since_epoch()).count();
+    return now - g_inputLastMs().load(std::memory_order_acquire) < windowMs;
+}
 
 // [zoomms] Co "dang zoom Continuous chua net xong": ContinuousView dat khi nac Ctrl+cuon vao hang
 // (wheelEvent), xoa khi vung nhin da net (paintEvent). Thumbnail doc co nay de NHUONG khoa,
@@ -80,6 +178,8 @@ inline bool contZoomPendingNow() { return g_contZoomPendingFlag().load(std::memo
 inline std::atomic<qint64>& g_zoomLockWaitMs() { static std::atomic<qint64> v{0}; return v; }
 inline std::atomic<qint64>& g_zoomLockHoldMs() { static std::atomic<qint64> v{0}; return v; }
 inline std::atomic<int>&    g_zoomLockCount()  { static std::atomic<int> v{0}; return v; }
+// DE 22/12 muc 2: so lan LUONG GIAO DIEN cho khoa PDFium > 100 ms (tieu chi: phai = 0). Chi do, khong doi hanh vi.
+inline std::atomic<int>& g_uiLockOver100() { static std::atomic<int> v{0}; return v; }
 
 // 🔴 0928 LƯỢT 18 (VIỆC 2): trang ma view chinh DANG CHO ANH (primary, chua co anh).
 // Do log r17: thumbnail cung trang giu khoa 1335 ms (FPDF_LoadPage) trong luc render
@@ -99,6 +199,20 @@ inline std::atomic<int>& g_pdfiumUrgentPage() {
 inline std::atomic<qint64>& g_pdfiumUrgentPageDeadline() {
     static std::atomic<qint64> t{0};
     return t;
+}
+
+// DE 25/12 14h18 muc 2: viec NEN (anh nho, OCR, dem object, quet chu thich...) KHONG duoc lay khoa
+// PDFium khi trang dang nhin (g_pdfiumUrgentPage >= 0) chua co hinh. Ham nay ngu cho toi khi
+// trang do co hinh (ContinuousView xoa g_pdfiumUrgentPage) hoac het tran an toan 30 s (chong
+// doi vinh vien khi trang nhin khong bao gio ra hinh). Khong con "nhuong het han 5 s".
+inline bool visibleRegionWaiting() { return g_pdfiumUrgentPage().load(std::memory_order_acquire) >= 0; }
+inline bool m2Off() { static const bool off = qEnvironmentVariableIsSet("TR_M2_OFF"); return off; }   // A/B: 1 = tat muc 2
+inline void waitVisibleRegionFirst(const char* who) {
+    (void)who;
+    if (m2Off() || !visibleRegionWaiting()) return;
+    QElapsedTimer w; w.start();
+    while (visibleRegionWaiting() && w.elapsed() < 30000)
+        QThread::msleep(20);
 }
 
 // 🔴 LƯỢT 33f (mục 2 — reviewer): cửa sổ "trang đầu chờ ảnh" chỉ chặn trang hiển thị
@@ -192,6 +306,19 @@ inline void ensureSampler() {
 }
 }
 
+// DE 25/12 14h18 (muc 1): DONG THOI GIAN. TR_TIMELINE=1 ⇒ moi moc in "[tl] +ms tag chi-tiet"
+// tinh tu tlStart() (goi luc lat trang). Khong bat thi khong ton gi (mot so so sanh).
+inline bool tlOn() { static const bool on = qEnvironmentVariableIsSet("TR_TIMELINE"); return on; }
+inline std::atomic<qint64>& tlT0() { static std::atomic<qint64> t{0}; return t; }
+inline void tlStart() { if (tlOn()) tlT0().store(QDateTime::currentMSecsSinceEpoch()); }
+inline void tlMark(const char* tag, const QString& detail = QString()) {
+    if (!tlOn()) return;
+    const bool isMain = QThread::currentThread() == QCoreApplication::instance()->thread();
+    qInfo().noquote() << QStringLiteral("[tl] +%1 %2 %3 th=%4")
+        .arg(QDateTime::currentMSecsSinceEpoch() - tlT0().load()).arg(QLatin1String(tag))
+        .arg(detail).arg(isMain ? QStringLiteral("main") : QStringLiteral("bg"));
+}
+
 // Do CA hai phia cua khoa pdfium: thoi gian CHO lay khoa va thoi gian GIU khoa.
 // Nguong 300 ms cho [lockwait]. Danh dau ro luot nao chay tren LUONG CHINH (main=1) vi do la
 // luot lam dung hinh giao dien.
@@ -201,6 +328,7 @@ class TimedPdfiumLock {
     int         m_page = -1;   // 0928: trang nao dang xin khoa (-1 = khong biet)
     QElapsedTimer m_hold;
     const char* m_prevTag = nullptr;   // tag of the enclosing holder, restored on release (nested locks)
+    PdfiumHoldBoost m_boost;           // DE 22/12 1b: luong nen nang uu tien trong luc giu khoa
     bool        m_locked = true;
 public:
     TimedPdfiumLock(const char* file, int line, int page = -1)
@@ -209,7 +337,7 @@ public:
         s_pdfiumMutex.lock();
         const qint64 waited = w.elapsed();
         if (contZoomPendingNow()) { g_zoomLockWaitMs().fetch_add(waited); g_zoomLockCount().fetch_add(1); }
-        m_hold.start(); m_prevTag = g_pdfiumHolderTag().exchange(m_file, std::memory_order_acq_rel);
+        m_hold.start(); m_prevTag = g_pdfiumHolderTag().exchange(m_file, std::memory_order_acq_rel); m_boost.raise();
         const bool isMain = (QThread::currentThread() == QCoreApplication::instance()->thread());
         // 🔴 TIEU CHI SO 1 CUA OWNER (31/08): KHONG BAO GIO duoc not-responding.
         // Dinh nghia do duoc: LUONG GIAO DIEN khong duoc di xin khoa pdfium — bat ky lan nao.
@@ -217,19 +345,31 @@ public:
         static const bool kGuiLockAudit = !qEnvironmentVariableIsEmpty("TORREADER_GUILOCK");
         if (isMain && kGuiLockAudit)
             qInfo().noquote() << "[guilock] cho=" << waited << "ms at" << m_file << ":" << m_line;
+        // DE 21/12 (muc 2): TR_TILE_DIAG=1 ⇒ moi lan LUONG UI cho khoa > 16 ms duoc ghi (tieu chi: khong con nao).
+        static const bool kUiWait16 = qEnvironmentVariableIsSet("TR_TILE_DIAG");
+        if (isMain && kUiWait16 && waited > 16)
+            qInfo().noquote() << "[uilock16] ms=" << waited << "at" << m_file << ":" << m_line << "page=" << m_page;
+        if (isMain && waited > 100) {
+            g_uiLockOver100().fetch_add(1);
+            qInfo().noquote() << "[uilock100] ms=" << waited << "at" << m_file << ":" << m_line << "page=" << m_page;
+        }
         if (waited > 300) {
             qInfo().noquote() << "[lockwait] ms=" << waited << "at" << m_file << ":" << m_line
                                << "main=" << (isMain ? 1 : 0) << "trang=" << m_page;
         }
+        if (tlOn() && waited >= 5)
+            tlMark("lock-acq", QStringLiteral("at %1:%2 page=%3 waited=%4").arg(QLatin1String(m_file)).arg(m_line).arg(m_page).arg(waited));
     }
     void unlock() {
         if (!m_locked) return;
         const qint64 held = m_hold.elapsed();
         if (contZoomPendingNow()) g_zoomLockHoldMs().fetch_add(held);
-        g_pdfiumHolderTag().store(m_prevTag, std::memory_order_release); s_pdfiumMutex.unlock();
+        g_pdfiumHolderTag().store(m_prevTag, std::memory_order_release); s_pdfiumMutex.unlock(); m_boost.restore();   // nha khoa TRUOC roi moi ha uu tien
         m_locked = false;
         logKhoaSlice(held, m_file, m_page);
-        if (held > 300)
+        if (tlOn() && held >= 20)
+            tlMark("lock-rel", QStringLiteral("at %1:%2 page=%3 held=%4").arg(QLatin1String(m_file)).arg(m_line).arg(m_page).arg(held));
+        if (held > 100)
             qDebug().noquote() << "[lockhold] ms=" << held << "at" << m_file << ":" << m_line;
     }
     ~TimedPdfiumLock() { unlock(); }
@@ -249,6 +389,7 @@ class TryPdfiumLock {
     bool        m_held = false;
     QElapsedTimer m_hold;
     const char* m_prevTag = nullptr;   // tag of the enclosing holder, restored on release (nested locks)
+    PdfiumHoldBoost m_boost;           // DE 22/12 1b: luong nen nang uu tien trong luc giu khoa
 public:
     TryPdfiumLock(const char* file, int line, int page = -1)
         : m_file(file), m_line(line), m_page(page) {
@@ -258,21 +399,21 @@ public:
             m_held = s_pdfiumMutex.tryLock(0);
             if (kGuiLockAudit)
                 qDebug().noquote() << "[guilock] cho= 0 ms at" << m_file << ":" << m_line;
-            if (m_held) { m_hold.start(); m_prevTag = g_pdfiumHolderTag().exchange(m_file, std::memory_order_acq_rel); }
+            if (m_held) { m_hold.start(); m_prevTag = g_pdfiumHolderTag().exchange(m_file, std::memory_order_acq_rel); m_boost.raise(); }
         } else {
             s_pdfiumMutex.lock();
             m_held = true;
-            m_hold.start(); m_prevTag = g_pdfiumHolderTag().exchange(m_file, std::memory_order_acq_rel);
+            m_hold.start(); m_prevTag = g_pdfiumHolderTag().exchange(m_file, std::memory_order_acq_rel); m_boost.raise();
         }
     }
     bool held() const { return m_held; }
     void unlock() {
         if (!m_held) return;
         const qint64 held = m_hold.elapsed();
-        g_pdfiumHolderTag().store(m_prevTag, std::memory_order_release); s_pdfiumMutex.unlock();
+        g_pdfiumHolderTag().store(m_prevTag, std::memory_order_release); s_pdfiumMutex.unlock(); m_boost.restore();   // nha khoa TRUOC roi moi ha uu tien
         m_held = false;
         logKhoaSlice(held, m_file, m_page);
-        if (held > 300)
+        if (held > 100)
             qDebug().noquote() << "[lockhold] ms=" << held << "at" << m_file << ":" << m_line;
     }
     ~TryPdfiumLock() { unlock(); }
@@ -293,6 +434,7 @@ class BoundedPdfiumLock {
     bool        m_held = false;
     QElapsedTimer m_hold;
     const char* m_prevTag = nullptr;   // tag of the enclosing holder, restored on release (nested locks)
+    PdfiumHoldBoost m_boost;           // DE 22/12 1b: luong nen nang uu tien trong luc giu khoa
 public:
     BoundedPdfiumLock(const char* file, int line, int maxRetries = 25, int page = -1)
         : m_file(file), m_line(line), m_page(page) {
@@ -308,24 +450,29 @@ public:
                                    << "ms at" << m_file << ":" << m_line;
             if (!m_held) {
                 qDebug().noquote() << "[lockwait] bounded-gui blocked at" << m_file << ":" << m_line;
+                // DE 21/12 (muc 2): do thoi gian luong UI bi chan o nhanh chan (TR_TILE_DIAG)
+                QElapsedTimer bw; bw.start();
                 s_pdfiumMutex.lock();
                 m_held = true;
+                static const bool kUiWait16b = qEnvironmentVariableIsSet("TR_TILE_DIAG");
+                if (kUiWait16b && bw.elapsed() > 16)
+                    qInfo().noquote() << "[uilock16] bounded ms=" << bw.elapsed() << "at" << m_file << ":" << m_line << "page=" << m_page;
             }
-            if (m_held) { m_hold.start(); m_prevTag = g_pdfiumHolderTag().exchange(m_file, std::memory_order_acq_rel); }
+            if (m_held) { m_hold.start(); m_prevTag = g_pdfiumHolderTag().exchange(m_file, std::memory_order_acq_rel); m_boost.raise(); }
         } else {
             s_pdfiumMutex.lock();
             m_held = true;
-            m_hold.start(); m_prevTag = g_pdfiumHolderTag().exchange(m_file, std::memory_order_acq_rel);
+            m_hold.start(); m_prevTag = g_pdfiumHolderTag().exchange(m_file, std::memory_order_acq_rel); m_boost.raise();
         }
     }
     bool held() const { return m_held; }
     void unlock() {
         if (!m_held) return;
         const qint64 held = m_hold.elapsed();
-        g_pdfiumHolderTag().store(m_prevTag, std::memory_order_release); s_pdfiumMutex.unlock();
+        g_pdfiumHolderTag().store(m_prevTag, std::memory_order_release); s_pdfiumMutex.unlock(); m_boost.restore();   // nha khoa TRUOC roi moi ha uu tien
         m_held = false;
         logKhoaSlice(held, m_file, m_page);
-        if (held > 300)
+        if (held > 100)
             qDebug().noquote() << "[lockhold] ms=" << held << "at" << m_file << ":" << m_line;
     }
     ~BoundedPdfiumLock() { unlock(); }
@@ -345,13 +492,14 @@ class TimeoutPdfiumLock {
     bool        m_held = false;
     QElapsedTimer m_hold;
     const char* m_prevTag = nullptr;   // tag of the enclosing holder, restored on release (nested locks)
+    PdfiumHoldBoost m_boost;           // DE 22/12 1b: luong nen nang uu tien trong luc giu khoa
 public:
     TimeoutPdfiumLock(const char* file, int line, int timeoutMs, int page = -1)
         : m_file(file), m_line(line), m_page(page) {
         QElapsedTimer w; w.start();
         m_held = s_pdfiumMutex.tryLock(timeoutMs);
         if (m_held) {
-            m_hold.start(); m_prevTag = g_pdfiumHolderTag().exchange(m_file, std::memory_order_acq_rel);
+            m_hold.start(); m_prevTag = g_pdfiumHolderTag().exchange(m_file, std::memory_order_acq_rel); m_boost.raise();
         } else {
             qDebug().noquote() << "[locktimeout] bo qua sau" << w.elapsed() << "ms at"
                                << m_file << ":" << m_line;
@@ -361,10 +509,10 @@ public:
     void unlock() {
         if (!m_held) return;
         const qint64 held = m_hold.elapsed();
-        g_pdfiumHolderTag().store(m_prevTag, std::memory_order_release); s_pdfiumMutex.unlock();
+        g_pdfiumHolderTag().store(m_prevTag, std::memory_order_release); s_pdfiumMutex.unlock(); m_boost.restore();   // nha khoa TRUOC roi moi ha uu tien
         m_held = false;
         logKhoaSlice(held, m_file, m_page);
-        if (held > 300)
+        if (held > 100)
             qDebug().noquote() << "[lockhold] ms=" << held << "at" << m_file << ":" << m_line;
     }
     ~TimeoutPdfiumLock() { unlock(); }

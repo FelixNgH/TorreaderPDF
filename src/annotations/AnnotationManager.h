@@ -305,6 +305,9 @@ public:
     bool scanStopped() const { return m_stopScan.load(); }
     // Low-priority: user dang thao tac (markup/scroll/zoom) → scan nhuong buoc.
     void setUserBusy(bool b) { m_userBusy.store(b); }
+    // DE 27/12 muc 7 (comment cham): trang nguoi dung vua bam ma chua nap ⇒ quet ngay trang
+    // do (khong cho userBusy, vi chinh cu bam dat userBusy). Thread-safe (atomic).
+    void prioritizePage(int page) { m_priorityPage.store(page); }
     bool isUserBusy() const { return m_userBusy.load(); }
 
     // Generate content for a single page (called just before save from deferred set).
@@ -442,6 +445,7 @@ private:
 
     std::atomic<bool> m_stopScan{false};
     std::atomic<bool> m_userBusy{false};
+    std::atomic<int>  m_priorityPage{-1};
     bool              m_heavyShutdown = false;   // L33h: shutdownHeavy đã chạy (idempotent)
     QHash<int, quint32> m_pageRev;
     mutable QMutex m_pageRevMutex;
@@ -485,6 +489,13 @@ private:
 
     FPDF_DOCUMENT m_doc     = nullptr;
     QString       m_path;
+    // DE 25/12 (B2): chi muc cac trang CO /Annots (khong rong) trong TEP, doc bang QPDF (khong khoa PDFium).
+    // Trang khong co trong chi muc va chua bi sua trong phien (pageRevision==0) ⇒ bo quet, khong mo trang.
+    QSet<int>     m_pagesWithAnnots;
+    bool          m_annotsIndexReady  = false;
+    bool          m_annotsIndexFailed = false;
+    QMutex        m_annotsIndexMx;
+    bool pageMayHaveAnnots(int page);
     QString       m_lastError;
     unsigned int  m_nextNoteId = 1;
     QString m_lastCreatedUid;

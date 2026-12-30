@@ -6,6 +6,10 @@
 #include "ui/FeedbackDialog.h"     // TR-A1
 #include "core/FeedbackService.h"  // TR-A1
 #include "core/RenderWorker.h"     // CEO 06h55: --render-worker
+#include "core/PyramidTileRender.h" // DE 20/12 1d: --tile-worker
+#include "core/PyramidTileClient.h" // DE 21/12: thong ke o khan (ZS tilewait)
+#include "core/ProcessPools.h"     // DE 22/12: pool song suot tien trinh (drain khi thoat)
+#include "core/TileCachePyramid.h" // DE 20/12 2a: thu muc cache mac dinh + tran 2 GB
 #include "core/FeedbackVideo.h"    // TR-A1
 #include "ui/BrandTheme.h"
 #include <QElapsedTimer>
@@ -22,8 +26,41 @@
 #include <QOpenGLPaintDevice>
 #include <QOpenGLFramebufferObject>
 #include <QPainter>
+#include <QMouseEvent>
 #include <QSvgRenderer>     // TR-AG5: --icon-lab thử phương án icon
 #include <QEvent>
+#include <cstdio>
+#include <cstdlib>
+#ifdef _WIN32
+#include <windows.h>
+#include <psapi.h>
+#pragma comment(lib, "psapi.lib")
+#endif
+
+// DE 23/12 03h05 muc 3: chot RAM cho --edit-delete-probe. Doc commit (PrivateUsage) va dinh WorkingSet
+// KHI TIEN TRINH CON CHAY (khong doc sau khi thoat). Vuot 6 GB ⇒ dung ngay, khong chay lai.
+static void trProbeMemSample(bool stopOver, bool log) {
+#ifdef _WIN32
+    static quint64 lastLogMs = 0;
+    static QElapsedTimer clock; if (!clock.isValid()) clock.start();
+    PROCESS_MEMORY_COUNTERS_EX c{}; c.cb = sizeof(c);
+    K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&c), sizeof(c));
+    const quint64 commitMb = c.PrivateUsage >> 20, peakMb = c.PeakWorkingSetSize >> 20;
+    const quint64 now = clock.elapsed();
+    if (log && now - lastLogMs >= 1000) {
+        lastLogMs = now;
+        std::fprintf(stdout, "MEMSAMPLE t_ms=%llu commit_mb=%llu peak_ws_mb=%llu\n", (unsigned long long)now, (unsigned long long)commitMb, (unsigned long long)peakMb);
+        std::fflush(stdout);
+    }
+    if (stopOver && commitMb > 6144) {
+        std::fprintf(stdout, "MEMGUARD commit_mb=%llu peak_ws_mb=%llu limit_mb=6144 STOP\n", (unsigned long long)commitMb, (unsigned long long)peakMb);
+        std::fflush(stdout);
+        std::_Exit(3);
+    }
+#else
+    (void)stopOver; (void)log;
+#endif
+}
 #include <QStatusBar>
 #include <QScrollBar>
 #include <QScrollArea>
@@ -58,6 +95,7 @@
 #include <limits>
 #include <memory>
 #include <vector>
+#include <climits>
 #ifndef TORREADER_NO_PDFIUM
 // DB-01: nut hop thoai (OK/Cancel/Yes/No...) khong kem icon he thong (bieu tuong mau mè lech giong app).
 class TrProxyStyle : public QProxyStyle {
@@ -82,6 +120,7 @@ public:
 #include <malloc.h>
 #endif
 #include "ui/UiAutomation.h"
+#include "ui/GlViewportCapture.h"
 #include "ui/CommandRegistry.h"
 #include <QSemaphore>
 #include <QtConcurrent/QtConcurrentRun>
@@ -144,6 +183,8 @@ public:
 #include "core/Bisect.h"
 #include "core/FastExit.h"
 #include "annotations/AnnotationManager.h"
+// DE 27/12 (muc 1): doi chieu duong QPDF voi PDFium (dinh nghia trong AnnotationManager.cpp).
+int trAnnotCompareQpdf(AnnotationManager& mgr, const QString& path, int& pagesChecked, int& fallbacks, QStringList& diffs);
 #include "annotations/AnnotationLayer.h"
 #include "annotations/AnnotationTypes.h"
 #include "core/ThumbnailRenderPool.h"
@@ -417,8 +458,12 @@ static void trCrashWrite(EXCEPTION_POINTERS* ep) {
                            static_cast<unsigned long>(code), ep->ExceptionRecord->ExceptionAddress, mod,
                            static_cast<unsigned long long>(reinterpret_cast<ULONG_PTR>(ep->ExceptionRecord->ExceptionAddress)
                                                            - reinterpret_cast<ULONG_PTR>(m)), g_crashDump);
-    if (n > 0 && n < static_cast<int>(sizeof line))
+    if (n > 0 && n < static_cast<int>(sizeof line)) {
         trCrashAppend(g_logPathW, line, static_cast<DWORD>(n));
+        // DE 21/12 (YEU_CRASH_ZOOM): dong module ra stderr de probe/chay dong lenh doc duoc ngay (khong chi tep log).
+        fputs(line, stderr);
+        fflush(stderr);
+    }
     trCrashProgress(ep, "worker-complete");
 }
 static DWORD WINAPI trCrashWorker(LPVOID p) { trCrashWrite(static_cast<EXCEPTION_POINTERS*>(p)); return 0; }
@@ -465,13 +510,7 @@ static void trTerminateHandler() {
 static void installTextLog() {
     QString path = QString::fromLocal8Bit(qgetenv("TORREADER_LOG"));
     if (path.isEmpty()) {
-#if defined(TR_EDIT_BETA) && TR_EDIT_BETA
-        const auto directory = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
-        QDir().mkpath(directory);
-        path = QDir(directory).filePath(QStringLiteral("torreader-edit-beta.log"));
-#else
         path = QDir::tempPath() + QLatin1String("/torreader.log");
-#endif
     }
     const QFileInfo fi(path);
     if (fi.exists() && fi.size() > 10 * 1024 * 1024) {
@@ -486,11 +525,7 @@ static void installTextLog() {
     {
         QString la = qEnvironmentVariable("LOCALAPPDATA");
         if (la.isEmpty()) la = QDir::tempPath();
-#if defined(TR_EDIT_BETA) && TR_EDIT_BETA
-        const QString dir = QDir::toNativeSeparators(la + QLatin1String("/TorReader-Edit-Beta/crash"));
-#else
         const QString dir = QDir::toNativeSeparators(la + QLatin1String("/TorReader/crash"));
-#endif
         QDir().mkpath(dir);
         dir.left(MAX_PATH - 80).toWCharArray(g_crashDir);
         QDir::toNativeSeparators(QFileInfo(path).absolutePath() + QLatin1Char('/') + QFileInfo(path).fileName())
@@ -636,6 +671,22 @@ private:
     std::function<void()> m_on;
 };
 // UX gate (28/10): nut chi co bieu tuong (zoom +/-, mau, rail cong cu...) khong co ten truy cap => doc man hinh/UIA khong goi duoc ten.
+// DE 29/12 muc 2: ghi moc chuot/phim cuoi cho viec nen (anh thu nho) cho 2 s roi moi bat dau.
+class InputActivityMark : public QObject {
+public:
+    using QObject::QObject;
+    bool eventFilter(QObject*, QEvent* e) override {
+        switch (e->type()) {
+        case QEvent::MouseMove: case QEvent::MouseButtonPress: case QEvent::MouseButtonRelease:
+        case QEvent::Wheel: case QEvent::KeyPress: case QEvent::TouchBegin:
+            markInputActivity();
+            break;
+        default: break;
+        }
+        return false;
+    }
+};
+
 // Lay tooltip lam ten truy cap khi widget hien ra (chi widget chua co ten).
 class A11yNamer : public QObject {
 public:
@@ -685,12 +736,18 @@ public:
         tr::editphase::Scope layoutPhase("main-window-layout",0,0,-1,0,
             evType==QEvent::LayoutRequest && qstrcmp(cls,"MainWindow")==0);
         QElapsedTimer t; t.start();
+        // DE 21/12 (crash Qt6Core.dll +0xEE1F1 = QObject::objectName, use-after-free): handler co the XOA recv.
+        // QPointer lay TRUOC khi gui; chi doc objectName/isWidgetType khi con tro con song sau khi gui.
+        const QPointer<QObject> alive(recv);
         const bool r = QApplication::notify(recv, ev);
         const qint64 ms = t.elapsed();
         if (ms > g_trSlowest.ms) { g_trSlowest.ms = ms; g_trSlowest.cls = cls; g_trSlowest.type = evType; }
         static const int kSlotMs = qEnvironmentVariableIntValue("TORREADER_SLOTMS") > 0 ? qEnvironmentVariableIntValue("TORREADER_SLOTMS") : 120;   // do chan doan: ha nguong tren may nhanh
         if (ms > kSlotMs) {
-            qDebug().noquote() << "[slotms] notify" << cls << evName(evType) << evType << "ms=" << ms;
+            const QString name = alive ? alive->objectName() : QString();
+            const int isWidget = (alive && alive->isWidgetType()) ? 1 : 0;
+            qDebug().noquote() << "[slotms] notify" << cls << evName(evType) << evType << "ms=" << ms
+                               << "obj=" << name << "isWidget=" << isWidget;
             if (qEnvironmentVariableIsSet("TR_F5_TIMING")) {
                 fprintf(stderr, "[F5-event] %s type=%d ms=%lld\n", cls, evType, static_cast<long long>(ms));
                 fflush(stderr);
@@ -748,6 +805,16 @@ static void trWarmGl() {
     qDebug().noquote() << "[glwarm] round" << round << lg;
   }
 #endif
+}
+
+// Self-test phim (DE 28/12): gui QKeyEvent that qua he thong su kien (QCoreApplication::sendEvent),
+// khop duong shortcut QAction. Khong dung Qt6::Test (CEO: goi giao owner khong co Qt6Test.dll).
+static void trSelftestKeyClick(QWidget* target, int key, Qt::KeyboardModifiers mods = Qt::NoModifier) {
+    if (!target) return;
+    QKeyEvent press(QEvent::KeyPress, key, mods);
+    QCoreApplication::sendEvent(target, &press);
+    QKeyEvent release(QEvent::KeyRelease, key, mods);
+    QCoreApplication::sendEvent(target, &release);
 }
 
 static int trMainImpl(int argc, char* argv[]) {
@@ -813,14 +880,13 @@ static int trMainImpl(int argc, char* argv[]) {
     // Khai báo SAU `app` nên nó bị huỷ TRƯỚC `app` ⇒ pool sạch trước khi Qt dọn.
     // 3 000 ms là trần: warmUp chỉ ~190 ms; việc dài bất thường thì vẫn thoát.
     struct WaitPoolAtExit {
-        ~WaitPoolAtExit() { QThreadPool::globalInstance()->waitForDone(3000); }
+        ~WaitPoolAtExit() {
+            // DE 22/12: pool song suot tien trinh (static cu) cung phai xong TRUOC static destruction.
+            tr::core::drainProcessPools(1000);
+            QThreadPool::globalInstance()->waitForDone(3000);
+        }
     } waitPoolAtExit;
-#if defined(TR_EDIT_BETA) && TR_EDIT_BETA
-    app.setApplicationName("TorReader Edit PDF Pro");
-    QSettings::setDefaultFormat(QSettings::IniFormat);
-#else
     app.setApplicationName("TorReader PDF");
-#endif
     app.setApplicationVersion(TR_DISPLAY_VERSION);
     app.setOrganizationName("Loc Nguyen Huy");
     app.setOrganizationDomain("torreader.cloud");
@@ -841,11 +907,17 @@ static int trMainImpl(int argc, char* argv[]) {
     QStringList filesToOpen;
     std::unique_ptr<SingleInstance> instance;
     const auto arguments = QCoreApplication::arguments().mid(1);
+    // TR_TEST_INSTANCE=1: ban thu nghiem chay doc lap. Khong chuyen tep cho ban dang chay,
+    // khong nhan tep tu ban khac, khong tao IPC endpoint. Mac dinh tat.
+    const bool testInstance = qgetenv("TR_TEST_INSTANCE") == QByteArray("1");
     const auto startInstance = [&] {
+        filesToOpen.clear();
         for (const auto& argument : arguments)
             if (!argument.isEmpty() && !argument.startsWith(QLatin1String("--")))
                 filesToOpen.append(QFileInfo(argument).absoluteFilePath());
-        instance = std::make_unique<SingleInstance>(SingleInstance::userName());
+        if (testInstance) return SingleInstance::Primary;
+        auto instanceName = SingleInstance::userName();
+        instance = std::make_unique<SingleInstance>(instanceName);
         trstartup::mark("single-instance-begin");
         const auto result = instance->start(filesToOpen);
         trstartup::mark("single-instance-end");
@@ -931,6 +1003,7 @@ static int trMainImpl(int argc, char* argv[]) {
     }
 
     app.installEventFilter(new A11yNamer(&app));
+    app.installEventFilter(new InputActivityMark(&app));
 
 #ifdef Q_OS_WIN
     // 0903: Go tieng Viet UniKey (VK_PACKET) mat ky tu >255 — xem core/VkPacketInputFilter.h
@@ -1007,11 +1080,1428 @@ static int trMainImpl(int argc, char* argv[]) {
         }
     }
 
+    // DE 26/12 07h58 muc 2: --tr-selftest-warm-note <file.pdf> [trang]
+    // Mo tep, cho tai xong, kich hoat warm (nhu sau khi cuon), roi dat 1 ghi chu sau 300 ms.
+    // In JSON msAdd (thoi gian tu lenh den khi ghi chu hien). [gui-lock-wait] nam trong stderr.
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--tr-selftest-warm-note")) {
+        const QString file = QString::fromLocal8Bit(argv[2]);
+        // DE 26/12 10h: trang co the la danh sach "2,10,15" -> warm lan luot trong 1 tien trinh,
+        // in ws sau moi trang de xem RAM co cong don khi cuon qua nhieu trang khong.
+        QList<int> pages;
+        for (const QString& s : QString::fromLocal8Bit(argc >= 4 ? argv[3] : "1").split(QLatin1Char(','), Qt::SkipEmptyParts))
+            pages.append(s.trimmed().toInt());
+        if (pages.isEmpty()) pages.append(1);
+        const int page = pages.first();
+
+        MainWindow w;
+        w.resize(1400, 900);
+        w.show();
+        w.openFile(file, false);
+        auto waitFor = [](const std::function<bool()>& cond, int timeoutMs, qint64& ms) -> bool {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < timeoutMs) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                if (cond()) { ms = t.elapsed(); return true; }
+                QThread::msleep(2);
+            }
+            return false;
+        };
+        qint64 msBoot = 0, msAdd = 0;
+        const bool loaded = waitFor([&] { return w.selftestAnnotCount(page) >= 0; }, 60000, msBoot);
+        if (!loaded) { std::printf("{\"ok\":false,\"loi\":\"tep chua mo\"}\n"); std::fflush(stdout); std::_Exit(3); }
+        waitFor([] { return false; }, 300, msBoot);
+        // DE 26/12 10h: ws_mb = working set cua tien trinh truoc/sau warm (MB), de do RAM warm trong JSON.
+        auto wsMb = []() -> double {
+            PROCESS_MEMORY_COUNTERS pmc{}; pmc.cb = sizeof(pmc);
+            if (!K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) return 0;
+            return double(pmc.WorkingSetSize) / (1024.0 * 1024.0);
+        };
+
+        bool allOk = true;
+        // DE 26/12 10h: private bytes (bo nho that cua tien trinh, khong tinh trang standby).
+        auto privMb = []() -> double {
+            PROCESS_MEMORY_COUNTERS_EX pmc{}; pmc.cb = sizeof(pmc);
+            if (!K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) return 0;
+            return double(pmc.PrivateUsage) / (1024.0 * 1024.0);
+        };
+        for (const int pg : pages) {
+            msAdd = 0;
+            const double wsBefore = wsMb();
+            const double privBefore = privMb();
+            w.selftestWarmNow(pg);
+            waitFor([] { return false; }, 300, msBoot);
+            // DE 26/12 10h: lop chu thich co the chua san sang (count=-1) ngay sau warm -> cho doc duoc so dem.
+            waitFor([&] { return w.selftestAnnotCount(pg) >= 0; }, 30000, msBoot);
+            const int before = w.selftestAnnotCount(pg);
+            w.selftestAddComment(pg, QPointF(100, 100));
+            const bool added = waitFor([&] { return w.selftestAnnotCount(pg) == before + 1; }, 30000, msAdd);
+            const double wsWarm = wsMb();
+            const double privWarm = privMb();
+            // DE 26/12 10h: chan doan -- sau moi trang goi EmptyWorkingSet de xem RAM da giai phong nhung chua tra OS.
+            const double wsBeforeEmpty = wsWarm;
+            K32EmptyWorkingSet(GetCurrentProcess());
+            waitFor([] { return false; }, 1000, msBoot);
+            const double wsTrimmed = wsMb();
+            allOk = allOk && added;
+            std::printf("{\"ok\":%s,\"msAdd\":%lld,\"page\":%d,\"ws_truoc_mb\":%.0f,\"ws_sau_warm_mb\":%.0f,\"count_before\":%d,\"count_after\":%d,\"ws_empty_mb\":%.0f,\"ws_trim_mb\":%.0f,\"priv_truoc_mb\":%.0f,\"priv_sau_warm_mb\":%.0f}\n", added ? "true" : "false", static_cast<long long>(msAdd), pg, wsBefore, wsWarm, before, w.selftestAnnotCount(pg), wsBeforeEmpty, wsTrimmed, privBefore, privWarm);
+            std::fflush(stdout);
+            if (!added) break;
+        }
+        std::_Exit(allOk ? 0 : 4);
+    }
+
+    // DE 28/12 muc 3: giu net qua Save -> Close -> mo lai.
+    // TorReader.exe --tr-selftest-keep-save <src.pdf> <dest.pdf> [so_net=5] [so_undo=0]
+    //   Mo tep, ve so_net Rectangle trang 0 qua hang doi markup, luu ra <dest.pdf> (selftestSaveAs), roi thoat.
+    // TorReader.exe --tr-selftest-keep-count <file.pdf>
+    //   Mo tep trong mot tien trinh moi, dem annot trang 0 sau khi nap xong. In JSON, thoat ma 0.
+    // Thieu ket qua (tep khong mo, khong luu) ⇒ in ok=false va thoat 3.
+    if (argc >= 3 && (QString::fromLocal8Bit(argv[1]) == QLatin1String("--tr-selftest-keep-save")
+                      || QString::fromLocal8Bit(argv[1]) == QLatin1String("--tr-selftest-keep-count"))) {
+        const bool saveMode = QString::fromLocal8Bit(argv[1]) == QLatin1String("--tr-selftest-keep-save");
+        const QString file = QString::fromLocal8Bit(argv[2]);
+        const QString dest = saveMode && argc >= 4 ? QString::fromLocal8Bit(argv[3]) : QString();
+        const int nNet = saveMode && argc >= 5 ? QString::fromLocal8Bit(argv[4]).toInt() : 5;
+        const int nUndo = saveMode && argc >= 6 ? QString::fromLocal8Bit(argv[5]).toInt() : 0;
+        if (saveMode && dest.isEmpty()) { std::printf("{\"ok\":false,\"loi\":\"thieu dest\"}\n"); std::fflush(stdout); std::_Exit(3); }
+        MainWindow w;
+        w.resize(1400, 900);
+        w.move(QGuiApplication::platformName() == QLatin1String("offscreen") ? QPoint(0, 0) : QPoint(-32000, -32000));
+        w.show();
+        w.openFile(file, false);
+        auto waitFor = [](const std::function<bool()>& cond, int timeoutMs) -> bool {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < timeoutMs) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                if (cond()) return true;
+                QThread::msleep(2);
+            }
+            return false;
+        };
+        if (!waitFor([&] { return w.selftestAnnotCount(0) >= 0; }, 120000)) {
+            std::printf("{\"ok\":false,\"loi\":\"tep chua mo\"}\n"); std::fflush(stdout); std::_Exit(3);
+        }
+        QThread::msleep(1500);
+        if (!saveMode) {
+            const int n = w.selftestAnnotCount(0);
+            std::printf("{\"ok\":true,\"file\":\"%s\",\"annot_trang0\":%d}\n", qPrintable(file), n);
+            std::fflush(stdout);
+            std::_Exit(0);
+        }
+        const int before = w.selftestAnnotCount(0);
+        for (int k = 0; k < nNet; ++k) {
+            const QPointF a(120 + 40 * k, 120), b(200 + 40 * k, 180);
+            w.selftestAddRect(0, a, b);
+            if (!waitFor([&] { return w.selftestAnnotCount(0) == before + k + 1; }, 30000)) {
+                std::printf("{\"ok\":false,\"loi\":\"net %d chua vao\"}\n", k); std::fflush(stdout); std::_Exit(3);
+            }
+        }
+        const int added = w.selftestAnnotCount(0) - before;
+        // DE 28/12 muc 3: [so_undo] Ctrl+Z sau khi ve, truoc Save (vd 5 ve + 2 undo ⇒ con 3). Mac dinh 0.
+        int undone = 0;
+        for (int u = 0; u < nUndo; ++u) {
+            const int cur = w.selftestAnnotCount(0);
+            QWidget* target = QApplication::focusWidget();
+            if (!target) target = &w;
+            QKeyEvent ov(QEvent::ShortcutOverride, Qt::Key_Z, Qt::ControlModifier, QStringLiteral("z"));
+            QApplication::sendEvent(target, &ov);
+            QKeyEvent kp(QEvent::KeyPress, Qt::Key_Z, Qt::ControlModifier, QStringLiteral("z"));
+            QApplication::sendEvent(target, &kp);
+            if (waitFor([&] { return w.selftestAnnotCount(0) < cur; }, 10000)) ++undone;
+        }
+        const int afterUndo = w.selftestAnnotCount(0);
+        w.selftestSaveAs(dest);
+        const bool saved = waitFor([&] { return QFileInfo(dest).exists() && QFileInfo(dest).size() > 0; }, 60000);
+        QThread::msleep(1000);
+        std::printf("{\"ok\":%s,\"them\":%d,\"undo\":%d,\"sau_undo\":%d,\"dest\":\"%s\"}\n", saved ? "true" : "false", added, undone, afterUndo, qPrintable(dest));
+        std::fflush(stdout);
+        std::_Exit(saved ? 0 : 3);
+    }
+
     // ── CEO 14/12 18h15 muc 3 — cờ tự thử ẩn: Note/FreeText chưa lưu xoá + Ctrl+Z ──
     // TorReader.exe --tr-selftest-note-delete <file.pdf> [trang]
     // Mở tệp như người dùng, đặt 1 comment (TextComment, không hộp thoại) qua hàng đợi markup,
     // chọn bằng onAnnotPick, GỬI PHÍM Delete và Ctrl+Z vào cửa sổ (đường shortcut thật, không
     // gọi removeAnnot). In 1 dòng JSON rồi thoát. Chạy được với -platform offscreen.
+    // DE 27/12 15h00 (comment cham): --tr-selftest-rect5 <file.pdf> [trang...]
+    // Mo tep (offscreen), doi tab san sang, roi tao Rectangle qua hang doi markup (nhu nha chuot).
+    // In ms tu lenh tao toi khi annot xuat hien. Log [comments]/[markup] nam o stderr.
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--tr-selftest-rect5")) {
+        const QString file = QString::fromLocal8Bit(argv[2]);
+        QList<int> pages;
+        for (int i = 3; i < argc; ++i) pages << QString::fromLocal8Bit(argv[i]).toInt();
+        if (pages.isEmpty()) pages << 0 << 1 << 2 << 3 << 4;
+        MainWindow w;
+        w.resize(1400, 900);
+        w.move(QGuiApplication::platformName() == QLatin1String("offscreen") ? QPoint(0, 0) : QPoint(-32000, -32000));
+        w.show();
+        w.openFile(file, false);
+        auto waitFor = [](const std::function<bool()>& cond, int timeoutMs, qint64& ms) -> bool {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < timeoutMs) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                if (cond()) { ms = t.elapsed(); return true; }
+                QThread::msleep(2);
+            }
+            return false;
+        };
+        qint64 msBoot = 0;
+        const bool loaded = waitFor([&] { return w.selftestAnnotCount(pages.first()) >= 0; }, 120000, msBoot);
+        if (!loaded) { std::printf("{\"ok\":false,\"loi\":\"tep chua mo\"}\n"); std::fflush(stdout); std::_Exit(3); }
+        std::printf("[rect5] boot_ms=%lld\n", static_cast<long long>(msBoot));
+        std::fflush(stdout);
+        QThread::msleep(1500);
+        int k = 0;
+        for (int page : pages) {
+            qint64 msLoad = 0;
+            const bool noPre = qEnvironmentVariableIsSet("TR_RECT5_NOPRE");
+            if (!noPre) waitFor([&] { return w.selftestAnnotCount(page) >= 0; }, 60000, msLoad);
+            const int before = noPre ? -1 : w.selftestAnnotCount(page);
+            std::printf("[rect5] page=%d preload_ms=%lld before=%d\n", page, static_cast<long long>(msLoad), before);
+            std::fflush(stdout);
+            const QPointF a(120 + 10 * k, 120), b(320 + 10 * k, 220);
+            QElapsedTimer tc; tc.start();
+            w.selftestAddRect(page, a, b);
+            qint64 ms = 0;
+            bool ok = false;
+            if (noPre) {
+                // Khong doi trang san sang: do tu lenh tao toi khi dem annot dung (trang da nap/khoa duoc nha).
+                ok = waitFor([&] { return w.selftestAnnotCount(page) >= 1; }, 60000, ms);
+            } else {
+                ok = waitFor([&] { return w.selftestAnnotCount(page) == before + 1; }, 30000, ms);
+            }
+            const qint64 total = tc.elapsed();
+            std::printf("[rect5] page=%d k=%d ok=%d ms=%lld\n", page, k, ok ? 1 : 0, static_cast<long long>(total));
+            std::fflush(stdout);
+            ++k;
+            QThread::msleep(300);
+        }
+        std::fflush(stdout);
+        std::_Exit(0);
+    }
+
+    // DE 27/12 muc 7 (bam comment o thanh ben khong nhay toi): --tr-selftest-cmtjump <tep.pdf> [trang...]
+    // Mo tep, Continuous, tao 1 Rectangle tren moi trang (mac dinh 2,7,15), mo Comments,
+    // bam 3 hang (dau/giua/cuoi) bang su kien chuot that gui vao viewport cua danh sach.
+    // In tam khung comment (trong viewport) truoc/sau moi lan bam, so voi tam viewport.
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--tr-selftest-cmtjump")) {
+        const QString file = QString::fromLocal8Bit(argv[2]);
+        QList<int> pages;
+        for (int i = 3; i < argc; ++i) pages << QString::fromLocal8Bit(argv[i]).toInt();
+        if (pages.isEmpty()) pages << 2 << 7 << 15;
+        MainWindow w;
+        w.resize(1400, 900);
+        w.move(QGuiApplication::platformName() == QLatin1String("offscreen") ? QPoint(0, 0) : QPoint(-32000, -32000));
+        w.show();
+        w.openFile(file, false);
+        auto waitFor = [](const std::function<bool()>& cond, int timeoutMs) -> bool {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < timeoutMs) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                if (cond()) return true;
+                QThread::msleep(2);
+            }
+            return false;
+        };
+        if (!waitFor([&] { return w.selftestAnnotCount(0) >= 0; }, 120000)) {
+            std::printf("{\"ok\":false,\"loi\":\"tep chua mo\"}\n"); std::fflush(stdout); std::_Exit(3);
+        }
+        const bool cmtCont = !qEnvironmentVariableIsSet("TR_CMT_SINGLE");   // DE muc 7: TR_CMT_SINGLE=1 -> Single view
+        w.selftestSetViewMode(cmtCont);
+        QThread::msleep(800);
+        {
+            // Owner bao loi o 399 %: dat zoom truoc khi tao comment (TR_CMT_ZOOM ghi de).
+            const double zoomPct = qEnvironmentVariableIsSet("TR_CMT_ZOOM")
+                ? QString::fromLocal8Bit(qgetenv("TR_CMT_ZOOM")).toDouble() : 399.0;
+            w.probeSetView(cmtCont, zoomPct, pages.first() + 1);
+            QThread::msleep(1500);
+        }
+        for (int page : pages) {
+            waitFor([&] { return w.selftestAnnotCount(page) >= 1; }, 30000);
+        }
+        w.selftestOpenComments();
+        QListWidget* lw = nullptr;
+        waitFor([&] { lw = qobject_cast<QListWidget*>(w.selftestCommentsList()); return lw != nullptr; }, 5000);
+        if (!lw) { w.selftestOpenComments(); waitFor([&] { lw = qobject_cast<QListWidget*>(w.selftestCommentsList()); return lw != nullptr; }, 5000); }
+        waitFor([&] { return lw && lw->count() >= pages.size(); }, 60000);
+        if (!lw) {
+            std::printf("{\"ok\":false,\"loi\":\"khong co danh sach comment\",\"annot_p0\":%d,\"annot_p%d\":%d,\"list_null\":%d}\n",
+                        w.selftestAnnotCount(0), pages.first(), w.selftestAnnotCount(pages.first()),
+                        w.selftestCommentsList() ? 0 : 1);
+            std::fflush(stdout); std::_Exit(4);
+        }
+        QWidget* vp = w.selftestViewport();
+        const int n = lw->count();
+        const QList<int> rows = { 0, n / 2, n - 1 };
+        for (int row : rows) {
+            QListWidgetItem* it = lw->item(row);
+            if (!it) continue;
+            const int page = it->data(Qt::UserRole).toInt();
+            const int idx  = it->data(Qt::UserRole + 1).toInt();
+            lw->scrollToItem(it);
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+            const QPointF pre = w.selftestCmtCenterInViewport(page, idx);
+            const QPoint c = lw->visualItemRect(it).center();
+            const QPointF local(c), global(lw->viewport()->mapToGlobal(c));
+            QMouseEvent pr(QEvent::MouseButtonPress, local, global, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QMouseEvent rl(QEvent::MouseButtonRelease, local, global, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(lw->viewport(), &pr);
+            QCoreApplication::sendEvent(lw->viewport(), &rl);
+            QElapsedTimer tj; tj.start();
+            waitFor([&] { const QPointF p = w.selftestCmtCenterInViewport(page, idx); return p.x() < 1e8; }, 20000);   // cho trang nap + cuon
+            const qint64 msWait = tj.elapsed();
+            const QPointF post = w.selftestCmtCenterInViewport(page, idx);
+            const QPointF target(vp ? vp->rect().center() : QPoint(0, 0));
+            std::printf("[cmtjump] row=%d page=%d idx=%d wait_ms=%lld pre=(%.0f,%.0f) post=(%.0f,%.0f) vp_center=(%.0f,%.0f) dx=%.0f dy=%.0f\n",
+                        row, page, idx, static_cast<long long>(msWait), pre.x(), pre.y(), post.x(), post.y(), target.x(), target.y(),
+                        post.x() - target.x(), post.y() - target.y());
+            std::fflush(stdout);
+        }
+        std::_Exit(0);
+    }
+
+    // DE 27/12 20h20 (loi 6): --tr-selftest-zoom5070 <tep.pdf>
+    // Mo tep, zoom 70 % -> cho 1 s -> 50 % -> cho 0,9 s -> 70 % -> cho 0,9 s.
+    // Dem dong [tvhole] (ô trống không có ảnh thu nhỏ) trong MỖI mốc 0,9 s. Can TR_TILE_DIAG=1.
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--tr-selftest-zoom5070")) {
+        const QString file = QString::fromLocal8Bit(argv[2]);
+        if (!qEnvironmentVariableIsSet("TR_TILE_DIAG"))
+            std::printf("[zoom5070] CANH BAO: chua dat TR_TILE_DIAG=1, se khong co dong [tvhole]\n");
+        MainWindow w;
+        w.resize(1400, 900);
+        // DE 27/12 20h40 (2): cua so PHAI hien tren man hinh that de paint; -32000 khong paint.
+        w.move(QPoint(40, 40));
+        w.show();
+        w.raise();
+        w.activateWindow();
+        static QAtomicInt s_hole(0);
+        static QAtomicInt s_holeLastMs(-1);   // ms (tu dau pha) cua dong [tvhole] cuoi cung
+        static QAtomicInt s_thumbDone(0);     // so dong [thumbdone] trong pha (thu nho hoan tat)
+        static QAtomicInt s_thumbAsk(0);      // so dong [tvthumbask] trong pha (xin thu nho)
+        static QAtomicInt s_tvZoom(0);        // so dong [tvzoom] trong pha (chung minh co doi zoom that)
+        static QElapsedTimer s_phaseClock;
+        static QtMessageHandler s_prevHandler = nullptr;
+        s_prevHandler = qInstallMessageHandler([](QtMsgType t, const QMessageLogContext& c, const QString& m) {
+            if (m.startsWith(QLatin1String("[tvhole]"))) {
+                s_hole.fetchAndAddRelaxed(1);
+                s_holeLastMs.storeRelaxed(int(s_phaseClock.elapsed()));
+            }
+            if (m.startsWith(QLatin1String("[thumbdone]"))) s_thumbDone.fetchAndAddRelaxed(1);
+            if (m.startsWith(QLatin1String("[tvthumbask]"))) s_thumbAsk.fetchAndAddRelaxed(1);
+            if (m.startsWith(QLatin1String("[tvzoom]"))) s_tvZoom.fetchAndAddRelaxed(1);
+            if (s_prevHandler) s_prevHandler(t, c, m);
+        });
+        auto pump = [](int ms) {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < ms) { QCoreApplication::processEvents(QEventLoop::AllEvents, 5); QThread::msleep(5); }
+        };
+        w.openFile(file, false);
+        {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < 120000 && w.probeOpenDocCount() < 1) pump(5);
+        }
+        // Cho xong nap tai lieu (openFile con setDocument lan 2 o nhanh openTab) truoc khi do zoom,
+        // de [tvhole] cua pha 1 khong bi tinh nham do reset TileView luc mo tep.
+        pump(4000);
+        std::printf("[zoom5070] mo-tep tvhole=%d (truoc cac pha zoom; tach khoi pha zoom)\n", s_hole.loadRelaxed());
+        std::fflush(stdout);
+        auto phase = [&](const char* name, double zoom, int waitMs) {
+            s_hole.storeRelaxed(0);
+            s_holeLastMs.storeRelaxed(-1);
+            s_thumbDone.storeRelaxed(0);
+            s_thumbAsk.storeRelaxed(0);
+            s_tvZoom.storeRelaxed(0);
+            s_phaseClock.restart();
+            w.probeSetView(true, zoom, 1, std::nan(""), std::nan(""));
+            pump(waitMs);
+            std::printf("[zoom5070] %s zoom=%.0f wait=%dms tvhole=%d tvzoom=%d thumbask=%d thumbdone=%d lastMs=%d sau09s=%s\n", name, zoom, waitMs,
+                        s_hole.loadRelaxed(), s_tvZoom.loadRelaxed(), s_thumbAsk.loadRelaxed(), s_thumbDone.loadRelaxed(), s_holeLastMs.loadRelaxed(),
+                        s_holeLastMs.loadRelaxed() > 900 ? "CO" : "KHONG");
+            std::fflush(stdout);
+        };
+        // DE 27/12 (lượt mới): dãy zoom của nhật ký lỗi 6 (400→100→200→50 %, cùng dãy ceo_z) thay cho 70/50/70,
+        // vì 70/50/70 không cắt ô mức cao nên không đụng ảnh thu nhỏ.
+        phase("z100", 100.0, 900);
+        phase("z42", 41.81, 900);   // scaleK 4181: muc fit-width cua nhat ky loi 6
+        phase("z400", 400.0, 900);
+        phase("z50", 50.0, 900);
+        // DE 27/12 (ceo_z): day 400→100→200→50→150, do tvhole o tung muc.
+        phase("cz400", 400.0, 900);
+        phase("cz100", 100.0, 900);
+        phase("cz200", 200.0, 900);
+        phase("cz50", 50.0, 900);
+        phase("cz150", 150.0, 900);
+        std::fflush(stdout);
+        std::_Exit(0);
+    }
+
+    // DE 28/12 (02h50 muc 1): --tr-selftest-markup-lat <tep.pdf> <zoom>
+    // Tien trinh tu mo: Continuous, trang 1 o <zoom> %, chon Rectangle (sidebar id 4), 5 lan keo chuot
+    // GUI (QMouseEvent press/move/release vao viewport). Do tu press toi khi annot trang 1 tang 1.
+    // In: [mkl] run=k ms=..., roi trung vi va te nhat. Dung 2>&1 de thay dong [pgload].
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--tr-selftest-markup-lat")) {
+        const QString file = QString::fromLocal8Bit(argv[2]);
+        const double zoom = QString::fromLocal8Bit(argv[3]).toDouble();
+        MainWindow w;
+        w.resize(1400, 900);
+        w.move(QPoint(40, 40));
+        w.show();
+        w.raise();
+        w.activateWindow();
+        auto pump = [](int ms) {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < ms) { QCoreApplication::processEvents(QEventLoop::AllEvents, 5); QThread::msleep(2); }
+        };
+        auto waitFor = [&pump](const std::function<bool()>& cond, int timeoutMs) -> bool {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < timeoutMs) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                if (cond()) return true;
+                QThread::msleep(2);
+            }
+            return false;
+        };
+        w.openFile(file, false);
+        if (!waitFor([&] { return w.probeOpenDocCount() >= 1; }, 120000)) {
+            std::printf("MKL-FAIL: tep chua mo\n"); std::fflush(stdout); std::_Exit(3);
+        }
+        w.probeSetView(true, zoom, 1, std::nan(""), std::nan(""));
+        pump(1500);
+        if (!waitFor([&] { return w.selftestPageReady(0) && w.selftestAnnotCount(0) >= 0; }, 120000)) {
+            std::printf("MKL-FAIL: trang 1 chua san sang\n"); std::fflush(stdout); std::_Exit(3);
+        }
+        pump(1000);
+        QWidget* vp = w.selftestViewport();
+        if (!vp) { std::printf("MKL-FAIL: khong co viewport\n"); std::fflush(stdout); std::_Exit(3); }
+        w.selftestSetTool(4);   // Rectangle (PdfGpuView::ViewTool::Rectangle = 4)
+        pump(300);
+        // Toa do tren trang 1: quet tu goc tren-trai cua viewport toi khi thay diem nam trong trang 0.
+        QPoint base(-1, -1);
+        const QRect vr = vp->rect();
+        for (int y = 0; y + 40 < vr.height() && base.x() < 0; y += 10)
+            for (int x = 0; x + 120 < vr.width() && base.x() < 0; x += 10)
+                if (w.selftestPageAt(QPoint(x, y)) == 0 && w.selftestPageAt(QPoint(x + 60, y + 20)) == 0)
+                    base = QPoint(x, y);
+        if (base.x() < 0) { std::printf("MKL-FAIL: khong co diem tren trang 1\n"); std::fflush(stdout); std::_Exit(3); }
+        std::vector<qint64> ms;
+        const int runs = 5;
+        for (int k = 0; k < runs; ++k) {
+            waitFor([&] { return w.selftestAnnotCount(0) >= 0; }, 60000);   // before = -1 (annot chua san sang) lam sai muc tieu
+        // Dem annot chi hop le khi danh sach trang 1 da nap (selftestAnnotCount >= 0); truoc do tra -1.
+        if (!waitFor([&] { return w.selftestAnnotCount(0) >= 0; }, 30000)) {
+            std::printf("USHARP-FAIL: danh sach annot trang 1 chua nap\n"); std::fflush(stdout); std::_Exit(3);
+        }
+        const int before = w.selftestAnnotCount(0);
+            const QPoint a = base + QPoint(4 * k, 4 * k);
+            const QPoint b = a + QPoint(60, 20);
+            const quint64 serialStart = w.selftestPaintSerial();   // truoc net ve: paint dau tien sau do = overlay da ve
+            QElapsedTimer t; t.start();
+            QMouseEvent press(QEvent::MouseButtonPress, QPointF(a), QPointF(vp->mapToGlobal(a)),
+                              Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(vp, &press);
+            QMouseEvent move(QEvent::MouseMove, QPointF(b), QPointF(vp->mapToGlobal(b)),
+                             Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(vp, &move);
+            QMouseEvent release(QEvent::MouseButtonRelease, QPointF(b), QPointF(vp->mapToGlobal(b)),
+                                Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(vp, &release);
+            // DE 28/12 04h50 (muc 3): moc 1 = overlay app ve (hoac ghi xong neu khong can overlay); moc 2 = ghi PDFium xong.
+            qint64 msOverlay = -1, msPaint = -1, msWrite = -1, msRepaintMs = -1, msUiFree = -1;
+            quint64 serialAtOverlay = serialStart;
+            // DE 28/12 06h10: uiFreeMs = luong giao dien ranh. Sau release post QTimer::singleShot(0);
+            // moc = luc timer do chay (cac su kien truoc do da xu ly xong).
+            QTimer::singleShot(0, vp, [&msUiFree, &t] { msUiFree = t.elapsed(); });
+            QElapsedTimer tl; tl.start();
+            while (tl.elapsed() < 60000 && !(msWrite >= 0 && msUiFree >= 0 && (msPaint >= 0 || tl.elapsed() > msWrite + 2000))) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                // DE 28/12: do thoi gian tung lan goi probe (annotsForPage tren luong giao dien); >100 ms in [mklprobe].
+                QElapsedTimer pq; pq.start();
+                const bool written = w.selftestAnnotCount(0) == before + 1;
+                if (pq.elapsed() > 100) std::printf("[mklprobe] zoom=%.0f run=%d probeMs=%lld at=%lld\n", zoom, k + 1, pq.elapsed(), t.elapsed());
+                if (msOverlay < 0 && (w.selftestPendingOverlay() > 0 || written)) {
+                    msOverlay = t.elapsed();
+                }
+                // Moc paint: paintGL chay sau khi overlay da co trong view ⇒ overlay da duoc ve.
+                if (msOverlay >= 0 && msPaint < 0 && w.selftestPaintSerial() > serialAtOverlay) msPaint = t.elapsed();
+                // Chi phi paint that: repaint() dong bo goi paintEvent/paintGL cua viewport (khong phai do tre toi man hinh).
+                // TAM TAT mac dinh: thu nghiem lam crash 0xC0000005 (ucrtbase). Bat bang TR_MKL_REPAINT=1.
+                static const bool doRepaint = qEnvironmentVariableIsSet("TR_MKL_REPAINT");
+                if (doRepaint && msOverlay >= 0 && msPaint < 0 && msRepaintMs < 0) {
+                    QElapsedTimer rp; rp.start();
+                    vp->repaint();
+                    msRepaintMs = rp.elapsed();
+                    msPaint = t.elapsed();
+                }
+                if (written && msWrite < 0) msWrite = t.elapsed();
+                QThread::msleep(1);
+            }
+            const bool ok = msWrite >= 0;
+            const qint64 msRun = msPaint >= 0 ? msPaint : (msOverlay >= 0 ? msOverlay : t.elapsed());
+            // DE 28/12 05h50: ovl = moc overlay hien (-1 neu khong co overlay: markup di duong nhanh, ghi xong ngay).
+            std::printf("[mkl] zoom=%.0f run=%d before=%d after=%d ok=%d ms=%lld ovl=%lld paint=%lld repaintMs=%lld ghiPDFium=%lld uiFreeMs=%lld serial=%llu plat=%s vis=%d cw=%s\n", zoom, k + 1, before,
+                        w.selftestAnnotCount(0), ok ? 1 : 0, static_cast<long long>(msRun), static_cast<long long>(msOverlay),
+                        static_cast<long long>(msPaint), static_cast<long long>(msRepaintMs), static_cast<long long>(msWrite), static_cast<long long>(msUiFree), static_cast<unsigned long long>(w.selftestPaintSerial()),
+                        QGuiApplication::platformName().toUtf8().constData(), vp->isVisible() ? 1 : 0,
+                        qEnvironmentVariableIntValue("TORREADER_VECTOR_CANCEL_WAIT") > 0 ? "1" : "0");
+            std::fflush(stdout);
+            ms.push_back(ok ? msRun : 60000);
+            // Ctrl+Z (DE 28/12 muc 2): ShortcutOverride roi KeyPress nhu Qt that; do tu phim toi khi annot ve so luong cu.
+            QWidget* target = QApplication::focusWidget();
+            if (!target) target = &w;
+            QKeyEvent ov(QEvent::ShortcutOverride, Qt::Key_Z, Qt::ControlModifier, QStringLiteral("z"));
+            QApplication::sendEvent(target, &ov);
+            QElapsedTimer tu; tu.start();
+            QKeyEvent kp(QEvent::KeyPress, Qt::Key_Z, Qt::ControlModifier, QStringLiteral("z"));
+            QApplication::sendEvent(target, &kp);
+            const bool undone = waitFor([&] { return w.selftestAnnotCount(0) == before; }, 60000);
+            std::printf("[mkl-undo] zoom=%.0f run=%d ok=%d ms=%lld\n", zoom, k + 1, undone ? 1 : 0,
+                        static_cast<long long>(tu.elapsed()));
+            std::fflush(stdout);
+            pump(800);   // cho tile/nen ổn định trước lần kế
+        }
+        std::vector<qint64> sorted = ms;
+        std::sort(sorted.begin(), sorted.end());
+        std::printf("[mkl] zoom=%.0f median_ms=%lld worst_ms=%lld\n", zoom,
+                    static_cast<long long>(sorted[sorted.size() / 2]),
+                    static_cast<long long>(sorted.back()));
+        std::printf("MKL-DONE\n");
+        std::fflush(stdout);
+        std::_Exit(0);
+    }
+
+    // DE 28/12 muc 1 (Ctrl+Z net): --tr-selftest-undo-sharp <tep.pdf> <zoom>
+    // Chup man hinh (QScreen::grabWindow) vung viewport: truoc net ve (goc), sau Ctrl+Z tai 0/100/300/1000 ms.
+    // Do phuong sai Laplacian (do net) va so pixel khac goc. Dat: >=100 ms ratio>=0.95, diff nho.
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--tr-selftest-undo-sharp")) {
+        const QString file = QString::fromLocal8Bit(argv[2]);
+        const double zoom = QString::fromLocal8Bit(argv[3]).toDouble();
+        MainWindow w;
+        w.resize(1400, 900);
+        w.move(QPoint(40, 40));
+        w.show();
+        w.raise();
+        w.activateWindow();
+        auto pump = [](int ms) {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < ms) { QCoreApplication::processEvents(QEventLoop::AllEvents, 5); QThread::msleep(2); }
+        };
+        auto waitFor = [&pump](const std::function<bool()>& cond, int timeoutMs) -> bool {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < timeoutMs) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                if (cond()) return true;
+                QThread::msleep(2);
+            }
+            return false;
+        };
+        // Chup vung viewport (QWidget::grab).
+        auto grabVp = [](QWidget* vp) -> QImage {
+            // QWidget::grab: anh cua chinh widget, khong bi cua so khac che (grabWindow man hinh cho anh den).
+            return vp->grab().toImage().convertToFormat(QImage::Format_RGB32);
+        };
+        // Phuong sai Laplacian tren anh xam (do net) va ti le pixel khac anh goc.
+        auto lapVar = [](const QImage& im) -> double {
+            double s = 0, s2 = 0; long long n = 0;
+            for (int y = 1; y + 1 < im.height(); y += 2)
+                for (int x = 1; x + 1 < im.width(); x += 2) {
+                    auto g = [&](int xx, int yy) { return static_cast<double>(qGray(im.pixel(xx, yy))); };
+                    const double l = 4 * g(x, y) - g(x - 1, y) - g(x + 1, y) - g(x, y - 1) - g(x, y + 1);
+                    s += l; s2 += l * l; ++n;
+                }
+            if (n == 0) return 0;
+            const double m = s / n;
+            return s2 / n - m * m;
+        };
+        auto diffPx = [](const QImage& a, const QImage& b) -> long long {
+            if (a.size() != b.size()) return -1;
+            long long d = 0;
+            for (int y = 0; y < a.height(); ++y) {
+                const QRgb* pa = reinterpret_cast<const QRgb*>(a.constScanLine(y));
+                const QRgb* pb = reinterpret_cast<const QRgb*>(b.constScanLine(y));
+                for (int x = 0; x < a.width(); ++x)
+                    if (qAbs(qRed(pa[x]) - qRed(pb[x])) + qAbs(qGreen(pa[x]) - qGreen(pb[x])) + qAbs(qBlue(pa[x]) - qBlue(pb[x])) > 24) ++d;
+            }
+            return d;
+        };
+        w.openFile(file, false);
+        if (!waitFor([&] { return w.probeOpenDocCount() >= 1; }, 120000)) {
+            std::printf("USHARP-FAIL: tep chua mo\n"); std::fflush(stdout); std::_Exit(3);
+        }
+        if (!waitFor([&] { return w.selftestPageReady(0) && w.selftestAnnotCount(0) >= 0; }, 120000)) {
+            std::printf("USHARP-FAIL: trang 1 chua san sang\n"); std::fflush(stdout); std::_Exit(3);
+        }
+        // DE 28/12 muc 1: probeSetView truoc khi doc mo se im lang ⇒ phai goi SAU selftestPageReady(0).
+        w.probeSetView(true, zoom, 1, std::nan(""), std::nan(""));
+        {
+            // Cho zoom THAT ⇒ |zoomThat - zoom| <= 1 % giu 500 ms. Qua 20 s ⇒ USHARP-FAIL.
+            QElapsedTimer tz; tz.start();
+            QElapsedTimer hold; bool inBand = false;
+            bool ok = false;
+            while (tz.elapsed() < 20000) {
+                pump(50);
+                const bool band = qAbs(w.selftestZoomPct() - zoom) <= 1.0;
+                if (band && !inBand) { inBand = true; hold.start(); }
+                if (!band) inBand = false;
+                if (inBand && hold.elapsed() >= 500) { ok = true; break; }
+            }
+            if (!ok) {
+                std::printf("USHARP-FAIL: zoom that %.2f khong ve %.0f %% trong 20 s\n", w.selftestZoomPct(), zoom);
+                std::fflush(stdout); std::_Exit(3);
+            }
+        }
+        pump(500);
+        QWidget* vp = w.selftestViewport();
+        if (!vp) { std::printf("USHARP-FAIL: khong co viewport\n"); std::fflush(stdout); std::_Exit(3); }
+        w.selftestSetTool(4);   // Rectangle
+        pump(300);
+        QPoint base(-1, -1);
+        const QRect vr = vp->rect();
+        for (int y = 0; y + 40 < vr.height() && base.x() < 0; y += 10)
+            for (int x = 0; x + 120 < vr.width() && base.x() < 0; x += 10)
+                if (w.selftestPageAt(QPoint(x, y)) == 0 && w.selftestPageAt(QPoint(x + 60, y + 20)) == 0)
+                    base = QPoint(x, y);
+        if (base.x() < 0) { std::printf("USHARP-FAIL: khong co diem tren trang 1\n"); std::fflush(stdout); std::_Exit(3); }
+        // Cho base on dinh (tile 200 % render xong), neu khong base mo hon trang da net va so sanh vo nghia.
+        // DE 28/12 (muc 5): base chup khi 2 khung LIEN TIEP giong nhau. Khong on dinh trong 15 s ⇒ FAIL, khong chup.
+        {
+            QImage prev; bool stable = false;
+            QElapsedTimer ts; ts.start();
+            while (ts.elapsed() < 15000 && !stable) {
+                pump(300);
+                const QImage cur = grabVp(vp);
+                stable = !prev.isNull() && cur == prev;
+                prev = cur;
+            }
+            if (!stable) { std::printf("USHARP-FAIL: base khong on dinh trong 15 s\n"); std::fflush(stdout); std::_Exit(3); }
+        }
+        const QImage img0 = grabVp(vp);   // goc: truoc net ve
+        if (const char* dir = std::getenv("TR_USHARP_DIR")) img0.save(QString::fromLocal8Bit(dir) + QStringLiteral("/u_%1_base.png").arg(static_cast<int>(zoom)));
+        const double lap0 = lapVar(img0);
+        // DE 28/12 07h45 muc 1: before=-1 (annot chua nap) lam wrote=(count>=0) dung vo dieu kien. Cho annot san sang truoc.
+        if (!waitFor([&] { return w.selftestAnnotCount(0) >= 0; }, 15000)) {
+            std::printf("USHARP-FAIL: annot trang 1 chua san sang truoc net\n"); std::fflush(stdout); std::_Exit(3);
+        }
+        const int before = w.selftestAnnotCount(0);
+        const QPoint a = base;
+        const QPoint b = a + QPoint(60, 20);
+        QMouseEvent press(QEvent::MouseButtonPress, QPointF(a), QPointF(vp->mapToGlobal(a)), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(vp, &press);
+        QMouseEvent move(QEvent::MouseMove, QPointF(b), QPointF(vp->mapToGlobal(b)), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(vp, &move);
+        QMouseEvent release(QEvent::MouseButtonRelease, QPointF(b), QPointF(vp->mapToGlobal(b)), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(vp, &release);
+        const bool wrote = waitFor([&] { return w.selftestAnnotCount(0) >= before + 1; }, 60000);
+        // argv[4]=fast: Ctrl+Z ngay sau khi tha chuot (khong pump 2000 ms). Mac dinh: cho 2000 ms.
+        const bool fastUndo = argc >= 5 && QString::fromLocal8Bit(argv[4]) == QLatin1String("fast");
+        if (!fastUndo) pump(2000);   // de overlay + tile on dinh truoc khi undo
+        const QImage imMark0 = grabVp(vp);
+        // Fast: ve net co the tre vai tram ms sau khi tha chuot. Cho toi 3 s de net hien len truoc khi cham.
+        QImage imMark = imMark0;
+        long long markDiffNow = diffPx(img0, imMark);
+        QElapsedTimer tv; tv.start();
+        while (markDiffNow < 50 && tv.elapsed() < 3000) {
+            pump(100);
+            imMark = grabVp(vp);
+            markDiffNow = diffPx(img0, imMark);
+        }
+        if (markDiffNow >= 50 && tv.elapsed() > 0) std::printf("[usharp] net-hien-sau=%lldms\n", static_cast<long long>(tv.elapsed()));
+        QWidget* target = QApplication::focusWidget();
+        if (!target) target = &w;
+        QKeyEvent ov(QEvent::ShortcutOverride, Qt::Key_Z, Qt::ControlModifier, QStringLiteral("z"));
+        QApplication::sendEvent(target, &ov);
+        QElapsedTimer tu; tu.start();
+        QKeyEvent kp(QEvent::KeyPress, Qt::Key_Z, Qt::ControlModifier, QStringLiteral("z"));
+        QApplication::sendEvent(target, &kp);
+        const int marks[] = {0, 100, 300, 1000};
+        // markDiff: so pixel markup thuc su hien (neu ~0 thi bai do Ctrl+Z vo nghia, khong duoc tinh pass).
+        const long long markDiff = diffPx(img0, imMark);
+        const bool markVisible = markDiff >= 50;
+        std::printf("[usharp] zoom=%.0f zoomThat=%.2f wrote=%d lap0=%.1f markDiff=%lld markVisible=%d\n", zoom, w.selftestZoomPct(), wrote ? 1 : 0, lap0, markDiff, markVisible ? 1 : 0);
+        // DE muc 1: chua ve duoc net (wrote=0 hoac markup khong hien) ⇒ USHARP-FAIL, khong in pass=1, thoat ma != 0.
+        if (!wrote || !markVisible) {
+            std::printf("USHARP-FAIL: chua ve duoc net tai zoom %.0f (wrote=%d markVisible=%d annot=%d before=%d pending=%d)\n", zoom, wrote ? 1 : 0, markVisible ? 1 : 0, w.selftestAnnotCount(0), before, w.selftestPendingOverlay());
+            std::fflush(stdout); std::_Exit(3);
+        }
+        for (int m : marks) {
+            waitFor([&] { return tu.elapsed() >= m; }, 5000);
+            const QImage im = grabVp(vp);
+            if (const char* dir = std::getenv("TR_USHARP_DIR")) {
+                im.save(QString::fromLocal8Bit(dir) + QStringLiteral("/u_%1_%2.png").arg(static_cast<int>(zoom)).arg(m));
+            }
+            const double lap = lapVar(im);
+            const double ratio = lap0 > 0 ? lap / lap0 : 0;
+            const long long d = diffPx(img0, im);
+            std::printf("[usharp] zoom=%.0f zoomThat=%.2f t=%lldms lapRatio=%.3f diffPx=%lld pass=%d\n", zoom, w.selftestZoomPct(),
+
+                        static_cast<long long>(tu.elapsed()), ratio, d,
+                        (wrote && markVisible && ratio >= 0.95 && d >= 0 && d < 2000) ? 1 : 0);
+            std::fflush(stdout);
+        }
+        std::printf("USHARP-DONE\n");
+        std::fflush(stdout);
+        std::_Exit(0);
+    }
+
+    // DE 28/12 muc 2 (xoa): --tr-selftest-xoa-sharp <tep.pdf> <zoom>
+    // Dat zoom THAT, ve 1 khung (chuot that), chon, Delete, roi Ctrl+Z. Anh: TR_XOA_DIR/x_{base,draw,del,undo}.png.
+    // Tieu chi: vung xoa (khung +3 px) doi >5 % diem anh, neu khong ⇒ XOA_TRUOT, thoat 3.
+    // 5xoa ngoai khung (base vs del) <= 0.3 %; 6hoantac-4trang (base vs undo, ngoai khung) <= 0.5 %.
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--tr-selftest-xoa-sharp")) {
+        const QString file = QString::fromLocal8Bit(argv[2]);
+        const double zoom = QString::fromLocal8Bit(argv[3]).toDouble();
+        MainWindow w;
+        w.resize(1600, 1000);
+        w.move(QPoint(40, 40));
+        w.show(); w.raise(); w.activateWindow();
+        auto pump = [](int ms) {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < ms) { QCoreApplication::processEvents(QEventLoop::AllEvents, 5); QThread::msleep(2); }
+        };
+        auto waitFor = [](const std::function<bool()>& cond, int timeoutMs) -> bool {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < timeoutMs) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                if (cond()) return true;
+                QThread::msleep(2);
+            }
+            return false;
+        };
+        auto fail = [](const char* msg) {
+            std::printf("XOA-FAIL: %s\n", msg); std::fflush(stdout); std::_Exit(3);
+        };
+        auto grabVp = [](QWidget* vp) -> QImage { return vp->grab().toImage().convertToFormat(QImage::Format_RGB32); };
+        // So diem anh khac (nguong 16) trong khu R (ngoai R neu outside=true); tra ve phan tram.
+        auto pctDiff = [](const QImage& a, const QImage& b, const QRect& R, bool outside) -> double {
+            if (a.size() != b.size()) return -1;
+            long long n = 0, d = 0;
+            for (int y = 0; y < a.height(); ++y)
+                for (int x = 0; x < a.width(); ++x) {
+                    const bool inR = R.contains(x, y);
+                    if (inR == outside) continue;
+                    ++n;
+                    const QRgb pa = a.pixel(x, y), pb = b.pixel(x, y);
+                    if (qAbs(qRed(pa) - qRed(pb)) + qAbs(qGreen(pa) - qGreen(pb)) + qAbs(qBlue(pa) - qBlue(pb)) > 16) ++d;
+                }
+            return n ? 100.0 * d / n : 0;
+        };
+        w.openFile(file, false);
+        if (!waitFor([&] { return w.probeOpenDocCount() >= 1; }, 120000)) fail("tep chua mo");
+        if (!waitFor([&] { return w.selftestPageReady(0) && w.selftestAnnotCount(0) >= 0; }, 120000)) fail("trang 1 chua san sang");
+        w.probeSetView(true, zoom, 1, std::nan(""), std::nan(""));
+        {
+            QElapsedTimer tz; tz.start(); QElapsedTimer hold; bool inBand = false; bool ok = false;
+            while (tz.elapsed() < 20000) {
+                pump(50);
+                const bool band = qAbs(w.selftestZoomPct() - zoom) <= 1.0;
+                if (band && !inBand) { inBand = true; hold.start(); }
+                if (!band) inBand = false;
+                if (inBand && hold.elapsed() >= 500) { ok = true; break; }
+            }
+            if (!ok) fail("zoom that khong dat");
+        }
+        pump(500);
+        QWidget* vp = w.selftestViewport();
+        if (!vp) fail("khong co viewport");
+        w.selftestSetTool(4);   // Rectangle
+        pump(300);
+        QPoint base(-1, -1);
+        const QRect vr = vp->rect();
+        for (int y = 0; y + 40 < vr.height() && base.x() < 0; y += 10)
+            for (int x = 0; x + 120 < vr.width() && base.x() < 0; x += 10)
+                if (w.selftestPageAt(QPoint(x, y)) == 0 && w.selftestPageAt(QPoint(x + 60, y + 20)) == 0)
+                    base = QPoint(x, y);
+        if (base.x() < 0) fail("khong co diem tren trang 1");
+        {
+            QImage prev; bool stable = false;
+            QElapsedTimer ts; ts.start();
+            while (ts.elapsed() < 15000 && !stable) {
+                pump(300);
+                const QImage cur = grabVp(vp);
+                stable = !prev.isNull() && cur == prev;
+                prev = cur;
+            }
+            if (!stable) fail("base khong on dinh");
+        }
+        if (!waitFor([&] { return w.selftestAnnotCount(0) >= 0; }, 30000)) fail("annot chua san sang (-1)");
+        const QImage img0 = grabVp(vp);   // 4trang: truoc khi ve
+        const int before = w.selftestAnnotCount(0);
+        const QPoint a = base, b = a + QPoint(60, 20);
+        const QRect R = QRect(a, b).normalized().adjusted(-3, -3, 3, 3);
+        QMouseEvent press(QEvent::MouseButtonPress, QPointF(a), QPointF(vp->mapToGlobal(a)), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(vp, &press);
+        QMouseEvent move(QEvent::MouseMove, QPointF(b), QPointF(vp->mapToGlobal(b)), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(vp, &move);
+        QMouseEvent release(QEvent::MouseButtonRelease, QPointF(b), QPointF(vp->mapToGlobal(b)), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(vp, &release);
+        if (!waitFor([&] { return w.selftestAnnotCount(0) >= before + 1; }, 60000)) fail("khung chua ve");
+        pump(1000);
+        const QImage imDraw = grabVp(vp);
+        QWidget* target = QApplication::focusWidget();
+        if (!target) target = &w;
+        // Chon vat vua ve (onAnnotPick o tam khung) roi Delete.
+        w.selftestSetTool(0);   // Pan (sidebar 0): chon doi tuong; Rectangle (4) chi tao khung moi
+        pump(300);
+        QMouseEvent pick(QEvent::MouseButtonPress, QPointF(a + QPoint(30, 10)), QPointF(vp->mapToGlobal(a + QPoint(30, 10))), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(vp, &pick);
+        QMouseEvent pickUp(QEvent::MouseButtonRelease, QPointF(a + QPoint(30, 10)), QPointF(vp->mapToGlobal(a + QPoint(30, 10))), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(vp, &pickUp);
+        pump(300);
+        if (w.selftestSelIdx() < 0) fail("chua chon duoc khung (selIdx<0)");
+        QKeyEvent kd(QEvent::KeyPress, Qt::Key_Delete, Qt::NoModifier);
+        QApplication::sendEvent(target, &kd);
+        const bool deleted = waitFor([&] { return w.selftestAnnotCount(0) <= before; }, 10000);
+        pump(1000);
+        const QImage imDel = grabVp(vp);
+        const double delIn = pctDiff(imDraw, imDel, R, false);
+        const double delOut = pctDiff(img0, imDel, R, true);
+        if (!deleted || delIn <= 5.0) {
+            std::printf("XOA_TRUOT: deleted=%d vung_xoa_doi=%.2f%% (<=5%%) zoom=%.0f before=%d sau=%d sel=%d\n", deleted ? 1 : 0, delIn, zoom, before, w.selftestAnnotCount(0), w.selftestSelIdx());
+            std::fflush(stdout); std::_Exit(3);
+        }
+        QKeyEvent ov(QEvent::ShortcutOverride, Qt::Key_Z, Qt::ControlModifier, QStringLiteral("z"));
+        QApplication::sendEvent(target, &ov);
+        QKeyEvent kz(QEvent::KeyPress, Qt::Key_Z, Qt::ControlModifier, QStringLiteral("z"));
+        QApplication::sendEvent(target, &kz);
+        const bool undone = waitFor([&] { return w.selftestAnnotCount(0) >= before + 1; }, 10000);
+        pump(1000);
+        const QImage imUndo = grabVp(vp);
+        const double undoOut = pctDiff(img0, imUndo, R, true);
+        if (const char* dir = std::getenv("TR_XOA_DIR")) {
+            const QString d = QString::fromLocal8Bit(dir);
+            img0.save(d + QStringLiteral("/x_base_%1.png").arg(static_cast<int>(zoom)));
+            imDraw.save(d + QStringLiteral("/x_draw_%1.png").arg(static_cast<int>(zoom)));
+            imDel.save(d + QStringLiteral("/x_del_%1.png").arg(static_cast<int>(zoom)));
+            imUndo.save(d + QStringLiteral("/x_undo_%1.png").arg(static_cast<int>(zoom)));
+        }
+        const bool pass = deleted && delOut <= 0.3 && undoOut <= 0.5 && undone;
+        std::printf("[xoa] zoom=%.0f zoomThat=%.2f vung_xoa_doi=%.2f%% 5xoa_ngoai=%.3f%% 6hoantac_ngoai=%.3f%% undone=%d pass=%d\n",
+                    zoom, w.selftestZoomPct(), delIn, delOut, undoOut, undone ? 1 : 0, pass ? 1 : 0);
+        std::printf("XOA-DONE\n"); std::fflush(stdout);
+        std::_Exit(pass ? 0 : 3);
+    }
+
+    // DE 28/12 muc 3: --tr-selftest-save-reopen <pdf-chep>
+    // Them 5 khung markup, Save, dong tab, mo lai ⇒ so annot phai bang nhau.
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--tr-selftest-save-reopen")) {
+        const QString file = QString::fromLocal8Bit(argv[2]);
+        MainWindow w;
+        w.resize(1600, 1000);
+        w.move(QPoint(40, 40));
+        w.show(); w.raise(); w.activateWindow();
+        auto pump = [](int ms) {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < ms) { QCoreApplication::processEvents(QEventLoop::AllEvents, 5); QThread::msleep(2); }
+        };
+        auto waitFor = [](const std::function<bool()>& cond, int timeoutMs) -> bool {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < timeoutMs) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                if (cond()) return true;
+                QThread::msleep(2);
+            }
+            return false;
+        };
+        auto fail = [](const QString& msg) {
+            std::printf("SAVEREOPEN-FAIL: %s\n", qPrintable(msg)); std::fflush(stdout); std::_Exit(3);
+        };
+        w.openFile(file, false);
+        if (!waitFor([&] { return w.probeOpenDocCount() >= 1 && w.selftestPageReady(0) && w.selftestAnnotCount(0) >= 0; }, 120000))
+            fail("tep chua mo");
+        w.probeSetView(true, 100.0, 1, std::nan(""), std::nan(""));
+        pump(500);
+        if (!waitFor([&] { return w.selftestAnnotCount(0) >= 0; }, 60000)) fail("annot trang 1 chua san sang");
+        const int n0 = w.selftestAnnotCount(0);
+        const QColor red(230, 0, 0);
+        // Ve k khung (toa do lech theo chi so base+i), cho tung khung xong.
+        auto drawK = [&](int k, int base) {
+            for (int i = 0; i < k; ++i) {
+                const QString r = w.probeAddMarkup(0, QStringLiteral("rectangle"),
+                                                   QRectF(80 + (base + i) * 60, 120 + (base + i) * 40, 50, 30), red);
+                if (r != QLatin1String("ok")) fail(QStringLiteral("them khung %1 loi: %2").arg(i + 1).arg(r));
+                pump(300);
+            }
+        };
+        // Save, dong tab, mo lai; tra ve so annot trang 1 sau khi san sang.
+        auto saveCloseReopen = [&](const QString& tag) -> int {
+            QString err;
+            if (!w.probeSaveViaGuiAsync(&err)) fail(QStringLiteral("%1 save loi: %2").arg(tag, err));
+            pump(300);
+            w.probeCloseTab(0);
+            if (!waitFor([&] { return w.probeOpenDocCount() == 0; }, 30000)) fail(tag + ": dong tab khong xong");
+            pump(300);
+            w.openFile(file, false);
+            if (!waitFor([&] { return w.probeOpenDocCount() >= 1 && w.selftestPageReady(0) && w.selftestAnnotCount(0) >= 0; }, 120000))
+                fail(tag + ": mo lai khong xong");
+            pump(500);
+            // Sau mo lai, annot trang 1 co the bi bo qua tam thoi: cho san sang roi moi doc.
+            if (!waitFor([&] { return w.selftestAnnotCount(0) >= 0; }, 60000)) fail(tag + ": annot sau mo lai chua san sang");
+            return w.selftestAnnotCount(0);
+        };
+        // PHA A (DE 28/12 07h45 muc 3a): 5 markup lien tiep, Save NGAY (khong undo) => mo lai phai du 5.
+        drawK(5, 0);
+        if (!waitFor([&] { return w.probeMarkupPending() == 0 && w.selftestAnnotCount(0) == n0 + 5; }, 30000))
+            fail(QStringLiteral("pha A truoc save: n0=%1 n1=%2 pending=%3 state=[%4], can +5").arg(n0).arg(w.selftestAnnotCount(0)).arg(w.probeMarkupPending()).arg(w.probeAnnotState()));
+        const int a1 = w.selftestAnnotCount(0);
+        const int a2 = saveCloseReopen(QStringLiteral("A"));
+        const bool passA = (a1 == n0 + 5) && (a2 == a1);
+        std::printf("SAVEREOPEN-A n0=%d n1=%d n2=%d %s\n", n0, a1, a2, passA ? "PASS" : "FAIL");
+        std::fflush(stdout);
+        // PHA B (muc 3b): tren file da co n0+5, them 5 ve, 2 undo => con +3; Save, mo lai phai con +3.
+        const int b0 = a2;
+        drawK(5, 5);
+        if (!waitFor([&] { return w.probeMarkupPending() == 0 && w.selftestAnnotCount(0) == b0 + 5; }, 30000))
+            fail(QStringLiteral("pha B truoc undo: b0=%1 n=%2 pending=%3").arg(b0).arg(w.selftestAnnotCount(0)).arg(w.probeMarkupPending()));
+        const QString undoLog = w.probeUndoRedoCounts(2, 0);
+        std::printf("SAVEREOPEN-B undo: %s\n", qPrintable(undoLog)); std::fflush(stdout);
+        if (!waitFor([&] { return w.probeMarkupPending() == 0 && w.selftestAnnotCount(0) == b0 + 3; }, 30000))
+            fail(QStringLiteral("pha B sau 2 undo: b0=%1 n=%2, can +3 (%3)").arg(b0).arg(w.selftestAnnotCount(0)).arg(undoLog));
+        const int b1 = w.selftestAnnotCount(0);
+        const int b2 = saveCloseReopen(QStringLiteral("B"));
+        const bool passB = (b1 == b0 + 3) && (b2 == b1);
+        std::printf("SAVEREOPEN-B b0=%d n1=%d n2=%d (ky vong b0+3) %s\n", b0, b1, b2, passB ? "PASS" : "FAIL");
+        const bool pass = passA && passB;
+        std::printf("SAVEREOPEN-DONE %s\n", pass ? "PASS" : "FAIL"); std::fflush(stdout);
+        std::_Exit(pass ? 0 : 3);
+    }
+
+    // DE 28/12 muc 1: --tr-selftest-delete-markup <pdf> <zoom> [focus-pct]
+    // Phim Delete / Ctrl+Z gui bang QKeyEvent (trSelftestKeyClick) vao widget co tieu diem that (khop QAction scDelete).
+    // focus-pct: dat tieu diem vao o nhap % truoc, dung nhu nguoi dung vua go 100 roi bam khung.
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--tr-selftest-delete-markup")) {
+        const QString file = QString::fromLocal8Bit(argv[2]);
+        const double zoom = QString::fromLocal8Bit(argv[3]).toDouble();
+        const bool focusPct = argc >= 5 && QString::fromLocal8Bit(argv[4]) == QLatin1String("focus-pct");
+        MainWindow w;
+        w.resize(1600, 1000);
+        w.move(QPoint(40, 40));
+        w.show(); w.raise(); w.activateWindow();
+        auto pump = [](int ms) {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < ms) { QCoreApplication::processEvents(QEventLoop::AllEvents, 5); QThread::msleep(2); }
+        };
+        auto waitFor = [](const std::function<bool()>& cond, int timeoutMs) -> bool {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < timeoutMs) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                if (cond()) return true;
+                QThread::msleep(2);
+            }
+            return false;
+        };
+        auto fail = [](const char* msg) {
+            std::printf("DELMK-FAIL: %s\n", msg); std::fflush(stdout); std::_Exit(3);
+        };
+        auto grabVp = [](QWidget* vp) -> QImage { return vp->grab().toImage().convertToFormat(QImage::Format_RGB32); };
+        auto pctDiff = [](const QImage& a, const QImage& b, const QRect& R, bool outside) -> double {
+            if (a.size() != b.size()) return -1;
+            long long n = 0, d = 0;
+            for (int y = 0; y < a.height(); ++y)
+                for (int x = 0; x < a.width(); ++x) {
+                    if (R.contains(x, y) == outside) continue;
+                    ++n;
+                    const QRgb pa = a.pixel(x, y), pb = b.pixel(x, y);
+                    if (qAbs(qRed(pa) - qRed(pb)) + qAbs(qGreen(pa) - qGreen(pb)) + qAbs(qBlue(pa) - qBlue(pb)) > 16) ++d;
+                }
+            return n ? 100.0 * d / n : 0;
+        };
+        w.openFile(file, false);
+        if (!waitFor([&] { return w.probeOpenDocCount() >= 1; }, 120000)) fail("tep chua mo");
+        if (!waitFor([&] { return w.selftestPageReady(0) && w.selftestAnnotCount(0) >= 0; }, 120000)) fail("trang 1 chua san sang");
+        w.probeSetView(true, zoom, 1, std::nan(""), std::nan(""));
+        {
+            QElapsedTimer tz; tz.start(); QElapsedTimer hold; bool inBand = false; bool ok = false;
+            while (tz.elapsed() < 20000) {
+                pump(50);
+                const bool band = qAbs(w.selftestZoomPct() - zoom) <= 1.0;
+                if (band && !inBand) { inBand = true; hold.start(); }
+                if (!band) inBand = false;
+                if (inBand && hold.elapsed() >= 500) { ok = true; break; }
+            }
+            if (!ok) fail("zoom that khong dat");
+        }
+        pump(500);
+        QWidget* vp = w.selftestViewport();
+        if (!vp) fail("khong co viewport");
+        w.selftestSetTool(4);
+        pump(300);
+        QPoint base(-1, -1);
+        const QRect vr = vp->rect();
+        for (int y = 0; y + 40 < vr.height() && base.x() < 0; y += 10)
+            for (int x = 0; x + 120 < vr.width() && base.x() < 0; x += 10)
+                if (w.selftestPageAt(QPoint(x, y)) == 0 && w.selftestPageAt(QPoint(x + 60, y + 20)) == 0)
+                    base = QPoint(x, y);
+        if (base.x() < 0) fail("khong co diem tren trang 1");
+        {
+            QImage prev; bool stable = false;
+            QElapsedTimer ts; ts.start();
+            while (ts.elapsed() < 15000 && !stable) {
+                pump(300);
+                const QImage cur = grabVp(vp);
+                stable = !prev.isNull() && cur == prev;
+                prev = cur;
+            }
+            if (!stable) fail("base khong on dinh");
+        }
+        if (!waitFor([&] { return w.selftestAnnotCount(0) >= 0; }, 30000)) fail("annot chua san sang");
+        const QImage img0 = grabVp(vp);
+        const int before = w.selftestAnnotCount(0);
+        const QPoint a = base, b = a + QPoint(60, 20);
+        const QRect R = QRect(a, b).normalized().adjusted(-3, -3, 3, 3);
+        QMouseEvent press(QEvent::MouseButtonPress, QPointF(a), QPointF(vp->mapToGlobal(a)), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(vp, &press);
+        QMouseEvent move(QEvent::MouseMove, QPointF(b), QPointF(vp->mapToGlobal(b)), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(vp, &move);
+        QMouseEvent release(QEvent::MouseButtonRelease, QPointF(b), QPointF(vp->mapToGlobal(b)), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(vp, &release);
+        if (!waitFor([&] { return w.selftestAnnotCount(0) >= before + 1; }, 60000)) fail("khung chua ve");
+        pump(1000);
+        const QImage imDraw = grabVp(vp);
+        // Chon khung vua ve (Pan = 0), roi dat tieu diem.
+        w.selftestSetTool(0);
+        pump(300);
+        const QPoint pk = a + QPoint(30, 10);
+        QMouseEvent pick(QEvent::MouseButtonPress, QPointF(pk), QPointF(vp->mapToGlobal(pk)), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(vp, &pick);
+        QMouseEvent pickUp(QEvent::MouseButtonRelease, QPointF(pk), QPointF(vp->mapToGlobal(pk)), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(vp, &pickUp);
+        pump(300);
+        if (w.selftestSelIdx() < 0) fail("chua chon duoc khung (selIdx<0)");
+        if (focusPct) {
+            QLineEdit* pct = nullptr;
+            for (auto* le : w.findChildren<QLineEdit*>()) if (le->text().endsWith(QLatin1Char('%'))) { pct = le; break; }
+            if (!pct) fail("khong tim thay o nhap %");
+            pct->setText(QString::number(qRound(zoom)) + QLatin1Char('%'));
+            pct->setFocus();
+            pump(100);
+            trSelftestKeyClick(pct, Qt::Key_Return);   // nguoi dung go 100 + Enter (editingFinished)
+            pump(300);
+        } else {
+            vp->setFocus();
+        }
+        pump(200);
+        QWidget* focus = QApplication::focusWidget();
+        std::printf("FOCUS-TRUOC-DELETE: %s\n", focus ? focus->metaObject()->className() : "null"); std::fflush(stdout);
+        trSelftestKeyClick(focus ? focus : vp, Qt::Key_Delete);
+        const bool deleted = waitFor([&] { return w.selftestAnnotCount(0) <= before; }, 4000);
+        pump(1000);
+        const QImage imDel = grabVp(vp);
+        const double delIn = pctDiff(imDraw, imDel, R, false);
+        const double delOut = pctDiff(img0, imDel, R, true);
+        const int afterDel = w.selftestAnnotCount(0);
+        if (!deleted || delIn <= 5.0) {
+            std::printf("DELMK-FAIL: phim Delete khong xoa markup zoom=%.0f focus=%s before=%d sau=%d vung_xoa_doi=%.2f%%\n",
+                        zoom, focus ? focus->metaObject()->className() : "null", before, afterDel, delIn);
+            std::fflush(stdout); std::_Exit(3);
+        }
+        QWidget* focus2 = QApplication::focusWidget();
+        if (!focus2) focus2 = vp;
+        trSelftestKeyClick(focus2, Qt::Key_Z, Qt::ControlModifier);
+        const bool undone = waitFor([&] { return w.selftestAnnotCount(0) >= before + 1; }, 10000);
+        pump(1000);
+        const QImage imUndo = grabVp(vp);
+        const double undoOut = pctDiff(img0, imUndo, R, true);
+        const bool pass = deleted && delIn > 5.0 && delOut <= 0.3 && undone && undoOut <= 0.5;
+        std::printf("[delmk] zoom=%.0f zoomThat=%.2f focus=%s before=%d sauXoa=%d sauHoanTac=%d vung_xoa_doi=%.2f%% ngoai_xoa=%.3f%% ngoai_hoantac=%.3f%% pass=%d\n",
+                    zoom, w.selftestZoomPct(), focus ? focus->metaObject()->className() : "null",
+                    before, afterDel, w.selftestAnnotCount(0), delIn, delOut, undoOut, pass ? 1 : 0);
+        std::printf("DELMK-DONE\n"); std::fflush(stdout);
+        std::_Exit(pass ? 0 : 3);
+    }
+
+    // CEO 28/12 (owner: BO nut Feedback): --tr-selftest-nut-feedback <thu muc ra>
+    // Giao dien khong con nut Feedback o moi be rong; in kem nut nao roi vao "»".
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--tr-selftest-nut-feedback")) {
+        MainWindow w;
+        w.show();
+        if (argc >= 4) {   // co tep mo: thanh cong cu day du nut
+            w.openFile(QString::fromLocal8Bit(argv[3]), false);
+            QElapsedTimer o; o.start();
+            while (o.elapsed() < 20000 && !(w.probeOpenDocCount() >= 1 && w.selftestPageReady(0))) { QCoreApplication::processEvents(QEventLoop::AllEvents, 5); QThread::msleep(2); }
+        }
+        bool all = true;
+        for (int width : {1100, 1280, 1366, 1536, 1920}) {
+            w.resize(width, 700);
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < 1200) { QCoreApplication::processEvents(QEventLoop::AllEvents, 5); QThread::msleep(2); }
+            QStringList hidden, overflow; bool fb = false;
+            for (QToolBar* bar : w.findChildren<QToolBar*>()) {
+                if (!bar->isVisible()) continue;
+                for (QAction* act : bar->actions()) {
+                    QWidget* b = bar->widgetForAction(act);
+                    if (!b || act->isSeparator() || !act->isVisible()) continue;
+                    if (!b->isVisible()) hidden << (act->text().isEmpty() ? b->objectName() : act->text());
+                }
+                // 28/12: nut "»" (qt_toolbar_ext_button) hien khi thanh tran; liet ke de khong bao "tran=[]" gia.
+                int shownActs = 0, allActs = 0;
+                for (QAction* act : bar->actions()) {
+                    if (act->isSeparator()) continue;
+                    ++allActs;
+                    if (QWidget* b = bar->widgetForAction(act)) if (b->isVisible()) ++shownActs;
+                }
+                QString name = bar->objectName().isEmpty() ? bar->windowTitle() : bar->objectName();
+                overflow << QStringLiteral("%1:%2/%3").arg(name).arg(shownActs).arg(allActs);
+                for (QToolButton* ext : bar->findChildren<QToolButton*>(QStringLiteral("qt_toolbar_ext_button")))
+                    overflow << QStringLiteral("ext=%1").arg(ext->isVisible() ? 1 : 0);
+            }
+            fb = w.findChild<QToolButton*>(QStringLiteral("feedbackButton")) != nullptr;
+            all = all && !fb;
+            // CEO 28/12 11h05 muc 2: nut "Edit PDF Pro" phai hien day du nhan (khong bi cat) o 1280/1366.
+            QToolButton* entryBtn = w.findChild<QToolButton*>(QStringLiteral("contentEditEntryButton"));
+            const bool entryOk = entryBtn && entryBtn->isVisible() && entryBtn->text() == QStringLiteral("Edit PDF Pro")
+                && entryBtn->width() >= entryBtn->sizeHint().width();
+            if (width == 1280 || width == 1366) all = all && entryOk;
+            std::printf("NUT-FB rong=%d that=%d feedback=%d entry=%s entryW=%d entryHint=%d tran=[%s] ovf=[%s]\n", width, w.width(), int(fb),
+                        entryOk ? "ok" : "CAT", entryBtn ? entryBtn->width() : -1, entryBtn ? entryBtn->sizeHint().width() : -1,
+                        hidden.join(QStringLiteral(", ")).toUtf8().constData(),
+                        overflow.join(QStringLiteral(", ")).toUtf8().constData());
+            w.grab(QRect(0, 0, w.width(), 130)).save(QString::fromLocal8Bit(argv[2]) + QStringLiteral("/fb_%1.png").arg(width));
+        }
+        std::fflush(stdout);
+        std::_Exit(all ? 0 : 3);
+    }
+
+    // CEO 28/12 (owner bao vung trang ben phai trang): --tr-selftest-mep-trang <tep.pdf> <zoom> <ra.png>
+    // Chup khung nhin sau khi o ve xong; kich ban ngoai do be rong vung trang so voi be rong trang.
+    if (argc >= 5 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--tr-selftest-mep-trang")) {
+        MainWindow w;
+        w.resize(1900, 1000);
+        w.show();
+        auto pump = [](int ms) {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < ms) { QCoreApplication::processEvents(QEventLoop::AllEvents, 5); QThread::msleep(2); }
+        };
+        w.openFile(QString::fromLocal8Bit(argv[2]), false);
+        QElapsedTimer t; t.start();
+        while (t.elapsed() < 30000 && !(w.probeOpenDocCount() >= 1 && w.selftestPageReady(0) && w.selftestAnnotCount(0) >= 0)) pump(50);
+        const double z = QString::fromLocal8Bit(argv[3]).toDouble();
+        w.raise(); w.activateWindow();
+        pump(2500);   // cho fit ban dau xong, neu khong no de len zoom vua dat
+        for (int i = 0; i < 6; ++i) { w.probeSetView(true, z, 2, std::nan(""), std::nan("")); pump(800); if (qAbs(w.selftestZoomPct() - z) <= 1.0) break; }
+        pump(4000);
+        QWidget* vp = w.selftestViewport();
+        const bool ok = vp && w.probeGrabView().save(QString::fromLocal8Bit(argv[4]));
+        std::printf("MEP-TRANG zoom=%.2f anh=%d\n", w.selftestZoomPct(), int(ok)); std::fflush(stdout);
+        std::_Exit(ok ? 0 : 3);
+    }
+
+    // DE 28/12 muc 2: --tr-selftest-zoom-hold <tep.pdf> <zoom>
+    // Mo tep, dat zoom THAT (probeSetView sau selftestPageReady, cung cach usharp), cho zoomThat trong
+    // ±1 % giu 500 ms, roi GIU app chay (app.exec) de du_net.ps1 thao tac that. Khong dat dung ⇒ USHARP-FAIL-style exit 3.
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--tr-selftest-zoom-hold")) {
+        const QString file = QString::fromLocal8Bit(argv[2]);
+        const double zoom = QString::fromLocal8Bit(argv[3]).toDouble();
+        MainWindow w;
+        w.resize(1600, 1000);
+        w.move(QPoint(40, 40));
+        w.show();
+        w.raise();
+        w.activateWindow();
+        auto pump = [](int ms) {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < ms) { QCoreApplication::processEvents(QEventLoop::AllEvents, 5); QThread::msleep(2); }
+        };
+        auto waitFor = [&pump](const std::function<bool()>& cond, int timeoutMs) -> bool {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < timeoutMs) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                if (cond()) return true;
+                QThread::msleep(2);
+            }
+            return false;
+        };
+        w.openFile(file, false);
+        if (!waitFor([&] { return w.probeOpenDocCount() >= 1; }, 120000)) {
+            std::printf("ZOOM-HOLD-FAIL: tep chua mo\n"); std::fflush(stdout); std::_Exit(3);
+        }
+        if (!waitFor([&] { return w.selftestPageReady(0) && w.selftestAnnotCount(0) >= 0; }, 120000)) {
+            std::printf("ZOOM-HOLD-FAIL: trang 1 chua san sang\n"); std::fflush(stdout); std::_Exit(3);
+        }
+        w.probeSetView(true, zoom, 1, std::nan(""), std::nan(""));
+        QElapsedTimer tz; tz.start();
+        QElapsedTimer hold; bool inBand = false; bool ok = false;
+        while (tz.elapsed() < 20000) {
+            pump(50);
+            const bool band = qAbs(w.selftestZoomPct() - zoom) <= 1.0;
+            if (band && !inBand) { inBand = true; hold.start(); }
+            if (!band) inBand = false;
+            if (inBand && hold.elapsed() >= 500) { ok = true; break; }
+        }
+        if (!ok) {
+            std::printf("ZOOM-HOLD-FAIL: zoom that %.2f khong ve %.0f %% trong 20 s\n", w.selftestZoomPct(), zoom);
+            std::fflush(stdout); std::_Exit(3);
+        }
+        std::printf("ZOOM-HOLD-OK zoom=%.0f zoomThat=%.2f\n", zoom, w.selftestZoomPct());
+        // YEU_CAU_XOA_100: tuy chon <trang> <x1> <y1> <x2> <y2> (toa do PDF): ve 1 Rectangle roi chon no bang selftestPick.
+        if (argc >= 9) {
+            const int pg = QString::fromLocal8Bit(argv[4]).toInt();
+            const QPointF pa(QString::fromLocal8Bit(argv[5]).toDouble(), QString::fromLocal8Bit(argv[6]).toDouble());
+            const QPointF pb(QString::fromLocal8Bit(argv[7]).toDouble(), QString::fromLocal8Bit(argv[8]).toDouble());
+            const bool ready = waitFor([&] { return w.selftestPageReady(pg) && w.selftestAnnotCount(pg) >= 0; }, 60000);
+            const int before = w.selftestAnnotCount(pg);
+            w.selftestAddRect(pg, pa, pb);
+            const bool added = waitFor([&] { return w.selftestAnnotCount(pg) == before + 1; }, 30000);
+            std::printf("ANNOT-PRE page=%d ready=%d before=%d after=%d\n", pg, ready ? 1 : 0, before, w.selftestAnnotCount(pg));
+            w.selftestSetTool(0);
+            if (added) w.selftestPick(pg, (pa + pb) / 2.0);
+            const bool sel = added && waitFor([&] { return w.selftestSelIdx() >= 0; }, 10000);
+            std::printf("ANNOT-ADD page=%d added=%d sel=%d selIdx=%d\n", pg, added ? 1 : 0, sel ? 1 : 0, w.selftestSelIdx());
+            std::fflush(stdout);
+        }
+        // YEU_CAU_XOA_100: in tam moi annot trang 0 theo TOA DO CUA SO (cung he voi du_net Bam x y).
+        // Dong: ANNOT-CENTER idx=<i> type=<loai> x=<x> y=<y>; x=-1 y=-1 neu chua hien tren viewport.
+        if (QWidget* vp = w.selftestViewport()) {
+            const int nAnn = w.selftestAnnotCount(0);
+            std::printf("ANNOT-COUNT n=%d vp=1\n", nAnn);
+            for (int i = 0; i < nAnn; ++i) {
+                const QPointF c = w.selftestCmtCenterInViewport(0, i);
+                const QString ty = w.selftestAnnotType(0, i);
+                if (c.x() > 1e8) { std::printf("ANNOT-CENTER idx=%d type=%s x=-1 y=-1\n", i, qPrintable(ty)); continue; }
+                const QPoint wp = vp->mapTo(&w, c.toPoint());
+                std::printf("ANNOT-CENTER idx=%d type=%s x=%d y=%d\n", i, qPrintable(ty), wp.x(), wp.y());
+            }
+        } else {
+            std::printf("ANNOT-COUNT n=%d vp=0\n", w.selftestAnnotCount(0));
+        }
+        std::fflush(stdout);
+        // DE 28/12 muc 2 @100%: in so annot trang 0 dinh ky (moi 500 ms, 60 lan) de biet Delete co xoa khung hay khong.
+        // Dong: ANNOT-LIVE t=<ms> n=<so annot> sel=<selIdx>. Khong thay doi trang thai app.
+        QElapsedTimer liveT; liveT.start();
+        QTimer liveTimer;
+        int liveTicks = 0;
+        QObject::connect(&liveTimer, &QTimer::timeout, [&] {
+            std::printf("ANNOT-LIVE t=%lld n=%d sel=%d\n", static_cast<long long>(liveT.elapsed()), w.selftestAnnotCount(0), w.selftestSelIdx());
+            std::fflush(stdout);
+            if (++liveTicks >= 60) liveTimer.stop();
+        });
+        liveTimer.start(500);
+        return QApplication::exec();   // giu app de du_net.ps1 thao tac; tat bang Stop-Process
+    }
+
+    // DE 28/12 muc 1: --tr-selftest-pg2z <tep.pdf> [vong=10]
+    // Mo tep, lap: trang 2 @100 % -> cho 700 ms -> trang 2 @200 % -> cho 700 ms. Sap thi tien trinh chet
+    // (rc != 0), khong in dong "PG2Z-DONE". Chi dung cho tien trinh tu mo.
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--tr-selftest-pg2z")) {
+        const QString file = QString::fromLocal8Bit(argv[2]);
+        const int rounds = (argc >= 4) ? QString::fromLocal8Bit(argv[3]).toInt() : 10;
+        MainWindow w;
+        w.resize(1400, 900);
+        w.move(QPoint(40, 40));
+        w.show();
+        w.raise();
+        w.activateWindow();
+        auto pump = [](int ms) {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < ms) { QCoreApplication::processEvents(QEventLoop::AllEvents, 5); QThread::msleep(5); }
+        };
+        w.openFile(file, false);
+        {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < 120000 && w.probeOpenDocCount() < 1) pump(5);
+        }
+        pump(3000);
+        if (w.probePageCount() < 2) { std::printf("PG2Z-FAIL: tep co < 2 trang\n"); std::fflush(stdout); std::_Exit(2); }
+        for (int r = 1; r <= rounds; ++r) {
+            w.probeSetView(true, 100.0, 2, std::nan(""), std::nan(""));
+            pump(700);
+            w.probeSetView(true, 200.0, 2, std::nan(""), std::nan(""));
+            pump(700);
+            std::printf("PG2Z-ROUND %d/%d ok\n", r, rounds);
+            std::fflush(stdout);
+        }
+        std::printf("PG2Z-DONE\n");
+        std::fflush(stdout);
+        if (qEnvironmentVariableIsSet("PG2Z_NORMAL")) {
+            // Thoat binh thuong: dong cua so, de cac huy/giai phong cua app (duong dump sap) chay.
+            w.close();
+            pump(1500);
+            std::printf("PG2Z-NORMAL-EXIT\n");
+            std::fflush(stdout);
+            return 0;
+        }
+        std::_Exit(0);
+    }
+
+    // DE 27/12 (loi 10): --tr-selftest-thumbtab <f1> <f2> [f3 f4 ...] [-n vong]
+    // Mo cac tep thanh tab, doi tab qua lai (vong mac dinh 10), anh thumbnail trang 1
+    // cua moi tab phai giong anh ghi nhan lan dau (hash). Tab cu/anh muon ⇒ FAIL.
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--tr-selftest-thumbtab")) {
+        QStringList files;
+        int rounds = 10;
+        bool solo = false;   // -solo: chi mo tep dau tien, in hash (tham chieu dung, khong co tab khac)
+        for (int i = 2; i < argc; ++i) {
+            const QString a = QString::fromLocal8Bit(argv[i]);
+            if (a == QLatin1String("-n") && i + 1 < argc) { rounds = QString::fromLocal8Bit(argv[++i]).toInt(); continue; }
+            if (a == QLatin1String("-solo")) { solo = true; continue; }
+            files << a;
+        }
+        if (solo && files.size() > 1) files = QStringList{files.first()};
+        // TR_THUMB_REF=h0,h1,...: tham chieu CO DINH (hash lay luc -solo), khong lay tu vong dau tien.
+        const QStringList fixedRef = qEnvironmentVariable("TR_THUMB_REF").split(QLatin1Char(','), Qt::SkipEmptyParts);
+        const QString refDir = qEnvironmentVariable("TR_THUMB_REFDIR");
+        // DE 27/12 (loi 6, buoc 3): dem dong [tvhole] trong ca vong doi tab (chi do, khong doi hanh vi). Can TR_TILE_DIAG=1.
+        static QAtomicInt s_tabHole(0);
+        static QtMessageHandler s_tabPrevHandler = qInstallMessageHandler([](QtMsgType t, const QMessageLogContext& c, const QString& m) {
+            if (m.startsWith(QLatin1String("[tvhole]"))) s_tabHole.fetchAndAddRelaxed(1);
+            if (s_tabPrevHandler) s_tabPrevHandler(t, c, m);
+        });
+        MainWindow w;
+        w.resize(1400, 900);
+        w.move(QGuiApplication::platformName() == QLatin1String("offscreen") ? QPoint(0, 0) : QPoint(-32000, -32000));
+        w.show();
+        for (const QString& f : files) {
+            w.openFile(f, false);
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < 120000 && w.probeOpenDocCount() < files.indexOf(f) + 1) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                QThread::msleep(5);
+            }
+        }
+        auto pump = [](int ms) {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < ms) { QCoreApplication::processEvents(QEventLoop::AllEvents, 5); QThread::msleep(5); }
+        };
+        // DE 27/12 (loi 10): TR_THUMB_INIT_MS = cho sau khi mo tep (mac dinh 3000);
+        // TR_THUMB_SWITCH_MS = cho sau moi lan doi tab trong VONG DO (mac dinh 1500).
+        // Dat 200/500/1000 de doi tab khi thumbnail tab kia chua ve xong.
+        const int initMs = qEnvironmentVariable("TR_THUMB_INIT_MS", QStringLiteral("3000")).toInt();
+        const int switchMs = qEnvironmentVariable("TR_THUMB_SWITCH_MS", QStringLiteral("1500")).toInt();
+        pump(initMs);
+        // Chot anh khi da on dinh (cung hash qua 4 lan lay, cach 300 ms): tranh anh nhap (draft).
+        // DE 27/12 (loi 10): hash SHA1 nhay voi tung diem anh antialias (cung noi dung, khac hash).
+        // Vi vay ngoai hash, moi lan chot anh con giu anh that de so sanh theo noi dung (sameImage).
+        QImage gotImg;
+        auto hashOf = [&](int ord, QString* why, int waitMs = 1500) -> QString {
+            w.probeActivateTab(ord);
+            pump(waitMs);
+            ThumbnailPanel* th = w.probeThumbPanel();
+            if (!th) { *why = "khong co ThumbnailPanel"; return {}; }
+            QElapsedTimer t; t.start();
+            QString last; int same = 0; QImage img;
+            gotImg = QImage();
+            QElapsedTimer stableT; stableT.start();
+            while (t.elapsed() < 40000) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                img = th->thumbnailForPage(0);
+                if (img.isNull()) { same = 0; last.clear(); stableT.restart(); QThread::msleep(10); continue; }
+                QImage c = img.convertToFormat(QImage::Format_ARGB32);
+                const QString h = QString::fromLatin1(QCryptographicHash::hash(
+                    QByteArray(reinterpret_cast<const char*>(c.constBits()), static_cast<int>(c.sizeInBytes())),
+                    QCryptographicHash::Sha1).toHex());
+                if (h != last) { last = h; stableT.restart(); }
+                // On dinh = giu cung anh 3 s (anh nhap/anh cu tu tab khac khong on dinh lau nhu vay).
+                if (stableT.elapsed() >= 3000) { gotImg = img; if (qEnvironmentVariableIsSet("TR_THUMB_DUMP")) img.save(QStringLiteral("%1/tab%2_%3.png").arg(qEnvironmentVariable("TR_THUMB_DUMP")).arg(ord).arg(h.left(6))); return h + QStringLiteral("/%1x%2").arg(img.width()).arg(img.height()); }
+                pump(200);
+            }
+            *why = (last.isEmpty() ? QStringLiteral("thumbnail trang 1 khong co") : QStringLiteral("khong on dinh"))
+                   + QStringLiteral(" items=%1 pageCount=%2 listVisible=%3").arg(th->debugItemCount()).arg(w.probePageCount()).arg(th->debugListVisible());
+            return {};
+        };
+        QStringList ref;
+        QList<QImage> refImg;   // anh tham chieu theo tab (chi co khi khong dung TR_THUMB_REF)
+        // Cung noi dung: cung kich thuoc, lech muc xam trung binh < 6/255, va < 1 % diem lech > 96.
+        auto sameImage = [](const QImage& a, const QImage& b) -> bool {
+            if (a.isNull() || b.isNull() || a.size() != b.size()) return false;
+            const QImage x = a.convertToFormat(QImage::Format_Grayscale8), y = b.convertToFormat(QImage::Format_Grayscale8);
+            qint64 sum = 0; int big = 0; const int n = x.width() * x.height();
+            for (int r = 0; r < x.height(); ++r) {
+                const uchar* px = x.constScanLine(r); const uchar* py = y.constScanLine(r);
+                for (int c = 0; c < x.width(); ++c) {
+                    const int d = qAbs(int(px[c]) - int(py[c]));
+                    sum += d; if (d > 96) ++big;
+                }
+            }
+            return n > 0 && sum * 1.0 / n < 6.0 && big * 100.0 / n < 1.0;
+        };
+        int fails = 0;
+        if (solo) {
+            QString why;
+            const QString h = hashOf(0, &why);
+            std::printf("[thumbtab] SOLO hash=%s\n", qPrintable(h.isEmpty() ? QStringLiteral("LOI ") + why : h));
+            // DE 27/12 (loi 10): TR_THUMB_SAVEREF=<png> ghi anh tham chieu (mo tep mot minh) de so theo noi dung.
+            const QString saveRef = qEnvironmentVariable("TR_THUMB_SAVEREF");
+            if (!h.isEmpty() && !saveRef.isEmpty()) gotImg.save(saveRef);
+            std::fflush(stdout);
+            std::_Exit(h.isEmpty() ? 1 : 0);
+        }
+        if (!fixedRef.isEmpty()) {
+            ref = fixedRef;
+            for (int i = 0; i < files.size() && i < ref.size(); ++i)
+                std::printf("[thumbtab] ref tab=%d fixed=%s\n", i, qPrintable(ref[i].left(12)));
+        } else for (int i = 0; i < files.size(); ++i) {
+            QString why;
+            const QString h = hashOf(i, &why);
+            ref << h;
+            // TR_THUMB_REFDIR=<thu muc>: anh tham chieu = ref<i>.png (lay tu lan -solo rieng tung tep), khong lay trong phien nay.
+            refImg << (refDir.isEmpty() ? gotImg : QImage(refDir + QStringLiteral("/ref%1.png").arg(i)));
+            if (h.isEmpty()) { ++fails; std::printf("[thumbtab] ref tab=%d LOI %s pages=%d open=%d\n", i, qPrintable(why), w.probePageCount(), w.probeOpenDocCount()); }
+            else std::printf("[thumbtab] ref tab=%d hash=%s\n", i, qPrintable(h.mid(0,12) + QStringLiteral(" ") + h.section(QLatin1Char(0x2f),1)));
+        }
+        for (int r = 0; r < rounds; ++r) {
+            for (int i = 0; i < files.size(); ++i) {
+                QString why;
+                const QString h = hashOf(i, &why, switchMs);
+                // Co anh tham chieu ⇒ so theo noi dung; chi co hash (TR_THUMB_REF) ⇒ so hash.
+                const bool ok = !h.isEmpty() && (i < refImg.size() && !refImg[i].isNull()
+                                                     ? sameImage(gotImg, refImg[i])
+                                                     : h == ref[i]);
+                if (!ok) ++fails;
+                std::printf("[thumbtab] round=%d tab=%d %s hash=%s\n", r, i, ok ? "OK" : "SAI", qPrintable(h.mid(0,12) + QStringLiteral(" ") + h.section(QLatin1Char(0x2f),1)));
+            }
+        }
+        std::printf("[thumbtab] TONG fails=%d files=%d rounds=%d tvhole=%d\n", fails, files.size(), rounds, s_tabHole.loadRelaxed());
+        std::fflush(stdout);
+        std::_Exit(fails == 0 ? 0 : 1);
+    }
+
+    // DE 28/12 (muc 3): --tr-selftest-thumbtab-shot <thuMuc> <tepA> <tepB> [-n vong]
+    // Mo cac tep trong CHINH tien trinh nay, doi tab (probeActivateTab) moi vong, sau moi lan
+    // doi tab chup cot thumbnail (ThumbnailPanel::grab) ra PNG de nhin bang mat.
+    // Chi dung tien trinh tu mo (TR_TEST_INSTANCE=1), khong dong cham cua so nao khac.
+    if (argc >= 5 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--tr-selftest-thumbtab-shot")) {
+        const QString outDir = QString::fromLocal8Bit(argv[2]);
+        QStringList files;
+        int rounds = 5;
+        for (int i = 3; i < argc; ++i) {
+            const QString a = QString::fromLocal8Bit(argv[i]);
+            if (a == QLatin1String("-n") && i + 1 < argc) { rounds = QString::fromLocal8Bit(argv[++i]).toInt(); continue; }
+            files << a;
+        }
+        QDir().mkpath(outDir);
+        MainWindow w;
+        w.resize(1400, 900);
+        w.move(QGuiApplication::platformName() == QLatin1String("offscreen") ? QPoint(0, 0) : QPoint(-32000, -32000));
+        w.show();
+        for (const QString& f : files) {
+            w.openFile(f, false);
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < 120000 && w.probeOpenDocCount() < files.indexOf(f) + 1) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                QThread::msleep(5);
+            }
+        }
+        auto pumpShot = [](int ms) {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < ms) { QCoreApplication::processEvents(QEventLoop::AllEvents, 5); QThread::msleep(5); }
+        };
+        const int switchMs = qEnvironmentVariable("TR_THUMB_SWITCH_MS", QStringLiteral("1500")).toInt();
+        pumpShot(qEnvironmentVariable("TR_THUMB_INIT_MS", QStringLiteral("3000")).toInt());
+        for (int r = 0; r < rounds && !files.isEmpty(); ++r) {
+            const int ord = r % files.size();
+            w.probeActivateTab(ord);
+            pumpShot(switchMs);
+            ThumbnailPanel* th = w.probeThumbPanel();
+            if (!th) { std::printf("[thumbtab-shot] round=%d tab=%d KHONG CO ThumbnailPanel\n", r, ord); continue; }
+            const QPixmap px = th->grab();
+            const QString png = QStringLiteral("%1/shot%2_tab%3.png").arg(outDir).arg(r).arg(ord);
+            const bool saved = px.save(png);
+            std::printf("[thumbtab-shot] round=%d tab=%d file=%s size=%dx%d saved=%d png=%s\n",
+                        r, ord, qPrintable(QFileInfo(files.at(ord)).fileName()), px.width(), px.height(),
+                        saved ? 1 : 0, qPrintable(png));
+        }
+        std::fflush(stdout);
+        std::_Exit(0);
+    }
+
     if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--tr-selftest-note-delete")) {
         const QString file = QString::fromLocal8Bit(argv[2]);
         const int page = argc >= 4 ? QString::fromLocal8Bit(argv[3]).toInt() : 0;
@@ -2264,12 +3754,43 @@ static int trMainImpl(int argc, char* argv[]) {
         return CrossCheckDialog::probe(app.arguments().mid(2));
     }
 
+    // usage: --annot-cmp <pdf> : DE 27/12 (muc 1) doi chieu QPDF voi PDFium tung trang.
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--annot-cmp")) {
+        QTextStream out(stdout);
+        const QString path = QString::fromLocal8Bit(argv[2]);
+        PdfDocument::libAddRef();
+        FPDF_DOCUMENT doc = FPDF_LoadDocument(path.toUtf8().constData(), nullptr);
+        if (!doc) {
+            out << "CMP FAIL: khong mo duoc " << path << "\n";
+            out.flush();
+            PdfDocument::libRelease();
+            return 1;
+        }
+        int checked = 0, fallbacks = 0;
+        QStringList diffs;
+        int mism = 0;
+        {
+            AnnotationManager mgr;
+            mgr.setDocument(doc, path);
+            mism = trAnnotCompareQpdf(mgr, path, checked, fallbacks, diffs);
+        }
+        for (const QString& d : diffs) out << "  " << d << "\n";
+        out << "CMP pages=" << FPDF_GetPageCount(doc) << " checked=" << checked
+            << " fallback=" << fallbacks << " mismatch=" << mism << "\n";
+        out.flush();
+        trdoc::closeDocument(doc, "--annot-cmp/doc");
+        PdfDocument::libRelease();
+        return mism == 0 ? 0 : 1;
+    }
+
     // usage: --annot-selftest [out_dir]
     // Headless verify of the annotation pipeline: create a page, add one of each
     // shape at known coords, save, reopen, enumerate, render page 0 -> PNG.
     if (argc >= 2 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--annot-selftest")) {
         QTextStream out(stdout);
         QString dir = (argc >= 3) ? QString::fromLocal8Bit(argv[2]) : QDir::tempPath();
+        // Thu muc dich co the chua ton tai: tao truoc, neu khong SaveAs that bai ⇒ "got 0" gia.
+        QDir().mkpath(dir);
         QString pdfPath = dir + "/annot_selftest.pdf";
         QString pngPath = dir + "/annot_selftest.png";
 
@@ -6614,6 +8135,9 @@ static int trMainImpl(int argc, char* argv[]) {
         PdfRenderer rendererA;
         rendererA.setDocument(&docA);
         ThumbnailPanel panel;
+        // onPageReady chi dem "accepted" khi o trang nam trong vung hien thi ⇒ panel phai hien.
+        panel.resize(300, 700);
+        panel.show();
         panel.setDocument(&docA, &rendererA, &poolA, true);
 
         // Step 4: switch pool to pdfB, verify epoch advances
@@ -6674,8 +8198,17 @@ static int trMainImpl(int argc, char* argv[]) {
         quint64 epochC = poolA.epoch();
         panel.debugResetCounters();
         panel.setDocument(&docA, &rendererA, &poolA, false);
+        // DE 27/12 muc 2: pool mo lai ⇒ epoch moi ⇒ KHONG duoc nhanh thoat som (phai dung lai danh sach).
+        if (panel.debugEarlyReturnCount() != 0) {
+            out << "THUMBEPOCH: FAIL ca C: epoch doi ma van nhanh thoat som (early="
+                << panel.debugEarlyReturnCount() << ")\n";
+            out.flush(); return 1;
+        }
+        // Cung pool, cung epoch ⇒ phai nhanh thoat som.
+        panel.debugResetCounters();
+        panel.setDocument(&docA, &rendererA, &poolA, false);
         if (panel.debugEarlyReturnCount() != 1) {
-            out << "THUMBEPOCH: FAIL ca C khong cham duoc nhanh thoat som (early="
+            out << "THUMBEPOCH: FAIL ca C2 cung epoch khong nhanh thoat som (early="
                 << panel.debugEarlyReturnCount() << ")\n";
             out.flush(); return 1;
         }
@@ -6729,6 +8262,109 @@ static int trMainImpl(int argc, char* argv[]) {
             << " epochC=" << epochC << " epochD=" << epochD << "\n";
         out.flush();
         return 0;
+    }
+
+    // usage: --thumbtab-test <pdfA> <pdfB> [delayMs=200] [reps=20]
+    // DE 27/12 (loi 10): doi tab qua DUNG ContinuousView (view dung chung cua moi tab).
+    // Moi vong: mo X, cho delayMs (thumbnail X dang render), doi sang Y, cho thumb trang 0 cua Y.
+    // Tham chieu = ContinuousView RIENG chi mo Y (= "mo tep do mot minh"). Thumb nhan duoc phai gan
+    // tham chieu Y (lech TB < 3 %) va KHONG gan tham chieu X. Ket qua: so sai.
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--thumbtab-test")) {
+        QTextStream out(stdout);
+        const QString pA = QString::fromLocal8Bit(argv[2]);
+        const QString pB = QString::fromLocal8Bit(argv[3]);
+        const int delayMs = argc >= 5 ? QString::fromLocal8Bit(argv[4]).toInt() : 200;
+        const int reps = argc >= 6 ? QString::fromLocal8Bit(argv[5]).toInt() : 20;
+        const int kThumbW = 160;
+
+        PdfDocument docA, docB;
+        if (!docA.open(pA)) { out << "THUMBTAB: FAIL open " << pA << "\n"; out.flush(); return 1; }
+        if (!docB.open(pB)) { out << "THUMBTAB: FAIL open " << pB << "\n"; out.flush(); return 1; }
+        PdfRenderer rA, rB;
+        rA.setDocument(&docA);
+        rB.setDocument(&docB);
+
+        auto pumpMs = [](int ms) {
+            QEventLoop l; QTimer t; t.setSingleShot(true);
+            QObject::connect(&t, &QTimer::timeout, &l, &QEventLoop::quit);
+            t.start(ms); l.exec();
+        };
+        auto wantPages = [](PdfDocument& d) {
+            QVector<int> v; const int n = qMin(d.pageCount(), 12);
+            for (int i = 0; i < n; ++i) v.append(i);
+            return v;
+        };
+        // Lay anh thumb trang 0 cua mot view (tham chieu "mo tep mot minh").
+        auto gray = [](const QImage& im, int w, int h) {
+            return im.scaled(w, h, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                     .convertToFormat(QImage::Format_Grayscale8);
+        };
+        auto diffPct = [&](const QImage& a, const QImage& b) -> double {
+            if (a.isNull() || b.isNull()) return 100.0;
+            const int w = 160, h = qMax(1, int(std::round(160.0 * b.height() / b.width())));
+            const QImage ga = gray(a, w, h);
+            const QImage gb = gray(b, w, h);
+            double acc = 0;
+            for (int y = 0; y < h; ++y) {
+                const uchar* pa = ga.constScanLine(y);
+                const uchar* pb = gb.constScanLine(y);
+                for (int x = 0; x < w; ++x) acc += qAbs(int(pa[x]) - int(pb[x]));
+            }
+            return 100.0 * acc / (255.0 * w * h);
+        };
+
+        // Tham chieu noi dung: render thang trang 0 cua tung tep (cung nguoi that, PdfCompare::renderPage).
+        const QImage refA = pdfcmp::renderPage(pA, 0, 36);
+        const QImage refB = pdfcmp::renderPage(pB, 0, 36);
+        if (refA.isNull() || refB.isNull()) { out << "THUMBTAB: FAIL ref thumb null A=" << refA.isNull() << " B=" << refB.isNull() << "\n"; out.flush(); return 1; }
+        out << "THUMBTAB ref A " << refA.width() << "x" << refA.height() << " B " << refB.width() << "x" << refB.height()
+            << " delayMs=" << delayMs << " reps=" << reps << "\n";
+        out.flush();
+
+        ContinuousView cv; cv.resize(900, 1100); cv.show();
+        PdfDocument* cur = &docA; PdfRenderer* curR = &rA;
+        cv.setDocument(cur, curR);
+        int bad = 0, good = 0;
+        for (int rep = 0; rep < reps; ++rep) {
+            PdfDocument* nxt = (cur == &docA) ? &docB : &docA;
+            PdfRenderer* nxtR = (cur == &docA) ? &rB : &rA;
+            const QImage& refNxt = (nxt == &docB) ? refB : refA;
+            const QImage& refCur = (nxt == &docB) ? refA : refB;
+            cv.setThumbWish(wantPages(*cur), kThumbW);   // dang render tep hien tai
+            pumpMs(delayMs);                               // doi chua xong
+            // Doi tab: tep moi, cho thumb trang 0 cua TEP MOI.
+            QImage first; bool gotNew = false;
+            QEventLoop l;
+            auto conn = QObject::connect(&cv, &ContinuousView::thumbImageReady, &l,
+                [&](int pg, QImage img) {
+                    out << "THUMBTAB-SIG pg=" << pg << " isNxt=" << (cv.document() == nxt) << "\n"; out.flush();
+                    if (pg == 0 && !gotNew && cv.document() == nxt) { first = img; gotNew = true; l.quit(); }
+                });
+            QTimer guard; guard.setSingleShot(true);
+            QObject::connect(&guard, &QTimer::timeout, &l, &QEventLoop::quit);
+            guard.start(40000);
+            QTimer retry;
+            QObject::connect(&retry, &QTimer::timeout, [&]() { if (!gotNew) cv.setThumbWish(wantPages(*nxt), kThumbW); });
+            retry.start(2000);
+            cv.setDocument(nxt, nxtR);
+            cv.setThumbWish(wantPages(*nxt), kThumbW);
+            l.exec();
+            retry.stop();
+            QObject::disconnect(conn);
+            const double dNew = diffPct(first, refNxt);
+            const double dOld = diffPct(first, refCur);
+            const bool ok = gotNew && dNew < 3.0 && dNew <= dOld;
+            out << "THUMBTAB rep=" << rep << " to=" << (nxt == &docA ? "A" : "B")
+                << " got=" << gotNew << " diffNew=" << QString::number(dNew, 'f', 2)
+                << " diffOld=" << QString::number(dOld, 'f', 2) << (ok ? " OK" : " SAI") << "\n";
+            out.flush();
+            ok ? ++good : ++bad;
+            cur = nxt; curR = nxtR;
+        }
+        cv.setDocument(nullptr, nullptr);
+        out << "THUMBTAB RESULT good=" << good << " bad=" << bad << (bad == 0 ? " PASS" : " FAIL") << "\n";
+        out.flush();
+        return bad ? 1 : 0;
     }
 
     // usage: --thumbreload-test <pdfA> <pdfB>
@@ -7425,11 +9061,17 @@ static int trMainImpl(int argc, char* argv[]) {
             w.openFile(pdfPath);
             const qint64 openCallMs = tOpen.elapsed();
             qint64 pageMs = -1;
+            // DE 22/12 muc 3: "thay trang 1" = trang co noi dung (low-res/preview/net/vector, cung dinh nghia
+            // voi selftestPageReady). Trang nang khong bao gio co anh day du nen probePageHasImage treo 120 s.
+            qint64 contentMs = -1;
             while (tOpen.elapsed() < 120000) {
                 QCoreApplication::processEvents();
+                if (contentMs < 0 && w.selftestPageReady(0)) contentMs = tOpen.elapsed();
                 if (w.probePageHasImage(0)) { pageMs = tOpen.elapsed(); break; }
+                if (contentMs >= 0 && tOpen.elapsed() - contentMs > 3000) break;   // co noi dung: cho them 3 s roi thoi
                 QThread::msleep(5);
             }
+            if (pageMs < 0 && contentMs >= 0) pageMs = contentMs;
             QThread::msleep(700);                        // cho viec nen dung yen
 
             QElapsedTimer tClose;
@@ -7442,10 +9084,11 @@ static int trMainImpl(int argc, char* argv[]) {
                 if (w.probeOpenDocCount() == 0 && w.probeCloseJobs() == 0) { doneMs = tClose.elapsed(); break; }
                 QThread::msleep(5);
             }
-            say(QStringLiteral("PERF lap=%1 open_page_ms=%2 open_call_ms=%3 close_ui_ms=%4 close_done_ms=%5")
-                    .arg(lap).arg(pageMs).arg(openCallMs).arg(closeUiMs).arg(doneMs));
+            say(QStringLiteral("PERF lap=%1 open_page_ms=%2 content_ms=%6 open_call_ms=%3 close_ui_ms=%4 close_done_ms=%5")
+                    .arg(lap).arg(pageMs).arg(openCallMs).arg(closeUiMs).arg(doneMs).arg(contentMs));
             QThread::msleep(400);
         }
+        say(QStringLiteral("PERF UILOCK100 count=%1").arg(g_uiLockOver100().load()));   // DE 22/12 muc 2: phai 0
         say(QStringLiteral("PERF DONE"));
         return 0;
     }
@@ -11457,32 +13100,66 @@ static int trMainImpl(int argc, char* argv[]) {
         pump(1500);
         ThumbnailPanel* th = w.probeThumbPanel();
         if (!th || w.probePageCount() < 50) { out << "THUMB FAIL pages=" << w.probePageCount() << "\n"; out.flush(); return 2; }
-        // Cuon thanh thumbnail: tat ca QScrollArea con cua panel, dat den ty le trang 30/N.
+        // Do theo HINH HOC (khong ghi cung so trang): o ba vi tri cuon (dau, giua, cuoi) lay danh sach hang
+        // co visualItemRect giao viewport cua danh sach anh thu nho; moi hang do phai co anh.
         const int n = w.probePageCount();
-        for (QAbstractScrollArea* sa : th->findChildren<QAbstractScrollArea*>()) {
-            QScrollBar* vb = sa->verticalScrollBar();
-            if (vb && vb->maximum() > 0) vb->setValue(int(vb->maximum() * 30.0 / n));
+        const char* posName[3] = {"dau", "giua", "cuoi"};
+        const double posF[3] = {0.0, 0.5, 1.0};
+        int allHave = 0, allTotal = 0;
+        for (int k = 0; k < 3; ++k) {
+            for (QAbstractScrollArea* sa : th->findChildren<QAbstractScrollArea*>()) {
+                QScrollBar* vb = sa->verticalScrollBar();
+                if (vb && vb->maximum() > 0) vb->setValue(int(vb->maximum() * posF[k]));
+            }
+            pump(25000);
+            const QList<int> vis = th->debugVisibleRows();
+            QString seen, missing;
+            int have = 0;
+            for (int p : vis) {
+                seen += QString::number(p) + " ";
+                if (!th->thumbnailForPage(p).isNull()) ++have; else missing += QString::number(p) + " ";
+            }
+            out << "THUMB vitri=" << posName[k] << " thay=" << seen.trimmed() << "\n";
+            out << "THUMB vitri=" << posName[k] << " thieu=" << missing.trimmed() << " co_anh=" << have << "/" << vis.size() << "\n";
+            out.flush();
+            allHave += have; allTotal += vis.size();
         }
-        pump(25000);
-        // Dai HIEN THI: cac trang ma worker da nhan (log "thumb recv") nam quanh trang 30; do o trong dai 28..31.
-        int have = 0, total = 0;
-        QString missing;
-        for (int p = 29; p <= 32 && p < n; ++p) { ++total; if (!th->thumbnailForPage(p).isNull()) ++have; else missing += QString::number(p) + " "; }
-        out << "THUMB (band29-32) missingPages=" << missing.trimmed() << "\n"; out.flush();
         { QMutexLocker lk(&p28Mu); out << "P28 lines=" << p28Lines.size() << "\n"; for (const QString& s : p28Lines) out << "P28 " << s << "\n"; out.flush(); }
-        int offBand = 0;   // o ngoai dai hien thi co anh (vd trang 0..3 da cache) - chi bao cao, khong tinh
-        for (int p = 0; p < n; ++p) if ((p < 27 || p > 32) && !th->thumbnailForPage(p).isNull()) ++offBand;
         qInstallMessageHandler(prevLh);
         { QMutexLocker lk(&lhSiteMu); out << "LOCKSITE " << lhSiteMax << "\n"; }
         out << "LOCK maxHoldMs=" << lhMaxTh.load() << " lockwaitOver300=" << lwOverTh.load() << " lockwaitMaxMs=" << lwMaxTh.load() << "\n"; out.flush();
-        out << "THUMB pages=" << n << " band29-32=" << have << "/" << total << " offBandImg=" << offBand << "\n"; out.flush();
+        out << "THUMB pages=" << n << " hinhhoc_co_anh=" << allHave << "/" << allTotal << "\n"; out.flush();
         w.close();
-        return have == total ? 0 : 1;
+        return (allTotal > 0 && allHave == allTotal) ? 0 : 1;
     }
     // T3 (DE 19/12 muc 4): --guilock-probe <pdf> [edit:0|1] ⇒ dem dong "[guilock]" (GUI xin khoa PDFium) trong 10 s.
     // Ky vong Edit TAT: 0 dong/giay (timer khong chay). Chay voi TORREADER_GUILOCK=1.
     // T3 (DE 19/12, cô lập sập OCR-panel): --ocr-probe <pdf> ⇒ mở tệp, tạo OcrPanel, gọi setCurrentPage mọi trang
     // (mỗi trang chạy worker ensureHasTextKnown), KHÔNG lưu. In "OCRPROBE done pages=N" nếu hoàn tất.
+    // T3 (DE 19/12, sập TestEditCursor ở FPDFPageObj_NewTextObj "Helvetica"): --font-repro <mode> <N>
+    // mode 0 = NewTextObj("Helvetica") moi tai lieu; mode 1 = FPDFText_LoadStandardFont("Helvetica") moi tai lieu + NewTextObj voi font do.
+    // Moi vong: tao tai lieu, them 1 text object, dong. In so vong hoan tat. Khong ghi file.
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--font-repro")) {
+        const int mode = QString::fromLocal8Bit(argv[2]).toInt();
+        const int total = QString::fromLocal8Bit(argv[3]).toInt();
+        QTextStream out(stdout);
+        PdfDocument::libAddRef();
+        int done = 0;
+        for (int i = 0; i < total; ++i) {
+            FPDF_DOCUMENT d = FPDF_CreateNewDocument();
+            if (!d) break;
+            FPDF_PAGE p = FPDFPage_New(d, 0, 612, 792);
+            if (mode == 1) { FPDF_FONT f = FPDFText_LoadStandardFont(d, "Helvetica"); if (f) FPDFFont_Close(f); }
+            FPDF_PAGEOBJECT t = FPDFPageObj_NewTextObj(d, "Helvetica", 22.f);
+            if (t) { FPDFPage_InsertObject(p, t); FPDFPage_GenerateContent(p); }
+            FPDF_ClosePage(p);
+            FPDF_CloseDocument(d);
+            ++done;
+        }
+        PdfDocument::libRelease();
+        out << "FONTREPRO mode=" << mode << " completed=" << done << "/" << total << "\n"; out.flush();
+        return 0;
+    }
     if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--ocr-probe")) {
         const QString inPath = QString::fromLocal8Bit(argv[2]);
         QTextStream out(stdout);
@@ -11690,9 +13367,2595 @@ static int trMainImpl(int argc, char* argv[]) {
         }
         return 0;
     }
+    // ZOOMSCROLL (DE 20/12 muc 1): do net khi zoom + muot khi cuon tren tep that, offscreen.
+    //   usage: --zoomscroll-probe <in.pdf>
+    //   30 buoc Ctrl+wheel 25%->400%->25% (15 vao, 15 ra), moi buoc: 12 khung cuon (6 xuong, 6 len).
+    //   Do: tSharp = moc dau tien anh viewport co phuong sai Laplacian >= 0.95 * S(khi on dinh);
+    //       tSettle = moc renderPending() ko con true trong 1 s; khung = su kien + repaint() dong bo.
+    //   In: "ZS step=..." moi buoc; "ZS frames ..." va "ZS VERDICT ..." cuoi.
+    // DE 25/12 muc A: --undo-net-probe <pdf> [zoomPct]. Mo tep, dat zoom, cho net ⇒ S0; them 1 chu co undo
+    // (probeCreateTextUndoable) ⇒ cho net; Ctrl+Z ⇒ lay khung 50 ms trong 15 s.
+    //   mo_ms = tong khoang khung co do net (Laplacian) < 95 % cua S0; ve_dung_ms = lan dau khung == S0 (tung pixel).
+    //   In "UN ..." va luu khung mo nhat (undo_net_worst_<zoom>.png) va S0 (undo_net_s0_<zoom>.png).
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--undo-net-probe")) {
+        QString inputPath = QString::fromLocal8Bit(argv[2]);
+        if (!_probeRequireFile(inputPath, "file dau vao")) return 2;
+        const double zoomPct = (argc >= 4) ? qMax(10.0, QString::fromLocal8Bit(argv[3]).toDouble()) : 100.0;
+        // DE 25/12 (sua phep do): argv[4] = so trang 1-based (mac dinh 1), argv[5] = ms cho truoc Ctrl+Z
+        // sau khi them chu (-1 = cho net xong roi moi Ctrl+Z).
+        const int pageArg1 = (argc >= 5) ? qMax(1, QString::fromLocal8Bit(argv[4]).toInt()) : 1;
+        const int undoDelayMs = (argc >= 6) ? QString::fromLocal8Bit(argv[5]).toInt() : -1;
+        QTextStream out(stdout);
+        MainWindow w;
+        w.resize(1600, 1000);
+        w.show();
+        QCoreApplication::processEvents();
+        // DE 25/12: giu CHE DO MAC DINH cua nguoi dung (GL); khong ep Quality. Khung doc bang readViewportFramebuffer.
+        w.openFile(inputPath);
+        auto pumpU = [](int ms) { QElapsedTimer t; t.start(); while (t.elapsed() < ms) { QCoreApplication::processEvents(); QThread::msleep(5); } };
+        ContinuousView* view = nullptr;
+        QElapsedTimer openT; openT.start();
+        while (openT.elapsed() < 180000 && !view) {
+            pumpU(50);
+            ContinuousView* cv = w.continuousViewForProbe();
+            if (cv && w.probePageCount() > 0 && (cv->probeHasPageContent(0) || cv->hasSharpRegion(0)) && !cv->renderPending()) view = cv;
+        }
+        if (!view) { out << "UN FAIL: khong mo duoc tep\n"; out.flush(); return 1; }
+        pumpU(3000);
+        QElapsedTimer moveT; moveT.start();   // DE 25/12 (A): moc "luot toi trang moi"
+        w.probeSetZoom(zoomPct / 100.0);
+        w.probeScrollToPage(pageArg1 - 1);   // DE 25/12: do dung trang nang (khong con trang 1 bia)
+        {   // Can tam vung nhin vao TAM TRANG (trang ban ve: net day o giua; dinh trang thuong trang).
+            const QSizeF psz = w.probePageSizePt(pageArg1 - 1);
+            if (!psz.isEmpty()) w.probeSetView(true, zoomPct, pageArg1, psz.width() / 2.0, psz.height() / 2.0);
+        }
+        pumpU(500);
+        const int measPage0 = pageArg1 - 1;
+        // DE 25/12 (A): S0 chi hop le khi vung nhin da co hinh net cua DUNG trang (hasSharpRegion) VA lapS0 > 50.
+        // Cho toi da 30 s. tre_trang_moi_ms = tu luc luot toi trang toi luc co hinh net.
+        bool s0Valid = false; qint64 treTrangMoiMs = -1; double lapS0 = 0.0; QImage s0;
+        // DE 28/12 (buoc 2): doc framebuffer GL tra anh rong (0x0) trong phien nay => du phep do khong chay.
+        // Du phong chi cho probe: chup viewport bang grab() va ghi nhan "capture=grab" de ket qua minh bach.
+        auto grabProbeFrame = [&]() -> QImage {
+            QImage img = UiAutomation::readViewportFramebuffer(*view);
+            if (!img.isNull()) return img;
+            static bool noted = false;
+            if (!noted) { out << "UN capture=grab (GL framebuffer rong)\n"; out.flush(); noted = true; }
+            return view->viewport()->grab().toImage().convertToFormat(QImage::Format_RGB32);
+        };
+        {
+            QElapsedTimer tw; tw.start();
+            while (tw.elapsed() < 30000) {
+                pumpU(100);
+                if (!(view->hasSharpRegion(measPage0) || view->pageShownByTiles(measPage0))) continue;   // DE 28/12: TileView bat => khong con sharpPixmap; tinh ca o TileView
+                const QImage cand = grabProbeFrame();
+                const double lc = [&]() -> double {
+                    QImage gg = cand.convertToFormat(QImage::Format_Grayscale8);
+                    const int W = gg.width(), H = gg.height();
+                    if (W < 3 || H < 3) return 0.0;
+                    double s = 0.0, s2 = 0.0; long long n = 0;
+                    for (int y = 1; y < H - 1; ++y) {
+                        const uchar* up = gg.constScanLine(y - 1);
+                        const uchar* c  = gg.constScanLine(y);
+                        const uchar* dn = gg.constScanLine(y + 1);
+                        for (int x = 1; x < W - 1; ++x) {
+                            const double L = 4.0 * c[x] - c[x - 1] - c[x + 1] - up[x] - dn[x];
+                            s += L; s2 += L * L; ++n;
+                        }
+                    }
+                    const double m = s / double(n);
+                    return s2 / double(n) - m * m;
+                }();
+                if (lc > 50.0) { s0 = cand; lapS0 = lc; s0Valid = true; treTrangMoiMs = moveT.elapsed(); break; }
+                if (qEnvironmentVariableIsSet("TR_PROBE_UNDO_TRACE"))   // DE 25/12 (A): chan doan vong cho S0
+                    out << "UN trace t=" << tw.elapsed() << " lap=" << QString::number(lc, 'f', 2)
+                        << " img=" << cand.width() << "x" << cand.height() << " pending=" << (view->renderPending() ? 1 : 0) << "\n";
+                out.flush();
+            }
+            out << "UN tre_trang_moi_ms=" << treTrangMoiMs << " s0Valid=" << (s0Valid ? 1 : 0)
+                << " waitMs=" << tw.elapsed() << " page=" << pageArg1 << "\n"; out.flush();
+        }
+        // Cho net on dinh: renderPending() = false lien tuc 1 s (toi da 30 s).
+        // DE 25/12 (lan 2): "net on dinh" = renderPending()=false 1 s VA trang do co vung net that (hasSharpRegion).
+        // Chi renderPending() bo qua truong hop sharp dang HOAN (chua co anh trang) ⇒ chup khung trang.
+        auto settleU = [&]() -> bool {
+            QElapsedTimer t; t.start(); QElapsedTimer quiet; quiet.start();
+            while (t.elapsed() < 60000) {
+                QCoreApplication::processEvents(); QThread::msleep(5);
+                if (view->renderPending() || !view->probeHasVisibleContent(measPage0)) quiet.restart();
+                else if (quiet.elapsed() >= 1000) return true;
+            }
+            return false;
+        };
+        auto lapU = [](const QImage& src) -> double {
+            QImage g = src.convertToFormat(QImage::Format_Grayscale8);
+            const int W = g.width(), H = g.height();
+            if (W < 3 || H < 3) return 0.0;
+            double s = 0.0, s2 = 0.0; long long n = 0;
+            for (int y = 1; y < H - 1; ++y) {
+                const uchar* up = g.constScanLine(y - 1);
+                const uchar* c  = g.constScanLine(y);
+                const uchar* dn = g.constScanLine(y + 1);
+                for (int x = 1; x < W - 1; ++x) {
+                    const double L = 4.0 * c[x] - c[x - 1] - c[x + 1] - up[x] - dn[x];
+                    s += L; s2 += L * L; ++n;
+                }
+            }
+            const double m = s / double(n);
+            return s2 / double(n) - m * m;
+        };
+        auto grabU = [&]() -> QImage { return grabProbeFrame(); };
+        const bool settled0 = settleU();
+        pumpU(500);
+        {   // DE 25/12 (lan 2): chan doan — trang nao dang o tam vung nhin va trang do co noi dung khong.
+            int cp = -1; QPointF cc(0, 0);
+            const bool okc = w.probeContCenter(&cp, &cc);
+            out << "UN diag center_ok=" << (okc ? 1 : 0) << " centerPage=" << cp << " scrollY=" << w.probeContScrollY()
+                << " measPage=" << measPage0 << " visible=" << (view->probeHasVisibleContent(measPage0) ? 1 : 0)
+                << " sharp=" << ((view->hasSharpRegion(measPage0) || view->pageShownByTiles(measPage0)) ? 1 : 0) << " pending=" << (view->renderPending() ? 1 : 0) << "\n";
+            out.flush();
+        }
+        s0 = grabU();   // S0 chinh thuc: chup lai sau khi on dinh
+        lapS0 = lapU(s0);
+        if (!s0Valid || !(lapS0 > 50.0)) {   // DE 25/12 (A): S0 trang/khung rong khong duoc dung lam moc
+            out << "UN S0_INVALID tre_trang_moi_ms=" << treTrangMoiMs << " lapS0=" << QString::number(lapS0, 'f', 2) << "\n"; out.flush();
+            return 5;
+        }
+        if (qEnvironmentVariableIsSet("TR_PROBE_UNDO_REF")) { out << "UN ref=" << w.probeSavePagePng(pageArg1, QStringLiteral("undo_ref_p%1.png").arg(pageArg1)) << "\n"; out.flush(); w.probeGrabView().save(QStringLiteral("undo_grabview_p%1.png").arg(pageArg1)); out << "UN grabview saved\n"; out.flush(); }
+        const QString tag = QString::number(qRound(zoomPct));
+        s0.save(QStringLiteral("undo_net_s0_%1.png").arg(tag));
+        out << "UN zoom=" << zoomPct << " settle0=" << (settled0 ? 1 : 0) << " lapS0=" << QString::number(lapS0, 'f', 2)
+            << " glValid=" << ((qobject_cast<QOpenGLWidget*>(view->viewport()) && qobject_cast<QOpenGLWidget*>(view->viewport())->isValid()) ? 1 : 0)
+            << " s0Null=" << (s0.isNull() ? 1 : 0) << " s0=" << s0.width() << "x" << s0.height() << "\n"; out.flush();
+        // Thao tac co undo: them chu (duong undo that, cung ham UI xep vao undo stack) DUNG GIUA vung nhin.
+        // Toa do = tam viewport (probeViewportCenter), tru nua khung chu. (Chua phai duong Edit PDF: xem YEU_CAU.)
+        int cPage = pageArg1 - 1; QPointF cPt(72.0, 60.0);
+        w.probeContCenter(&cPage, &cPt);   // false ⇒ giu gia tri mac dinh (trang pageArg1, (72,60))
+        // DE 28/12: lenh tao chu xep hang markup; tryCreate tra Busy khi TileView giu khoa PDFium.
+        // Dong ho bat dau TRUOC lenh tao (do tu luc ra lenh, khong chi thoi gian cho sau khi lenh da xong).
+        QElapsedTimer tq; tq.start();
+        w.probeCreateTextUndoable(cPage, cPt.x() - 110.0, cPt.y() - 20.0, 220.0, 40.0, QStringLiteral("UNDO-NET"));
+        // Cho nut Undo bat (lenh da chay that) truoc khi chup khung, toi da 30 s.
+        {
+            while (tq.elapsed() < 30000 && w.probeMarkupPending() != 0) {
+                QCoreApplication::processEvents(); QThread::msleep(5);
+            }
+            out << "UN markup_queue_ms=" << tq.elapsed() << " pending=" << w.probeMarkupPending() << "\n"; out.flush();
+        }
+        bool settled1 = true;
+        QImage s1;
+        if (undoDelayMs < 0) {
+            settled1 = settleU();
+            pumpU(300);
+            s1 = grabU();
+        } else {
+            pumpU(undoDelayMs);
+            s1 = grabU();   // khung nhu nguoi dung thay ngay truoc Ctrl+Z
+        }
+        const bool changed = !(s1 == s0);
+        out << "UN edit_settled=" << (settled1 ? 1 : 0) << " changed=" << (changed ? 1 : 0)
+            << " undoDelayMs=" << undoDelayMs << " page=" << pageArg1 << "\n"; out.flush();
+        if (!changed) { out << "UN NO_CHANGE: thao tac khong doi khung\n"; out.flush(); return 3; }
+        // Vung sua (tile 64x64 co pixel khac S0 trong khung ngay truoc Ctrl+Z).
+        const int TS = 64;
+        const int TW = (s0.width() + TS - 1) / TS, TH = (s0.height() + TS - 1) / TS;
+        std::vector<char> inEdit(size_t(TW) * TH, 0);
+        for (int y = 0; y < s0.height() && y < s1.height(); ++y)
+            for (int x = 0; x < s0.width() && x < s1.width(); ++x)
+                if (s0.pixel(x, y) != s1.pixel(x, y)) inEdit[size_t(y / TS) * TW + x / TS] = 1;
+        // Ctrl+Z (cung hanh dong voi phim tat).
+        QAction* undoAct = w.probeUndoAction();
+        if (!undoAct) { out << "UN FAIL: khong co nut Undo\n"; out.flush(); return 4; }
+        // Do do net theo o: lap cua o (phuong sai Laplacian) so voi cung o cua S0; o co net trong S0 ma < 90 % = MO.
+        const QImage g0 = s0.convertToFormat(QImage::Format_Grayscale8);
+        auto tileLapVec = [&](const QImage& src) {
+            const QImage g = src.convertToFormat(QImage::Format_Grayscale8);
+            std::vector<double> v(size_t(TW) * TH, 0.0);
+            for (int ty = 0; ty < TH; ++ty) for (int tx = 0; tx < TW; ++tx) {
+                double s = 0, s2 = 0; long long n = 0;
+                const int x1 = qMin(g.width() - 1, tx * TS + TS - 1), y1 = qMin(g.height() - 1, ty * TS + TS - 1);
+                for (int y = qMax(1, ty * TS); y < qMin(y1, g.height() - 2); ++y) {
+                    const uchar* up = g.constScanLine(y - 1); const uchar* c = g.constScanLine(y); const uchar* dn = g.constScanLine(y + 1);
+                    for (int x = qMax(1, tx * TS); x < qMin(x1, g.width() - 2); ++x) {
+                        const double L = 4.0 * c[x] - c[x - 1] - c[x + 1] - up[x] - dn[x];
+                        s += L; s2 += L * L; ++n;
+                    }
+                }
+                v[size_t(ty) * TW + tx] = n ? (s2 / double(n) - (s / double(n)) * (s / double(n))) : 0.0;
+            }
+            return v;
+        };
+        const std::vector<double> ref = tileLapVec(g0);
+        // Mo = so o co net trong S0 (ref > 1.0) ma ti le < 0.90 ; tach trong/ngoai vung sua.
+        auto countBlur = [&](const std::vector<double>& cur, int& nIn, int& nOut, int& nTiles, double& worstRatio) {
+            nIn = 0; nOut = 0; nTiles = 0; worstRatio = 1.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                if (ref[i] <= 1.0) continue;
+                ++nTiles;
+                const double r = cur[i] / ref[i];
+                if (r < 0.90) { if (inEdit[i]) ++nIn; else ++nOut; }
+                worstRatio = qMin(worstRatio, r);
+            }
+            return nIn + nOut;
+        };
+        QElapsedTimer ut; ut.start();
+        undoAct->trigger();
+        qint64 veDungMs = -1, netOkMs = -1, prevT = 0, moMs = 0, moInMs = 0, moOutMs = 0;
+        int frames = 0, blurryFrames = 0, maxBlurTiles = 0, lastNIn = 0, lastNOut = 0, lastTiles = 0;
+        double lastWorst = 1.0;
+        QImage worst; int worstCnt = -1;
+        while (ut.elapsed() < 15000) {
+            QCoreApplication::processEvents(); QThread::msleep(50);
+            const qint64 t = ut.elapsed();
+            const QImage cur = grabU();
+            ++frames;
+            if (cur == s0 && veDungMs < 0) veDungMs = t;
+            int nIn = 0, nOut = 0, nT = 0; double wr = 1.0;
+            const int nb = countBlur(tileLapVec(cur), nIn, nOut, nT, wr);
+            lastNIn = nIn; lastNOut = nOut; lastTiles = nT; lastWorst = wr;
+            if (nb > 0) {
+                ++blurryFrames;
+                moMs += (t - prevT);
+                if (nIn > 0) moInMs += (t - prevT);
+                if (nOut > 0) moOutMs += (t - prevT);
+                if (nb > worstCnt) { worstCnt = nb; worst = cur; }
+                maxBlurTiles = qMax(maxBlurTiles, nb);
+            } else if (netOkMs < 0) {
+                netOkMs = t;
+            }
+            prevT = t;
+        }
+        if (!worst.isNull()) worst.save(QStringLiteral("undo_net_worst_%1_p%2.png").arg(tag).arg(pageArg1));
+        out << "UN zoom=" << zoomPct << " page=" << pageArg1 << " undoDelayMs=" << undoDelayMs
+            << " tiles=" << lastTiles << " mo_in_tiles=" << lastNIn << " mo_out_tiles=" << lastNOut
+            << " mo_ms=" << moMs << " mo_in_ms=" << moInMs << " mo_out_ms=" << moOutMs
+            << " ve_dung_ms=" << veDungMs << " net_ok_ms=" << netOkMs
+            << " khung=" << frames << " khung_mo=" << blurryFrames << " max_mo_tiles=" << maxBlurTiles
+            << " worstRatio=" << QString::number(lastWorst, 'f', 3) << "\n";
+        out << "UN VERDICT " << (netOkMs >= 0 ? "RESTORED" : "NOT_RESTORED") << "\n";
+        out.flush();
+        return netOkMs >= 0 ? 0 : 5;
+    }
+    // DE 22/12: --textsel-probe <pdf> — keo chon chu bang su kien chuot that tren viewport (khong goi ham private).
+    //   Do tung su kien (press/move/release) ms; dem [uilock16] (luong GUI cho khoa > 16 ms). In "TS ..." cuoi.
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--textsel-probe")) {
+        QString inputPath = QString::fromLocal8Bit(argv[2]);
+        if (!_probeRequireFile(inputPath, "file dau vao")) return 2;
+        QTextStream out(stdout);
+        static std::atomic<int> tsUiWait{0};
+        static QtMessageHandler prevTs = nullptr;
+        prevTs = qInstallMessageHandler([](QtMsgType t, const QMessageLogContext& c, const QString& m) {
+            if (m.contains(QStringLiteral("[uilock16]"))) tsUiWait.fetch_add(1);
+            if (prevTs) prevTs(t, c, m);
+        });
+        MainWindow w;
+        w.resize(1600, 1000);
+        w.show();
+        QCoreApplication::processEvents();
+        w.openFile(inputPath);
+        auto pumpTs = [](int ms) { QElapsedTimer t; t.start(); while (t.elapsed() < ms) { QCoreApplication::processEvents(); QThread::msleep(5); } };
+        ContinuousView* view = nullptr;
+        QElapsedTimer openT; openT.start();
+        while (openT.elapsed() < 180000 && !view) {
+            pumpTs(50);
+            ContinuousView* cv = w.continuousViewForProbe();
+            // DE 23/12 (22/12 22h55): trang vector khong co anh trang ⇒ cho probeHasPageContent, khong cho hasPageImage mai.
+            if (cv && w.probePageCount() > 0 && (cv->probeHasPageContent(0) || cv->hasSharpRegion(0)) && !cv->renderPending()) view = cv;
+        }
+        if (!view) { out << "TS FAIL: khong mo duoc tep\n"; out.flush(); return 1; }
+        pumpTs(3000);
+        view->setTool(PdfGpuView::ViewTool::SelectText);   // chon chu: cong cu SelectText (nhu nguoi dung)
+        QWidget* vp = view->viewport();
+        const int W = vp->width(), H = vp->height();
+        QVector<double> evMs;
+        static std::atomic<int> tsSelChanged{0};
+        QObject::connect(view, &ContinuousView::textSelectionChanged, view,
+                         [](int, int, int, int) { tsSelChanged.fetch_add(1); });
+        auto sendMouse = [&](QEvent::Type type, const QPoint& pos, Qt::MouseButton btn, Qt::MouseButtons btns) {
+            QMouseEvent ev(type, QPointF(pos), QPointF(vp->mapToGlobal(pos)), btn, btns, Qt::NoModifier);
+            QElapsedTimer et; et.start();
+            QCoreApplication::sendEvent(vp, &ev);
+            evMs.append(double(et.nsecsElapsed()) / 1e6);
+        };
+        // 12 keo ngang/doc o cac vi tri khac nhau trong vung nhin (chon chu that tren trang)
+        // Diem that tren chu: tam cua hop ky tu (PDF pt) cua trang 0, doi sang viewport. Keo tu ky tu k den k+3.
+        const QVector<QRectF> chars = w.probeCharBoxesPdf(0, 600);
+        // Dem [uilock16] chi tu luc tuong tac: lan lay hop chu (setup probe) co the cho khoa vi nen dang nap trang.
+        const int setupWait = tsUiWait.exchange(0);
+        out << "TS charBoxes=" << chars.size() << " setupUiWait=" << setupWait << "\n";
+        const int drags = qMin(48, qMax(0, chars.size() - 4) / 8);
+        out << "TS drags=" << drags << "\n";
+        for (int d = 0; d < drags; ++d) {
+            const int k = d * 8;
+            // DE 23/12 textsel: tam ky tu (PDF) doi dung phep chuot that; probeRectCenterInViewport coi PDF y la Y-xuong (sai).
+            const QPointF pa = view->probeCharCenterInViewport(0, chars.at(k));
+            const QPointF pb = view->probeCharCenterInViewport(0, chars.at(k + 3));
+            if (pa.x() > 1e8 || pb.x() > 1e8) continue;
+            const QPoint a = pa.toPoint(), b = pb.toPoint();
+            // DE 23/12 chan doan textsel (YEU_CAU_TEXTSEL_PROBE): in toa do keo va co vien viewport; khong doi hanh vi.
+            if (d < 3) out << "TS drag d=" << d << " a=" << a.x() << "," << a.y() << " b=" << b.x() << "," << b.y()
+                           << " vp=" << W << "x" << H << " inVp=" << (vp->rect().contains(a) && vp->rect().contains(b)) << "\n";
+            sendMouse(QEvent::MouseButtonPress, a, Qt::LeftButton, Qt::LeftButton);
+            pumpTs(10);
+            for (int s = 1; s <= 4; ++s) {
+                const QPoint m(a.x() + (b.x() - a.x()) * s / 4, a.y() + (b.y() - a.y()) * s / 4);
+                sendMouse(QEvent::MouseMove, m, Qt::NoButton, Qt::LeftButton);
+            }
+            sendMouse(QEvent::MouseButtonRelease, b, Qt::LeftButton, Qt::NoButton);
+            pumpTs(20);
+        }
+        QVector<double> sorted = evMs;
+        std::sort(sorted.begin(), sorted.end());
+        const double tsMax = sorted.isEmpty() ? 0.0 : sorted.last();
+        const double tsP95 = sorted.isEmpty() ? 0.0 : sorted.at(qMin(sorted.size() - 1, int(sorted.size() * 0.95)));
+        int over16 = 0;
+        for (double v : evMs) if (v > 16.0) ++over16;
+        out << "TS events=" << evMs.size() << " p95_ms=" << QString::number(tsP95, 'f', 1)
+            << " max_ms=" << QString::number(tsMax, 'f', 1) << " over16=" << over16
+            << " uilock16=" << tsUiWait.load() << " selChanged=" << tsSelChanged.load() << "\n";
+        out << "TS VERDICT " << (tsUiWait.load() == 0 && tsMax <= 250.0 && tsSelChanged.load() > 0 ? "PASS" : "FAIL")
+            << " (0 uilock16, su kien <= 250 ms)\n";
+        qInstallMessageHandler(prevTs);
+        out.flush();
+        return 0;
+    }
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--zoomscroll-probe")) {
+        QString inputPath = QString::fromLocal8Bit(argv[2]);
+        if (inputPath.startsWith(QLatin1Char('"')) && inputPath.endsWith(QLatin1Char('"')))
+            inputPath = inputPath.mid(1, inputPath.size() - 2);
+        if (!_probeRequireFile(inputPath, "file dau vao")) return 2;
+        // DE 22/12: bat [paintprof] (chia thoi gian paint theo pha) trong probe, de khung cham >250 ms co ngay phan giai.
+        if (!qEnvironmentVariableIsSet("TORREADER_PAINTLOG")) qputenv("TORREADER_PAINTLOG", "1");
+        QTextStream out(stdout);
+        MainWindow w;
+        w.resize(1600, 1000);
+        w.show();
+        QCoreApplication::processEvents();
+        w.openFile(inputPath);
+        auto pump = [](int ms) { QElapsedTimer t; t.start(); while (t.elapsed() < ms) { QCoreApplication::processEvents(); QThread::msleep(5); } };
+        // Mac dinh View Fast = ContinuousView (luong cuon/zoom that cua nguoi dung).
+        ContinuousView* view = nullptr;
+        QElapsedTimer openT; openT.start();
+        while (openT.elapsed() < 180000 && !view) {
+            pump(50);
+            ContinuousView* cv = w.continuousViewForProbe();
+            // DE 23/12 (22/12 22h55): trang vector khong co anh trang ⇒ cho probeHasPageContent, khong cho hasPageImage mai.
+            if (cv && w.probePageCount() > 0 && (cv->probeHasPageContent(0) || cv->hasSharpRegion(0)) && !cv->renderPending()) view = cv;
+        }
+        if (!view) { out << "ZS FAIL: khong mo duoc tep\n"; out.flush(); return 1; }
+        out << "ZS openMs=" << openT.elapsed() << " pages=" << w.probePageCount() << "\n"; out.flush();
+        // DE 21/12 04h10 (muc 1): tham so tuy chon argv[3] = so ms cho sau khi mo tep truoc zoom dau
+        // (mac dinh 4000 = do "mo tep, cho 4 s, zoom"; 3000 = hanh vi cu). Khong phai co TR_*.
+        // DE 22/12: 3000 ms ⇒ buoc 1 net 5043 ms (tile-server chua nap xong trang 1); 4000 ms ⇒ net p95 214–269 ms (3 lan).
+        const int zsWaitMs = (argc >= 4) ? qMax(0, QString::fromLocal8Bit(argv[3]).toInt()) : 4000;
+        out << "ZS waitMs=" << zsWaitMs << "\n"; out.flush();
+        pump(zsWaitMs);
+        // Anh viewport -> phuong sai Laplacian (do net). Chi doc kenh xam, bo bien.
+        auto laplacianVar = [](const QImage& src) -> double {
+            QImage g = src.convertToFormat(QImage::Format_Grayscale8);
+            const int W = g.width(), H = g.height();
+            if (W < 3 || H < 3) return 0.0;
+            double s = 0.0, s2 = 0.0; long long n = 0;
+            for (int y = 1; y < H - 1; ++y) {
+                const uchar* up = g.constScanLine(y - 1);
+                const uchar* c  = g.constScanLine(y);
+                const uchar* dn = g.constScanLine(y + 1);
+                for (int x = 1; x < W - 1; ++x) {
+                    const double L = 4.0 * c[x] - c[x - 1] - c[x + 1] - up[x] - dn[x];
+                    s += L; s2 += L * L; ++n;
+                }
+            }
+            const double m = s / double(n);
+            return s2 / double(n) - m * m;
+        };
+        struct ZsSample { qint64 t; double s; };
+        // Offscreen QPA: viewport la QWidget (khong GL) ⇒ grab() = dung paintEvent QPainter, dung nhu nguoi dung thay.
+        auto grabVp = [&]() -> QImage { return view->viewport()->grab().toImage(); };
+        // DE 20/12 muc 1: do tung bo hen gio + thoi gian PDFium ve (tong "[perf] slice ms=" va "[zoomms] acquire ms=").
+        // Gan message handler chi trong probe; handler cu duoc goi tiep, neu khong co thi in stderr.
+        static std::atomic<qint64> zsSliceMs{0}, zsSliceN{0}, zsAcqMs{0}, zsLockSum{0}, zsLockMax{0};
+        static QtMessageHandler zsPrevHandler = nullptr;
+        static std::atomic<long long> zsPaintN{0}, zsPaintTotal{0}, zsPaintShadow{0}, zsPaintPix{0};
+        zsPrevHandler = qInstallMessageHandler([](QtMsgType type, const QMessageLogContext& ctx, const QString& text) {
+            if (zsPrevHandler) zsPrevHandler(type, ctx, text);
+            else fprintf(stderr, "%s\n", text.toLocal8Bit().constData());
+            // DE 22/12: tong [paintprof] total/shadow/pix tren cac paint > 50 ms (so sanh giua cac lan chay)
+            if (text.startsWith(QStringLiteral("[paintprof] total="))) {
+                const auto grab = [&text](const char* key) -> long long {
+                    const int i = text.indexOf(QString::fromLatin1(key));
+                    if (i < 0) return 0;
+                    return text.mid(i + int(strlen(key))).trimmed().section(QLatin1Char(' '), 0, 0).toLongLong();
+                };
+                zsPaintN.fetch_add(1);
+                zsPaintTotal.fetch_add(grab("total="));
+                zsPaintShadow.fetch_add(grab("shadow/bg="));
+                zsPaintPix.fetch_add(grab("pix="));
+            }
+            const int k = text.indexOf(QStringLiteral("ms="));
+            if (k < 0) return;
+            QString rest = text.mid(k + 3).trimmed();
+            int e = 0;
+            while (e < rest.size() && rest.at(e).isDigit()) ++e;
+            const qint64 v = rest.left(e).toLongLong();
+            if (text.contains(QStringLiteral("[perf] slice ms="))) { zsSliceMs.fetch_add(v); zsSliceN.fetch_add(1); }
+            else if (text.contains(QStringLiteral("[zoomms] acquire page="))) zsAcqMs.fetch_add(v);
+            else if (text.contains(QStringLiteral("[lockhold] ms="))) {
+                zsLockSum.fetch_add(v);
+                qint64 m = zsLockMax.load();
+                while (v > m && !zsLockMax.compare_exchange_weak(m, v)) {}
+            }
+        });
+        // Mat PDFium theo tung buoc: partEnd[b] = moc cuoi cung bo b (xem ContinuousView::pendingMask) con hoat dong, tinh tu wheel.
+        // Cho on dinh: lay mau S moi 100 ms; on dinh = !renderPending() lien tuc 1 s. Tran 8 s.
+        // DE 20/12 (do net that): evOut = moc vung net MOI cai dat dung ti le zoom (su kien, khong Laplacian).
+        auto waitSettle = [&](QVector<ZsSample>& samples, qint64* partEnd, qint64* evOut = nullptr, quint64 seq0 = 0) -> qint64 {
+            QElapsedTimer t0; t0.start();
+            qint64 quietSince = -1, lastSample = -1000000;
+            while (t0.elapsed() < 8000) {
+                QCoreApplication::processEvents();
+                QThread::msleep(5);
+                if (evOut && *evOut < 0 && view->probeSharpSeq() != seq0
+                    && qAbs(view->probeSharpScale() - view->zoom()) < 1e-9)
+                    *evOut = t0.elapsed();
+                if (partEnd) {
+                    const int msk = view->pendingMask();
+                    for (int b = 0; b < 6; ++b) if (msk & (1 << b)) partEnd[b] = t0.elapsed();
+                }
+                if (view->renderPending()) quietSince = -1;
+                else if (quietSince < 0) quietSince = t0.elapsed();
+                if (t0.elapsed() - lastSample >= 100) {
+                    lastSample = t0.elapsed();
+                    samples.append({lastSample, laplacianVar(grabVp())});
+                }
+                if (quietSince >= 0 && t0.elapsed() - quietSince >= 1000) return quietSince;
+            }
+            return -1;   // khong on dinh trong 8 s
+        };
+        // Khung = su kien + repaint() dong bo (ve GL that), tinh bang ms.
+        QVector<double> frames;
+        auto timedFrame = [&](const std::function<void()>& act) -> double {
+            QElapsedTimer ft; ft.start();
+            act();
+            const double msAct = double(ft.nsecsElapsed()) / 1e6;   // DE 22/12: tach 3 pha de quy goc khung > 250 ms
+            view->viewport()->repaint();
+            const double msPaint = double(ft.nsecsElapsed()) / 1e6 - msAct;
+            QCoreApplication::processEvents();
+            const double ms = double(ft.nsecsElapsed()) / 1e6;
+            frames.append(ms);
+            if (ms > 250.0)
+                out << "ZS slowframe n=" << frames.size() << " ms=" << QString::number(ms, 'f', 1)
+                    << " act=" << QString::number(msAct, 'f', 1)
+                    << " paint=" << QString::number(msPaint, 'f', 1)
+                    << " events=" << QString::number(ms - msAct - msPaint, 'f', 1) << "\n";
+            return ms;
+        };
+        const QPointF localPos(view->viewport()->width() / 2.0, view->viewport()->height() / 2.0);
+        const QPointF globalPos = view->viewport()->mapToGlobal(localPos.toPoint());
+        view->setZoom(0.25);
+        QVector<ZsSample> warm;
+        waitSettle(warm, nullptr);
+        {
+            const QImage dbg = grabVp().convertToFormat(QImage::Format_Grayscale8);
+            double sum = 0; long long cnt = 0;
+            for (int y = 0; y < dbg.height(); ++y) { const uchar* r = dbg.constScanLine(y); for (int x = 0; x < dbg.width(); ++x) { sum += r[x]; ++cnt; } }
+            out << "ZS grabDbg size=" << dbg.width() << "x" << dbg.height() << " meanGray=" << QString::number(cnt ? sum / cnt : -1, 'f', 1)
+                << " vpSize=" << view->viewport()->width() << "x" << view->viewport()->height() << "\n"; out.flush();
+        }
+        QVector<double> lapMs, netMs;   // lapMs: moc Laplacian (tham khao); netMs: moc net = het render pending (chuan ket luan)
+        QVector<double> firstSharpMs;   // DE 21/12 (muc 3): ms tu wheel toi o dau tien co net (moi buoc)
+        // Theo bo: 0 down, 1 sharp, 2 full, 3 settle, 4 zoom, 5 scroll.
+        static const char* const kPartName[6] = {"down", "sharp", "full", "settle", "zoom", "scroll"};
+        QVector<double> partSamples[6], pdfSlice, pdfAcq, pdfLockSum, pdfLockMax;
+        int unsettled = 0;
+        for (int i = 1; i <= 30; ++i) {
+            const bool zin = (i <= 15);
+            const QPoint ang(0, zin ? 300 : -300);   // 300/1200 = 0.25 moi buoc: 0.25 -> 4.0 -> 0.25
+            zsSliceMs = 0; zsSliceN = 0; zsAcqMs = 0; zsLockSum = 0; zsLockMax = 0;
+            view->probeArmFirstSharp();   // DE 21/12 (muc 3): moc o dau tien co net (ms tu wheel)
+            timedFrame([&] {
+                QWheelEvent ev(localPos, globalPos, QPoint(), ang, Qt::NoButton, Qt::ControlModifier, Qt::NoScrollPhase, false);
+                QCoreApplication::sendEvent(view->viewport(), &ev);
+            });
+            QVector<ZsSample> samples;
+            qint64 partEnd[6] = {0, 0, 0, 0, 0, 0};
+            qint64 tEvent = -1;
+            const quint64 seq0 = view->probeSharpSeq();
+            const qint64 quiet = waitSettle(samples, partEnd, &tEvent, seq0);
+            firstSharpMs.append(double(view->probeFirstSharpMs()));   // DE 21/12 (muc 3): -1 = chua co net
+            if (quiet < 0 || samples.isEmpty()) { ++unsettled; netMs.append(8000.0); out << "ZS step=" << i << " UNSETTLED(>8s)\n"; out.flush(); continue; }
+            const double sFinal = samples.last().s;
+            qint64 tSharp = samples.last().t;
+            for (const auto& smp : samples) if (smp.s >= 0.95 * sFinal) { tSharp = smp.t; break; }
+            // DE 20/12 (chan doan): S0 = do net ngay sau wheel; tChange = moc dau tien S lech >5% so voi S0.
+            // Neu tChange ~0 thi tSharp (95% cua S cuoi) khong phan biet duoc: vung nhin da "net" tu dau.
+            const double s0 = samples.isEmpty() ? 0.0 : samples.first().s;
+            qint64 tChange = -1;
+            for (const auto& smp : samples) if (qAbs(smp.s - s0) > 0.05 * qMax(1.0, qAbs(s0))) { tChange = smp.t; break; }
+            lapMs.append(double(tSharp));
+            netMs.append(double(quiet));
+            out << "ZS step=" << i << " dir=" << (zin ? "in" : "out") << " zoom=" << QString::number(view->zoom(), 'f', 2)
+                << " tEventMs=" << tEvent << " tSharpMs=" << tSharp << " tChangeMs=" << tChange << " tSettleMs=" << quiet << " S0=" << QString::number(s0, 'f', 1) << " S=" << QString::number(sFinal, 'f', 1) << "\n";
+            out << "ZS parts step=" << i;
+            for (int b = 0; b < 6; ++b) {
+                out << " " << kPartName[b] << "End=" << partEnd[b];
+                partSamples[b].append(double(partEnd[b]));
+            }
+            out << " pdfSliceSumMs=" << zsSliceMs.load() << " pdfSliceN=" << zsSliceN.load() << " acqSumMs=" << zsAcqMs.load()
+                << " lockSumMs=" << zsLockSum.load() << " lockMaxMs=" << zsLockMax.load() << "\n";
+            pdfSlice.append(double(zsSliceMs.load()));
+            pdfAcq.append(double(zsAcqMs.load()));
+            pdfLockSum.append(double(zsLockSum.load()));
+            pdfLockMax.append(double(zsLockMax.load()));
+            out.flush();
+            // Cuon toi lui: 6 xuong, 6 len (moi khung do rieng).
+            for (int k = 0; k < 12; ++k) {
+                const QPoint sa(0, k < 6 ? -120 : 120);
+                timedFrame([&] {
+                    QWheelEvent ev(localPos, globalPos, QPoint(), sa, Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+                    QCoreApplication::sendEvent(view->viewport(), &ev);
+                });
+            }
+        }
+        auto pct = [](QVector<double> v, double p) -> double {
+            if (v.isEmpty()) return 0.0;
+            std::sort(v.begin(), v.end());
+            const int idx = qMin(v.size() - 1, int(std::ceil(p * v.size())) - 1);
+            return v[qMax(0, idx)];
+        };
+        int over100 = 0, over250 = 0;
+        for (double f : frames) { if (f > 100.0) ++over100; if (f > 250.0) ++over250; }
+        const double fp50 = pct(frames, 0.50), fp95 = pct(frames, 0.95), fmax = pct(frames, 1.0);
+        const double sp95 = pct(lapMs, 0.95), smax = pct(lapMs, 1.0);
+        const double np95 = pct(netMs, 0.95), nmax = pct(netMs, 1.0);
+        out << "ZS frames=" << frames.size() << " p50=" << QString::number(fp50, 'f', 1) << " p95=" << QString::number(fp95, 'f', 1)
+            << " max=" << QString::number(fmax, 'f', 1) << " over100=" << over100 << " over250=" << over250 << "\n";
+        out << "ZS net steps=" << netMs.size() << " unsettled=" << unsettled << " p95=" << np95 << " max=" << nmax
+            << " zoomDebounceMs=" << view->probeZoomDebounceMs() << "\n";   // DE 23/12 zoomscroll: debounce zoom banh xe
+        out << tr::core::pyramidTileWaitSummary() << "\n";   // DE 21/12: hang doi + ve o khan (chi co khi TR_TILE_DIAG)
+        // DE 21/12 (muc 3): cold_first_zoom = buoc zoom DAU sau khi mo tep (ghi rieng, khong doi tieu chi 300 ms).
+        // Probe warm tep luc mo (warmPyramidAtOpen) truoc buoc nay: day la "zoom dau sau mo", khong phai cold tuyet doi.
+        if (!netMs.isEmpty())
+            out << "ZS cold_first_zoom net_ms=" << netMs.first() << " settled=" << (netMs.first() < 8000.0 ? 1 : 0)
+                << " sharp_ms=" << lapMs.first() << " (buoc 1, khong nang tieu chi)"
+                << " first_sharp_ms=" << firstSharpMs.first()
+                << " (net_ms=8000 = chua yen, khong phai do thuc)\n";
+        out << "ZS lap(tham khao) p95=" << sp95 << " max=" << smax << "\n";
+        out << "ZS parts p95(ms tu wheel):";
+        for (int b = 0; b < 6; ++b) out << " " << kPartName[b] << "=" << pct(partSamples[b], 0.95);
+        out << " | pdfSliceSum p95=" << pct(pdfSlice, 0.95) << " max=" << pct(pdfSlice, 1.0)
+            << " acqSum p95=" << pct(pdfAcq, 0.95)
+            << " | lockhold sum p95=" << pct(pdfLockSum, 0.95) << " lockhold maxOne p95=" << pct(pdfLockMax, 0.95)
+            << " max=" << pct(pdfLockMax, 1.0) << "\n";
+        qInstallMessageHandler(zsPrevHandler);
+        out << "ZS paintsum n=" << zsPaintN.load() << " total_ms=" << zsPaintTotal.load()
+            << " shadow_ms=" << zsPaintShadow.load() << " pix_ms=" << zsPaintPix.load() << " (paint > 50 ms)\n";
+        const bool pass = unsettled == 0 && nmax <= 300.0 && fp95 <= 33.0 && over250 == 0;
+        out << "ZS VERDICT " << (pass ? "PASS" : "FAIL") << " (net<=300ms, p95khung<=33ms, 0 khung>250ms)\n";
+        // DE 20/12 16h58: dinh nghia dich = nét p95 <= 300 ms (khong phai max). Dong rieng, khong thay VERDICT cu.
+        const bool passP95 = unsettled == 0 && np95 <= 300.0 && fp95 <= 33.0 && over250 == 0;
+        out << "ZS VERDICT_P95 " << (passP95 ? "PASS" : "FAIL") << " (net p95<=300ms, p95khung<=33ms, 0 khung>250ms)\n";
+        out.flush();
+        return 0;
+    }
+
+    // DE 22/12 muc 1: --edit-delete-probe <in.pdf> <work.pdf> <n>  (exe that, cua so that, TR_COLD_REGION mac dinh)
+    // Bam chu (ky tu dau trang 0), Ctrl+E, roi n lan: Delete -> doi so doi tuong -> trang het dang ve (renderPending=0)
+    // -> Ctrl+Z (khong tinh gio). In "DELPROBE k=.. t0_ns=.. obj_ns=.. done_ns=.. obj_ms=.. done_ms=..": mốc steady_clock
+    // dung cung epoch voi span TR_EDIT_PHASE_AUDIT (stderr) de ghep tung khau.
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--edit-delete-probe")) {
+        const QString inPath = QString::fromLocal8Bit(argv[2]);
+        const QString workPath = QString::fromLocal8Bit(argv[3]);
+        const int reps = argc >= 5 ? QString::fromLocal8Bit(argv[4]).toInt() : 5;
+        QTextStream out(stdout);
+        QFile::remove(workPath);
+        if (!QFile::copy(inPath, workPath)) { out << "DELPROBE copy FAIL\n"; out.flush(); return 2; }
+        MainWindow w;
+        w.resize(1280, 900);
+        w.show();
+        w.openFile(workPath);
+        auto pump = [](int ms) { QElapsedTimer t; t.start(); while (t.elapsed() < ms) { QCoreApplication::processEvents(); QThread::msleep(2); trProbeMemSample(true, true); } };
+        trProbeMemSample(false, true);
+        auto nsNow = []() { return tr::editphase::nowNs(); };
+        ContinuousView* view = nullptr;
+        QElapsedTimer openT; openT.start();
+        while (openT.elapsed() < 180000 && !view) {
+            pump(50);
+            ContinuousView* cv = w.continuousViewForProbe();
+            // DE 22/12 22h55: trang vector (vectorWillRender) khong co anh trang ⇒ dieu kien cu cho mai. Doi sang probeHasPageContent.
+            // DE 22/12 (muc 3, H.pdf): trang nang (vd. H trang 0) chi co lop net (hasSharpRegion), khong co anh/vector ⇒ chap nhan.
+            if (cv && w.probePageCount() > 0 && (cv->probeHasPageContent(0) || cv->hasSharpRegion(0)) && !cv->renderPending()) view = cv;
+        }
+        if (!view) {
+            ContinuousView* cv = w.continuousViewForProbe();
+            out << "DELPROBE open FAIL pages=" << w.probePageCount() << " cv=" << (cv != nullptr)
+                << " img=" << (cv && cv->hasPageImage(0)) << " sharp=" << (cv && cv->hasSharpRegion(0))
+                << " content=" << (cv && cv->probeHasPageContent(0)) << " pending=" << (cv && cv->renderPending())
+                << " pendingMask=" << (cv ? cv->pendingMask() : -1) << " probePageCount=" << w.probePageCount()
+                << " vectorWillRender0=" << (cv && cv->probeVectorWillRender(0)) << "\n"; out.flush();
+            return 1;
+        }
+        pump(800);
+        view = w.continuousViewForProbe();
+        view->setFocus();
+        QWidget* vp = view->viewport();
+        auto pressShortcut = [&w](const QKeySequence& seq) {
+            for (QAction* a : w.findChildren<QAction*>()) {
+                if (a->isEnabled() && !a->shortcut().isEmpty() && a->shortcut() == seq) {
+                    QShortcutEvent se(seq, 0, false); QCoreApplication::sendEvent(a, &se);
+                }
+            }
+        };
+        auto sendMouse = [](QWidget* target, QEvent::Type type, const QPoint& pos, Qt::MouseButton btn, Qt::MouseButtons btns) {
+            QMouseEvent ev(type, QPointF(pos), QPointF(target->mapToGlobal(pos)), btn, btns, Qt::NoModifier);
+            QCoreApplication::sendEvent(target, &ev);
+        };
+        auto contentAction = [&w](const char* name) -> QAction* { return w.findChild<QAction*>(QString::fromLatin1(name)); };
+        auto waitReady = [&](int ms) { QElapsedTimer t; t.start(); while (t.elapsed() < ms && w.property("contentEditStatus").toString() != QLatin1String("ready")) pump(20); pump(120); };
+        // DE 23/12 03h05: probeCharBoxesPdf dung TryPdfiumLock ⇒ khi khoa dang bi render giu thi tra rong ngay.
+        // Cho theo thoi gian (180 s, nhu buoc mo), khong dem so lan.
+        QVector<QRectF> chars = w.probeCharBoxesPdf(0, 2000);
+        QElapsedTimer charsT; charsT.start();
+        while (chars.size() < 4 && charsT.elapsed() < 180000) { pump(100); chars = w.probeCharBoxesPdf(0, 2000); }
+        if (chars.isEmpty()) { out << "DELPROBE chars FAIL waited_ms=" << charsT.elapsed() << "\n"; out.flush(); return 1; }
+        out << "DELPROBE chars OK n=" << chars.size() << " waited_ms=" << charsT.elapsed() << "\n"; out.flush();
+        QElapsedTimer editClock; editClock.start();
+        const quint64 tEdit0 = nsNow();
+        pressShortcut(QKeySequence(QStringLiteral("Ctrl+E")));
+        waitReady(20000);
+        out << "DELPROBE edit status=" << w.property("contentEditStatus").toString() << " edit_ms=" << editClock.elapsed()
+            << " t0_ns=" << tEdit0 << " done_ns=" << nsNow() << "\n"; out.flush();
+        // Chon chu: bam vao ky tu dau (khong keo).
+        const QRectF box = chars.at(0);
+        double pw = 0, ph = 0; int rot = 0; QPointF org;
+        {
+            PdfDocument g;
+            if (g.open(inPath)) { if (FPDF_PAGE pg = FPDF_LoadPage(g.raw(), 0)) {
+                pw = FPDF_GetPageWidthF(pg); ph = FPDF_GetPageHeightF(pg); rot = FPDFPage_GetRotation(pg); org = pdfBoxOrigin(pg); FPDF_ClosePage(pg); } g.close(); }
+        }
+        const QPoint tp = view->contentEditTransform(0).map(pdfToDisp(box.center().x(), box.center().y(), pw, ph, rot, org.x(), org.y())).toPoint();
+        sendMouse(vp, QEvent::MouseMove, tp, Qt::NoButton, Qt::NoButton);
+        pump(60);
+        sendMouse(vp, QEvent::MouseButtonPress, tp, Qt::LeftButton, Qt::LeftButton);
+        sendMouse(vp, QEvent::MouseButtonRelease, tp, Qt::LeftButton, Qt::NoButton);
+        pump(600);
+        const int sel = w.property("contentEditSelectionCount").toInt();
+        out << "DELPROBE select sel=" << sel << "\n"; out.flush();
+        for (int k = 0; k < reps; ++k) {
+            waitReady(20000);
+            const int objBefore = w.property("contentEditObjectCount").toInt();
+            const quint64 t0 = nsNow();
+            QElapsedTimer clock; clock.start();
+            if (QAction* del = contentAction("contentEditDelete")) del->trigger();
+            quint64 tObj = 0; qint64 objMs = -1;
+            while (clock.elapsed() < 30000) {
+                pump(1);
+                if (!tObj && w.property("contentEditObjectCount").toInt() != objBefore) { tObj = nsNow(); objMs = clock.elapsed(); }
+                if (tObj && w.property("contentEditStatus").toString() == QLatin1String("ready") && !view->renderPending()) break;
+            }
+            const quint64 tDone = nsNow();
+            const qint64 doneMs = clock.elapsed();
+            out << "DELPROBE k=" << k << " obj=" << objBefore << "->" << w.property("contentEditObjectCount").toInt()
+                << " t0_ns=" << t0 << " obj_ns=" << tObj << " done_ns=" << tDone
+                << " obj_ms=" << objMs << " done_ms=" << doneMs << "\n";
+            out.flush();
+            // Hoan tac (khong tinh gio): Ctrl+Z, roi chon lai chu.
+            pressShortcut(QKeySequence(QStringLiteral("Ctrl+Z")));
+            waitReady(20000);
+            sendMouse(vp, QEvent::MouseButtonPress, tp, Qt::LeftButton, Qt::LeftButton);
+            sendMouse(vp, QEvent::MouseButtonRelease, tp, Qt::LeftButton, Qt::NoButton);
+            pump(400);
+        }
+        w.probeCloseTab(0);
+        pump(300);
+        out << "DELPROBE VERDICT done\n"; out.flush();
+        return 0;
+    }
     // T1b (DE 19/12, repro that): highlight/FreeText (chu thich dirty) + Edit BAT + Ctrl+A/Delete (noi dung dirty)
     // + Ctrl+S qua onSaveFile ⇒ mo lai tep, dem /Annots trang 1. Ky vong: >=1 (mat chu thich = 0).
     //   usage: --t1b-probe <in.pdf> <out.pdf>   ⇒ in "T1B annots=<n> saved=<0|1>"
+    // DE 22/12 muc 1: --edit-journey-probe <in.pdf> <work.pdf> ⇒ hanh trinh lien mach bang phim/chuot that:
+    // mo tep -> Ctrl+E -> double-click chu, go "Ệ Ữ Ắ Ộ đ" + Enter -> chon net, keo di -> doi mau net -> chon
+    // hinh chu nhat, Delete -> Ctrl+Z het -> Ctrl+Y het -> Ctrl+S -> dong -> mo lai -> kiem tra tep. In "JOURNEY ...".
+    // DE 23/12 (04h52 #2): --edit-drag-undo-probe <in.pdf> <work.pdf> ⇒ MainWindow that: Ctrl+E, keo net
+    // → Ctrl+Z NGAY (bytes chua ve) → chon lai, lap 5 lan; lan cuoi keo, Ctrl+S, mo lai, do x0 net y=500.
+    // In "DRAGUNDO ...". Dat PASS khi net da dich, con dung 1 net, va tep mo lai duoc.
+    // DE 24/12 12h05 (muc 1): doi chung net dam. --darkness-control <pdf> [scale]: cung trang 1 o ti le s, so
+    // (a) ve THANG o s, (b) ve o 4s roi thu nho SmoothTransformation ve s. In ink/dark tren moi cach.
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--darkness-control")) {
+        const QString inPath = QString::fromLocal8Bit(argv[2]);
+        const double s = argc >= 4 ? QString::fromLocal8Bit(argv[3]).toDouble() : 0.391792;
+        QTextStream out(stdout);
+        PdfDocument::libAddRef();
+        QByteArray pdf;
+        { QFile f(inPath); if (f.open(QIODevice::ReadOnly)) pdf = f.readAll(); }
+        auto renderAt = [&](double sc, QImage& outImg, int flags = FPDF_RENDER_LIMITEDIMAGECACHE) -> bool {
+            QMutexLocker lock(&s_pdfiumMutex);
+            FPDF_DOCUMENT d = FPDF_LoadMemDocument64(pdf.constData(), size_t(pdf.size()), nullptr);
+            FPDF_PAGE pg = d ? FPDF_LoadPage(d, 0) : nullptr;
+            bool ok = false;
+            if (pg) {
+                const double w = FPDF_GetPageWidth(pg), h = FPDF_GetPageHeight(pg);
+                const int bw = qRound(w * sc), bh = qRound(h * sc);
+                QImage im(bw, bh, QImage::Format_ARGB32);
+                im.fill(Qt::white);
+                FPDF_BITMAP bmp = FPDFBitmap_CreateEx(bw, bh, FPDFBitmap_BGRA, im.bits(), im.bytesPerLine());
+                FPDF_RenderPageBitmap(bmp, pg, 0, 0, bw, bh, 0, flags);
+                FPDFBitmap_Destroy(bmp);
+                outImg = im.convertToFormat(QImage::Format_RGB32);
+                ok = true;
+            }
+            if (pg) FPDF_ClosePage(pg);
+            if (d) FPDF_CloseDocument(d);
+            return ok;
+        };
+        auto stat = [&](const char* tag, const QImage& img) {
+            const QImage g = img.convertToFormat(QImage::Format_Grayscale8);
+            double ink = 0; int dark = 0, d2 = 255;
+            for (int y = 0; y < g.height(); ++y) {
+                const uchar* row = g.constScanLine(y);
+                for (int x = 0; x < g.width(); ++x) {
+                    const int v = row[x];
+                    ink += 255 - v;
+                    if (v < 128) ++dark;
+                    if (v < d2) d2 = v;
+                }
+            }
+            out << "CTRL " << tag << " size=" << img.width() << "x" << img.height() << " ink=" << QString::number(ink / 255.0, 'f', 1)
+                << " dark128=" << dark << " min=" << d2 << "\n";
+            out.flush();
+        };
+        QImage direct, big, smooth;
+        // DE 24/12 (muc 1, can le pixel): vung render (offset nguyen, va ma tran float nhu duong o) so tung pixel voi
+        // cung vung cat tu anh toan trang o cung ti le 4s. Dem pixel khac (RGB) tren vung 48x56 o (2896,204).
+        {
+            QMutexLocker lock(&s_pdfiumMutex);
+            FPDF_DOCUMENT d = FPDF_LoadMemDocument64(pdf.constData(), size_t(pdf.size()), nullptr);
+            FPDF_PAGE pg = d ? FPDF_LoadPage(d, 0) : nullptr;
+            if (pg) {
+                const double sc = 4.0 * s;
+                const double w = FPDF_GetPageWidth(pg), h = FPDF_GetPageHeight(pg);
+                const int fw = qRound(w * sc), fh = qRound(h * sc);
+                QImage full(fw, fh, QImage::Format_ARGB32);
+                full.fill(Qt::white);
+                FPDF_BITMAP fb = FPDFBitmap_CreateEx(fw, fh, FPDFBitmap_BGRA, full.bits(), full.bytesPerLine());
+                FPDF_RenderPageBitmap(fb, pg, 0, 0, fw, fh, 0, FPDF_RENDER_LIMITEDIMAGECACHE);
+                FPDFBitmap_Destroy(fb);
+                const int rx = 2896, ry = 204, rw = 48, rh = 56;
+                auto cmp = [&](const char* tag, QImage& region) {
+                    int diff = 0, big20 = 0, maxd = 0;
+                    for (int y = 0; y < rh; ++y)
+                        for (int x = 0; x < rw; ++x) {
+                            const QRgb a = full.pixel(rx + x, ry + y), b = region.pixel(x, y);
+                            const int d1 = qAbs(qRed(a) - qRed(b)) + qAbs(qGreen(a) - qGreen(b)) + qAbs(qBlue(a) - qBlue(b));
+                            if (d1) ++diff;
+                            if (d1 > 60) ++big20;
+                            if (d1 > maxd) maxd = d1;
+                        }
+                    out << "ALIGN " << tag << " diffPx=" << diff << " over60=" << big20 << " maxSum=" << maxd << "\n";
+                    out.flush();
+                };
+                // (1) offset nguyen
+                QImage r1(rw, rh, QImage::Format_ARGB32); r1.fill(Qt::white);
+                FPDF_BITMAP b1 = FPDFBitmap_CreateEx(rw, rh, FPDFBitmap_BGRA, r1.bits(), r1.bytesPerLine());
+                FPDF_RenderPageBitmap(b1, pg, -rx, -ry, fw, fh, 0, FPDF_RENDER_LIMITEDIMAGECACHE);
+                FPDFBitmap_Destroy(b1);
+                cmp("offset_nguyen", r1);
+                // (2) ma tran float nhu duong o (PyramidTileRender)
+                QImage r2(rw, rh, QImage::Format_ARGB32); r2.fill(Qt::white);
+                FPDF_BITMAP b2 = FPDFBitmap_CreateEx(rw, rh, FPDFBitmap_BGRA, r2.bits(), r2.bytesPerLine());
+                FS_MATRIX m{float(sc), 0.0f, 0.0f, float(sc), float(-rx), float(-ry)};
+                FS_RECTF clip{0.0f, 0.0f, float(rw), float(rh)};
+                FPDF_RenderPageBitmapWithMatrix(b2, pg, &m, &clip, FPDF_ANNOT | FPDF_LCD_TEXT);
+                FPDFBitmap_Destroy(b2);
+                cmp("ma_tran_float_annot_lcd", r2);
+                // (3) doi chung CUNG CO: anh toan trang voi ANNOT|LCD, so voi ma tran float ANNOT|LCD
+                QImage fullT(fw, fh, QImage::Format_ARGB32); fullT.fill(Qt::white);
+                FPDF_BITMAP fbt = FPDFBitmap_CreateEx(fw, fh, FPDFBitmap_BGRA, fullT.bits(), fullT.bytesPerLine());
+                FPDF_RenderPageBitmap(fbt, pg, 0, 0, fw, fh, 0, FPDF_ANNOT | FPDF_LCD_TEXT);
+                FPDFBitmap_Destroy(fbt);
+                {
+                    const QImage saved = full; full = fullT;
+                    cmp("cung_co_annot_lcd(full_vs_matrix)", r2);
+                    full = saved;
+                }
+                FPDF_ClosePage(pg);
+            }
+            if (d) FPDF_CloseDocument(d);
+        }
+        const bool ok1 = renderAt(s, direct);
+        const bool ok2 = renderAt(4.0 * s, big);
+        if (!ok1 || !ok2) { out << "CTRL FAIL render\n"; out.flush(); PdfDocument::libRelease(); return 1; }
+        smooth = big.scaled(direct.width(), direct.height(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        stat("a_thang", direct);
+        stat("b_ngoi_thu_nho", smooth);
+        // DE 24/12 (muc 1 tiep): duong o/vung (PyramidTileRender) dung FPDF_ANNOT|FPDF_LCD_TEXT, khac co LIMITEDIMAGECACHE.
+        // Doi chung voi cung co do de biet cờ có đổi độ đậm hay không.
+        {
+            const int tileFlags = FPDF_ANNOT | FPDF_LCD_TEXT;
+            QImage dTile, bTile;
+            if (renderAt(s, dTile, tileFlags) && renderAt(4.0 * s, bTile, tileFlags)) {
+                stat("d_thang_annot_lcd", dTile);
+                QImage smTile = bTile.scaled(dTile.width(), dTile.height(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                stat("e_k4_thu_nho_annot_lcd", smTile);
+            }
+        }
+        // DE 24/12 (muc 1 tiep): anh trang lay tu ngoi muc 72 dpi (pyramidCoverFor: dpi nho nhat >= ti le), tuc 1,0 px/pt.
+        // Do: render 1,0 px/pt roi thu nho mượt ve s, so voi (a) va (b).
+        {
+            QImage hi72;
+            if (renderAt(1.0, hi72)) {
+                QImage sm72 = hi72.scaled(direct.width(), direct.height(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                stat("f_ngoi72dpi_thu_nho", sm72);
+            }
+        }
+        // DE 24/12 (muc 1 tiep): quet muc ngoi k (k*s), k=2 va 8, de tim muc khop voi anh trang.
+        for (double k : {2.0, 8.0}) {
+            QImage hi;
+            if (renderAt(k * s, hi)) {
+                QImage sm = hi.scaled(direct.width(), direct.height(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                stat(k == 2.0 ? "c_k2_thu_nho" : "c_k8_thu_nho", sm);
+            }
+        }
+        PdfDocument::libRelease();
+        return 0;
+    }
+    // DE 24/12 09h15 (muc 1, do net dam/nhat): --stroke-darkness-probe <in.pdf> <work.pdf>, <work.pdf> la BAN SAO.
+    // Chup khung vung nhin o 4 thoi diem: A vua mo · B bat Edit (Ctrl+E) · C sau sua chu (hop "Edit text line")
+    // · D 8 s sau Ctrl+Z. Moi khung: tong do den = sum(255-xam)/255 va xam toi nhat 2 diem anh (0 = den).
+    // In "STROKE <tag> ink= dark2=" va "STROKE_DIFF <tag> pct=" (lech % so voi A; > 5 % la DO). Anh ghi o %TEMP%/stroke_<tag>.png.
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--stroke-darkness-probe")) {
+        const QString inPath = QString::fromLocal8Bit(argv[2]);
+        const QString workPath = QString::fromLocal8Bit(argv[3]);
+        qputenv("TORREADER_STROKE_TRACE", "1");
+        QTextStream out(stdout);
+        // DE 24/12 15h: QT_QPA_PLATFORM=offscreen ⇒ viewport KHONG phai QOpenGLWidget ⇒ khung null, moi so do sai (RED gia).
+        // Dung ngay, khong do.
+        if (QGuiApplication::platformName() == QLatin1String("offscreen")) {
+            out << "STROKE env FAIL QT_QPA_PLATFORM=offscreen: khong co viewport GL; chay lai voi: env -u QT_QPA_PLATFORM\n";
+            out.flush();
+            return 3;
+        }
+        // Khong mo cua so tren man hinh (GL can cua so that nhung khong hien ra): WA_DontShowOnScreen.
+        const bool offscreenWin = qEnvironmentVariableIntValue("TORREADER_PROBE_OFFSCREEN_WIN") > 0;
+        bool allOk = true;
+        auto step = [&](const QString& name, bool ok, const QString& detail = QString()) {
+            allOk = allOk && ok;
+            out << "STROKE " << name << (ok ? " PASS" : " FAIL") << (detail.isEmpty() ? QString() : QStringLiteral(" ") + detail) << "\n";
+            out.flush();
+            return ok;
+        };
+        // DE 25/12 10h37 m1: TR_PROBE_C_PHASE=check ⇒ TIEN TRINH MOI chi mo tep da luu (khong copy lai, khong sua),
+        // kiem chu THAYDOI bang PDFium, in ket qua va thoat. Moi vong luu la mot tien trinh rieng (tools/round5_save_close.sh).
+        const bool phaseCheck = qEnvironmentVariable("TR_PROBE_C_PHASE") == QLatin1String("check");
+        const bool phaseSave = qEnvironmentVariable("TR_PROBE_C_PHASE") == QLatin1String("save");
+        // DE 25/12 10h37 m2: TR_PROBE_C_PHASE=ro ⇒ tep ghi bi dat chi doc truoc khi Save; probe kiem tep goc KHONG doi byte.
+        const bool phaseRo = qEnvironmentVariable("TR_PROBE_C_PHASE") == QLatin1String("ro");
+        const bool phaseTwo = qEnvironmentVariable("TR_PROBE_C_PHASE") == QLatin1String("two");
+        auto fileShaHex = [](const QString& p) -> QString {
+            QFile f(p);
+            if (!f.open(QIODevice::ReadOnly)) return QStringLiteral("ERR");
+            return QString::fromLatin1(QCryptographicHash::hash(f.readAll(), QCryptographicHash::Sha256).toHex());
+        };
+        if (phaseCheck) {
+            auto pumpC = [](int ms) { QElapsedTimer t; t.start(); while (t.elapsed() < ms) { QCoreApplication::processEvents(); QThread::msleep(5); } };
+            MainWindow wc;
+            wc.resize(1280, 900);
+            if (offscreenWin) wc.setAttribute(Qt::WA_DontShowOnScreen);
+            wc.show();
+            wc.openFile(workPath);
+            ContinuousView* vc = nullptr;
+            QElapsedTimer oc; oc.start();
+            while (oc.elapsed() < 60000 && !vc) {
+                pumpC(50);
+                ContinuousView* cv = wc.continuousViewForProbe();
+                if (cv && wc.probePageCount() > 0 && (cv->probeHasPageContent(0) || cv->hasSharpRegion(0)) && !cv->renderPending()) vc = cv;
+            }
+            QString txtC;
+            {
+                PdfDocument::libAddRef();
+                PdfDocument d;
+                if (d.open(workPath)) {
+                    QMutexLocker lk(&s_pdfiumMutex);
+                    TR_HOLDER_TAG();
+                    if (FPDF_PAGE p = FPDF_LoadPage(d.raw(), 0)) {
+                        if (FPDF_TEXTPAGE tp = FPDFText_LoadPage(p)) {
+                            const int n = FPDFText_CountChars(tp);
+                            std::vector<unsigned short> buf(size_t(n) + 1, 0);
+                            FPDFText_GetText(tp, 0, n, buf.data());
+                            txtC = QString::fromUtf16(reinterpret_cast<const char16_t*>(buf.data()));
+                            FPDFText_ClosePage(tp);
+                        }
+                        FPDF_ClosePage(p);
+                    }
+                }
+                PdfDocument::libRelease();
+            }
+            const bool thayDoi = txtC.contains(QStringLiteral("THAYDOI"));
+            out << "STROKE C_round_mo_lai_hien_thi " << (vc ? "PASS" : "FAIL") << "\n";
+            out << "STROKE C_round_mo_lai_chu_moi " << (thayDoi ? "PASS" : "FAIL") << " pdfium=" << (thayDoi ? "co" : "khong") << "\n";
+            out.flush();
+            wc.close();
+            return (vc && thayDoi) ? 0 : 1;
+        }
+        QFile::remove(workPath);
+        if (!QFile::copy(inPath, workPath)) { step(QStringLiteral("copy"), false); return 2; }
+        MainWindow w;
+        w.resize(1280, 900);
+        if (offscreenWin) w.setAttribute(Qt::WA_DontShowOnScreen);
+        w.show();
+        w.openFile(workPath);
+        auto pump = [](int ms) { QElapsedTimer t; t.start(); while (t.elapsed() < ms) { QCoreApplication::processEvents(); QThread::msleep(5); } };
+        ContinuousView* view = nullptr;
+        QElapsedTimer openT; openT.start();
+        while (openT.elapsed() < 180000 && !view) {
+            pump(50);
+            ContinuousView* cv = w.continuousViewForProbe();
+            if (cv && w.probePageCount() > 0 && (cv->probeHasPageContent(0) || cv->hasSharpRegion(0)) && !cv->renderPending()) view = cv;
+        }
+        if (!step(QStringLiteral("open"), view != nullptr)) return 1;
+        view->setFocus();
+        QWidget* vp = view->viewport();
+        pump(800);
+        struct Stat { double ink = 0; int dark2 = 255; bool null = true; };
+        auto stat = [](const QImage& img, int rows) {
+            Stat s;
+            if (img.isNull()) return s;
+            s.null = false;
+            const QImage g = img.convertToFormat(QImage::Format_Grayscale8);
+            int d1 = 255, d2 = 255;
+            for (int y = 0; y < qMin(rows, g.height()); ++y) {
+                const uchar* row = g.constScanLine(y);
+                for (int x = 0; x < g.width(); ++x) {
+                    const int v = row[x];
+                    s.ink += 255 - v;
+                    if (v < d1) { d2 = d1; d1 = v; } else if (v < d2) d2 = v;
+                }
+            }
+            s.ink /= 255.0;
+            s.dark2 = d2;
+            return s;
+        };
+        // Khung duoc luu nguyen ven; so lieu tinh SAU cung tren cung mot so hang (bar Edit doi cao viewport).
+        std::vector<QImage> frames;
+        std::vector<QString> tags;
+        auto frame = [&](const QString& tag) {
+            pump(50);
+            const QImage img = UiAutomation::readViewportFramebuffer(*view);
+            if (!img.isNull()) img.save(QDir::tempPath() + QStringLiteral("/stroke_%1.png").arg(tag));
+            // Lop net rieng (m_sharpPixmap) va trang thai: de tach "lop net" khoi "anh nen/raster" khi tinh do dam.
+            const QImage sharp = view->probeSharpImage();
+            const QRect sr = view->probeSharpRegion();
+            // DE 24/12 10h50: ly do khung null (viewport khong phai QOpenGLWidget da khoi tao GL) de khong do nham.
+            {
+                auto* glv = qobject_cast<QOpenGLWidget*>(view->viewport());
+                out << "STROKE_GL " << tag << " glWidget=" << (glv ? 1 : 0) << " glValid=" << (glv && glv->isValid() ? 1 : 0)
+                    << " winVisible=" << (w.isVisible() ? 1 : 0) << " frameNull=" << (img.isNull() ? 1 : 0) << "\n";
+            }
+            out << "STROKE_LAYER " << tag << " sharpHas=" << (view->hasSharpRegion(0) ? 1 : 0)
+                << " sharpRegion=" << sr.x() << "," << sr.y() << " " << sr.width() << "x" << sr.height()
+                << " sharpSeq=" << view->probeSharpSeq() << " renderPending=" << (view->renderPending() ? 1 : 0) << "\n";
+            if (!sharp.isNull()) sharp.save(QDir::tempPath() + QStringLiteral("/stroke_sharp_%1.png").arg(tag));
+            out.flush();
+            frames.push_back(img);
+            tags.push_back(tag);
+            return frames.size() - 1;
+        };
+        auto pressShortcut = [&w](const QKeySequence& seq) {
+            for (QAction* a : w.findChildren<QAction*>()) {
+                if (a->isEnabled() && !a->shortcut().isEmpty() && a->shortcut() == seq) {
+                    QShortcutEvent se(seq, 0, false); QCoreApplication::sendEvent(a, &se);
+                }
+            }
+        };
+        // DE 24/12 15h (mốc A): chụp SAU khi đã bật Edit và khung đứng yên (bố cục Edit không đổi nữa).
+        // Trước đây mốc A chụp trước Ctrl+E ⇒ khác bố cục (thanh Edit) và trang kế tiếp chưa vẽ ⇒ "ngoài khung" giả.
+        // DE 24/12 18h35 (muc 1): vong phong ZOOM phai TRA DU trang thai: cuon doc + cuon ngang + che do vua khung + zoom.
+        // In v,h,fit,zoom truoc/sau de chung minh. Anh luu %TEMP%/stroke_<tag>.png, KHONG day vao frames (khong lech chi so A/B/C/D).
+        // DE 24/12 14h45 muc b: TR_PROBE_B=1 ⇒ cuon qua 5 trang roi quay lai va thu nho 25 %, chup khung.
+        const bool probeB = qEnvironmentVariableIntValue("TR_PROBE_B") > 0;
+        auto scrollZoomShot = [&](const QString& tag) {
+            QScrollBar* vb = view->verticalScrollBar();
+            QScrollBar* hb = view->horizontalScrollBar();
+            DocTab* tab = w.currentTabForProbe();
+            const int v0 = vb->value(), h0 = hb->value();
+            const double z0 = view->zoom();
+            const double fit0 = tab ? tab->autoFitZoom : -1.0;
+            for (int i = 1; i <= 5; ++i) { vb->setValue(qMin(vb->maximum(), vb->maximum() * i / 5)); pump(300); }
+            vb->setValue(v0); pump(300);
+            view->setZoom(0.25); pump(300);
+            // Dua ve dau tai lieu (cung vi tri cho moi lan chup).
+            vb->setValue(0); hb->setValue(0); pump(300);
+            QElapsedTimer zt; zt.start(); QImage last = UiAutomation::readViewportFramebuffer(*view); QElapsedTimer stb; stb.start();
+            while (zt.elapsed() < 40000 && stb.elapsed() < 6000) {
+                pump(200);
+                const QImage cur = UiAutomation::readViewportFramebuffer(*view);
+                if (view->renderPending() || cur != last) { stb.restart(); last = cur; }
+            }
+            const QImage shot = UiAutomation::readViewportFramebuffer(*view);
+            if (!shot.isNull()) shot.save(QDir::tempPath() + QStringLiteral("/stroke_%1.png").arg(tag));
+            out << "STROKE " << tag << "_thu_nho_25 v=" << vb->value() << " h=" << hb->value() << " zoom=" << view->zoom()
+                << " settleMs=" << zt.elapsed() << "\n"; out.flush();
+            // Tra du trang thai: zoom, che do vua khung (autoFitZoom cua tab), cuon ngang, cuon doc.
+            view->setZoom(z0); pump(300);
+            if (tab) tab->autoFitZoom = fit0;
+            vb->setValue(v0); hb->setValue(h0); pump(300);
+            out << "STROKE " << tag << "_tra_lai v=" << vb->value() << " h=" << hb->value() << " fit=" << (tab ? tab->autoFitZoom : -1.0)
+                << " zoom=" << view->zoom() << " | truoc v=" << v0 << " h=" << h0 << " fit=" << fit0 << " zoom=" << z0 << "\n"; out.flush();
+        };
+        auto settleView = [&](const char* tag) {
+            // DE 24/12 15h: cho TOI KHI cac trang dau co tho (thumbnail den cham ~3-4 s, sau luc khung da "dung yen").
+            QElapsedTimer pre; pre.start();
+            const int need = qMin(3, w.probePageCount());
+            while (pre.elapsed() < 30000 && view->countPageLowRes() < need) pump(200);
+            QElapsedTimer st; st.start(); QElapsedTimer stable; stable.start();
+            QImage last = UiAutomation::readViewportFramebuffer(*view);
+            while (st.elapsed() < 30000) {
+                pump(200);
+                const QImage cur = UiAutomation::readViewportFramebuffer(*view);
+                if (view->renderPending() || cur != last) { stable.restart(); last = cur; }
+                if (stable.elapsed() >= 3000) break;
+            }
+            out << "STROKE settle-" << tag << " lowres=" << view->countPageLowRes() << "/" << need << " waitMs=" << st.elapsed() << " stableMs=" << stable.elapsed() << "\n"; out.flush();
+        };
+        settleView("pre-edit");
+        pressShortcut(QKeySequence(QStringLiteral("Ctrl+E")));
+        pump(300);
+        settleView("edit-on");
+        frame(QStringLiteral("A_vua_mo"));
+        frame(QStringLiteral("B_bat_edit"));
+        // DE 24/12 18h35 (muc 2): LUOT DOI CHIEU (chi TR_PROBE_B): Edit bat, KHONG sua chu.
+        // A = chup truoc vong phong; A2 = chup sau scrollZoomShot + cho probeImageReady + on dinh.
+        // A2 cung trai qua mot vong phong nen so D voi A2 la cong bang (khong con lech do vong phong).
+        QImage refA, refA2;
+        bool refOk = false;
+        if (probeB) {
+            refA = UiAutomation::readViewportFramebuffer(*view);
+            if (!refA.isNull()) refA.save(QDir::tempPath() + QStringLiteral("/stroke_REF_A.png"));
+            scrollZoomShot(QStringLiteral("REF_vong"));
+            QElapsedTimer rr; rr.start();
+            while (rr.elapsed() < 15000 && !view->probeImageReady(0)) pump(100);
+            out << "STROKE REF_img_san_sang ms=" << rr.elapsed() << " ready=" << (view->probeImageReady(0) ? 1 : 0) << "\n"; out.flush();
+            QElapsedTimer rs; rs.start(); QElapsedTimer stable; stable.start();
+            QImage last = UiAutomation::readViewportFramebuffer(*view);
+            while (rs.elapsed() < 30000 && stable.elapsed() < 2000) {
+                pump(200);
+                const QImage cur = UiAutomation::readViewportFramebuffer(*view);
+                if (view->renderPending() || cur != last) { stable.restart(); last = cur; }
+            }
+            refA2 = UiAutomation::readViewportFramebuffer(*view);
+            if (!refA2.isNull()) refA2.save(QDir::tempPath() + QStringLiteral("/stroke_REF_A2.png"));
+            refOk = !refA.isNull() && !refA2.isNull() && refA.size() == refA2.size();
+            out << "STROKE REF_ok=" << (refOk ? 1 : 0) << " sizeA=" << refA.width() << "x" << refA.height()
+                << " sizeA2=" << refA2.width() << "x" << refA2.height() << "\n"; out.flush();
+        }
+        // C: sua chu bang hop "Edit text line" (cung cach T1B), dien THAYDOI, OK.
+        QAction* replaceAct = w.findChild<QAction*>(QStringLiteral("contentEditReplaceText"));
+        bool textReplaced = false;
+        // DE 24/12 11h45 (1): diem bam chon chu; khung do = dai quanh chu do (khong ca trang).
+        QPoint editPt(vp->width() / 2, vp->height() / 2);
+        if (replaceAct) {
+            QTimer filler;
+            QObject::connect(&filler, &QTimer::timeout, &w, [&]() {
+                for (QWidget* top : QApplication::topLevelWidgets()) {
+                    auto* dlg = qobject_cast<QDialog*>(top);
+                    if (!dlg || !dlg->isVisible() || dlg->objectName() != QLatin1String("contentEditTextDialog")) continue;
+                    if (auto* val = dlg->findChild<QLineEdit*>(QStringLiteral("contentEditTextValue"))) {
+                        val->setText(QStringLiteral("THAYDOI"));
+                        textReplaced = true;
+                        dlg->accept();
+                    }
+                    return;
+                }
+            });
+            filler.start(30);
+            // DE 24/12 23h05 (A1a): TR_PROBE_BOX=x,y ⇒ chon DUNG chu tai diem do (khong quet), toa do trong khung vien.
+            QList<QPoint> boxPts;
+            const QString boxEnv = QString::fromLocal8Bit(qgetenv("TR_PROBE_BOX"));
+            if (!boxEnv.isEmpty()) {
+                const QStringList xy = boxEnv.split(QLatin1Char(','));
+                if (xy.size() == 2) {
+                    // DE 24/12 23h45: mot lan bam tai diem co dinh khong chon chu (do3 sua_chu FAIL 3/3,
+                    // luoi quet thi PASS). Thu lai cung diem toi 20 lan cho den khi Replace bat len.
+                    const QPoint fixed(xy[0].trimmed().toInt(), xy[1].trimmed().toInt());
+                    // 24/12 (A1a, do3 nen/a752): diem co dinh khong bat Replace tren ban dung (replaceEnabled=0
+                    // 20/20) ⇒ thu 2 lan roi roi sang luoi quet de khong bo qua chu that.
+                    for (int k = 0; k < 2; ++k) boxPts.append(fixed);
+                }
+            }
+            QElapsedTimer scan; scan.start();
+            // DE 25/12 muc 7: ghi kich thuoc vung nhin de chon 3 diem co dinh (trai tren, giua, phai duoi) cho moi tep.
+            { out << "STROKE viewport_size " << vp->width() << "x" << vp->height() << "\n"; out.flush(); }
+            // Luoi quet: y,x lap theo luoi 16 px (luon chay sau diem co dinh neu chua bat Replace).
+            const int gridStart = boxPts.size();
+            for (int y = 16; y < vp->height() && !textReplaced && scan.elapsed() < 120000; y += 16) {
+                for (int x = 16; x < vp->width() && !textReplaced; x += 16) boxPts.append(QPoint(x, y));
+            }
+            // DE 25/12 muc 7: TR_PROBE_SCAN_CENTER=1 ⇒ luoi quet bat dau tu giua vung nhin (xa dan), de do diem giua.
+            if (qEnvironmentVariableIsSet("TR_PROBE_SCAN_CENTER")) {
+                const QPoint c(vp->width() / 2, vp->height() / 2);
+                std::stable_sort(boxPts.begin() + gridStart, boxPts.end(), [&](const QPoint& a, const QPoint& b) {
+                    const int da = (a.x() - c.x()) * (a.x() - c.x()) + (a.y() - c.y()) * (a.y() - c.y());
+                    const int db = (b.x() - c.x()) * (b.x() - c.x()) + (b.y() - c.y()) * (b.y() - c.y());
+                    return da < db;
+                });
+            }
+            for (int pi = 0; pi < boxPts.size() && !textReplaced && scan.elapsed() < 120000; ++pi) {
+                {
+                    const int x = boxPts[pi].x(), y = boxPts[pi].y();
+                    const QPointF lp(x, y), gp = vp->mapToGlobal(QPoint(x, y));
+                    QMouseEvent press(QEvent::MouseButtonPress, lp, gp, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                    QMouseEvent rel(QEvent::MouseButtonRelease, lp, gp, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                    QApplication::sendEvent(vp, &press);
+                    QApplication::sendEvent(vp, &rel);
+                    pump(8);
+                    { out << "STROKE probe_pt " << x << "," << y << " try=" << pi << " replaceEnabled=" << (replaceAct->isEnabled() ? 1 : 0) << "\n"; out.flush(); }
+                    if (!replaceAct->isEnabled()) continue;
+                    editPt = lp.toPoint();
+                    replaceAct->trigger();
+                    // DE 25/12 09h37 m2 (TR_PROBE_UNDO_BUSY=1): Ctrl+Z THAT khi lenh thay chu dang chay (status "Editing..").
+                    if (qEnvironmentVariableIsSet("TR_PROBE_UNDO_BUSY")) {
+                        QElapsedTimer bz; bz.start(); bool busy = false;
+                        while (bz.elapsed() < 3000 && !busy) {
+                            pump(5);
+                            auto* st = w.findChild<QLabel*>(QStringLiteral("contentEditStatusLabel"));
+                            busy = st && (st->text().contains(QLatin1String("Editing")) || st->text().contains(QLatin1String("Saving")));
+                        }
+                        out << "STROKE UNDO_BUSY_dang_ban=" << (busy ? 1 : 0) << " ms=" << bz.elapsed() << "\n"; out.flush();
+                        if (busy) { pressShortcut(QKeySequence(Qt::CTRL | Qt::Key_Z)); out << "STROKE UNDO_BUSY_ctrlz_da_gui\n"; out.flush(); }
+                    }
+                    QElapsedTimer dt; dt.start();
+                    while (dt.elapsed() < 4000 && !textReplaced) pump(20);
+                }
+            }
+            filler.stop();
+        }
+        if (!step(QStringLiteral("sua_chu"), textReplaced)) return 1;
+        if (qEnvironmentVariableIsSet("TR_PROBE_UNDO_BUSY")) {
+            // DE 25/12 09h37 m2: cho lenh thay chu + Undo (da xep hang luc dang ban) chay xong: status khong con
+            // Editing/Saving va khung on dinh 3 s (toi da 60 s). Sau do so anh voi khung A (truoc khi sua).
+            QElapsedTimer q; q.start();
+            QElapsedTimer stable; stable.start();
+            QImage lastImg = UiAutomation::readViewportFramebuffer(*view);
+            while (q.elapsed() < 60000 && stable.elapsed() < 3000) {
+                pump(200);
+                auto* st = w.findChild<QLabel*>(QStringLiteral("contentEditStatusLabel"));
+                const bool busyNow = st && (st->text().contains(QLatin1String("Editing")) || st->text().contains(QLatin1String("Saving")));
+                const QImage cur = UiAutomation::readViewportFramebuffer(*view);
+                if (busyNow || cur != lastImg) { stable.restart(); lastImg = cur; }
+            }
+            const QImage fin = UiAutomation::readViewportFramebuffer(*view);
+            long long mismatch = -1;
+            if (!fin.isNull() && !frames[0].isNull() && fin.size() == frames[0].size()) {
+                const QImage fa = frames[0].convertToFormat(QImage::Format_ARGB32), fb = fin.convertToFormat(QImage::Format_ARGB32);
+                mismatch = 0;
+                int bx0 = INT_MAX, by0 = INT_MAX, bx1 = -1, by1 = -1;
+                for (int y = 0; y < fa.height(); ++y) {
+                    const QRgb* ra = reinterpret_cast<const QRgb*>(fa.constScanLine(y));
+                    const QRgb* rb = reinterpret_cast<const QRgb*>(fb.constScanLine(y));
+                    for (int x = 0; x < fa.width(); ++x) if (ra[x] != rb[x]) {
+                        ++mismatch; bx0 = qMin(bx0, x); by0 = qMin(by0, y); bx1 = qMax(bx1, x); by1 = qMax(by1, y);
+                    }
+                }
+                // DE 25/12 09h37 m2: vi tri vat lech (chi do): bbox cua cac pixel khac.
+                if (mismatch > 0) {
+                    out << "STROKE UNDO_BUSY_bbox_lech=" << bx0 << "," << by0 << " - " << bx1 << "," << by1 << "\n";
+                    // DE 25/12 09h37 m2: luu cat 80x40 quanh vung lech (A va sau Undo) de xem bang mat (chi do).
+                    const QRect crop = QRect(bx0 - 30, by0 - 14, 80, 40).intersected(fa.rect());
+                    fa.copy(crop).scaled(crop.size() * 6, Qt::KeepAspectRatio, Qt::FastTransformation).save(QDir::tempPath() + QStringLiteral("/undo_A_crop.png"));
+                    fb.copy(crop).scaled(crop.size() * 6, Qt::KeepAspectRatio, Qt::FastTransformation).save(QDir::tempPath() + QStringLiteral("/undo_fin_crop.png"));
+                }
+            }
+            out << "STROKE UNDO_BUSY_cho_xong_ms=" << q.elapsed() << "\n"; out.flush();
+            step(QStringLiteral("UNDO_BUSY_trang_giong_ban_dau"), mismatch == 0, QStringLiteral("pixLech=%1").arg(mismatch));
+            out << "STROKE C_round_dong_epoch_ms=" << QDateTime::currentMSecsSinceEpoch() << "\n"; out.flush();
+            return allOk ? 0 : 1;
+        }
+        // DE 24/12 10h50: khung C chup KHI chu moi da hien (cho toi 10 s, ghi ms), khong phai 1,5 s co dinh.
+        // DE 24/12 11h45 (1): mốc = khung B (sau Ctrl+E, bố cục Edit đã đứng yên, cùng cỡ với C/D). "Seen" = có
+        // pixel đổi BÊN TRONG khung chữ vừa sửa (quanh điểm bấm, nới 4 px), KHÔNG phải cả màn hình.
+        const QRect editBand = QRect(editPt - QPoint(400, 40), QSize(800, 80))
+                                   .intersected(QRect(QPoint(0, 0), frames[1].isNull() ? QSize(0, 0) : frames[1].size()));
+        auto changedIn = [](const QImage& fa, const QImage& fb, const QRect& band, QRect* bboxOut) -> long long {
+            if (fa.isNull() || fb.isNull() || fa.size() != fb.size() || band.isEmpty()) return -1;
+            const QImage ga = fa.convertToFormat(QImage::Format_Grayscale8);
+            const QImage gb = fb.convertToFormat(QImage::Format_Grayscale8);
+            long long n = 0;
+            int bx0 = INT_MAX, by0 = INT_MAX, bx1 = -1, by1 = -1;
+            for (int y = band.top(); y <= band.bottom(); ++y) {
+                const uchar* ra = ga.constScanLine(y);
+                const uchar* rb = gb.constScanLine(y);
+                for (int x = band.left(); x <= band.right(); ++x) {
+                    if (ra[x] == rb[x]) continue;
+                    ++n;
+                    bx0 = qMin(bx0, x); by0 = qMin(by0, y); bx1 = qMax(bx1, x); by1 = qMax(by1, y);
+                }
+            }
+            if (bboxOut) *bboxOut = n > 0 ? QRect(QPoint(bx0, by0), QPoint(bx1, by1)) : QRect();
+            return n;
+        };
+        QElapsedTimer showT; showT.start();
+        bool seen = false;
+        while (showT.elapsed() < 60000 && !seen) {
+            pump(20);
+            const QImage now = UiAutomation::readViewportFramebuffer(*view);
+            seen = !now.isNull() && changedIn(frames[1], now, editBand, nullptr) > 0;
+        }
+        const qint64 showMs = showT.elapsed();
+        out << "STROKE C_chu_moi_ms=" << showMs << " hien=" << (seen ? 1 : 0) << "\n"; out.flush();
+        step(QStringLiteral("C_chu_moi_trong_0_5s"), seen && showMs <= 500, QStringLiteral("ms=%1").arg(showMs));
+        pump(300);
+        frame(QStringLiteral("C_sau_sua_chu"));
+        if (probeB) scrollZoomShot(QStringLiteral("B_new_25"));
+        // Hoan tac dung dung dau mut hoat dong: action contentEditUndo cua thanh Edit (Ctrl+Z tren
+        // m_undoAct chi la lich su cua trang chinh, undoStack=0 khi do). Cho nut bat len truoc khi bam.
+        {
+            QAction* ua = w.findChild<QAction*>(QStringLiteral("contentEditUndo"));
+            QElapsedTimer ue; ue.start();
+            while (ue.elapsed() < 10000 && !(ua && ua->isEnabled())) pump(50);
+            out << "STROKE undo-enabled=" << (ua && ua->isEnabled() ? 1 : 0) << " waitMs=" << ue.elapsed() << "\n"; out.flush();
+            // DE 24/12 13h50: Undo khong bat ⇒ khong co hoan tac de do: DO ro rang (khong de D so voi A nhu da hoan tac).
+            step(QStringLiteral("D_undo_bat"), ua && ua->isEnabled(), QStringLiteral("waitMs=%1").arg(ue.elapsed()));
+            if (ua && ua->isEnabled()) ua->trigger();
+            // DE 24/12 15h: Undo chay nen (~2-3 s). Cho den khi REDO bat len (Undo da ap xong) truoc khi do khung.
+            if (QAction* ra = w.findChild<QAction*>(QStringLiteral("contentEditRedo"))) {
+                QElapsedTimer re; re.start();
+                while (re.elapsed() < 60000 && !ra->isEnabled()) pump(50);
+                out << "STROKE redo-enabled=" << (ra->isEnabled() ? 1 : 0) << " waitMs=" << re.elapsed() << "\n"; out.flush();
+            }
+        }
+        // DE 24/12 13h50 (do D): thay vi cho co dinh 8 s, cho khung hinh ON DINH (khong doi 1,5 s, toi da 20 s)
+        // de ca anh trang xin lai sau Undo da ve xong truoc khi chup D.
+        {
+            // DE 24/12 14h45 muc b (TR_PROBE_B): cho anh trang lon (1,677x) cai xong truoc khi do D; neu khong, D chup thumbnail.
+            if (probeB) {
+                QElapsedTimer rb; rb.start();
+                while (rb.elapsed() < 15000 && !view->probeImageReady(0)) pump(100);
+                out << "STROKE D_img_lon_san_sang ms=" << rb.elapsed() << " ready=" << (view->probeImageReady(0) ? 1 : 0) << "\n"; out.flush();
+            }
+            QElapsedTimer st; st.start();
+            QImage prevF = UiAutomation::readViewportFramebuffer(*view);
+            int still = 0;
+            // DE 24/12 14h45 muc b: sau vong thu nho 25 % ⇒ phong lai, anh 1,677x cua trang co the ve sau >3 s: cho dai hon.
+            const int needStill = probeB ? 8 : 3;
+            while (st.elapsed() < (probeB ? 40000 : 20000) && still < needStill) {
+                pump(500);
+                const QImage nowF = UiAutomation::readViewportFramebuffer(*view);
+                still = (!nowF.isNull() && !prevF.isNull() && changedIn(prevF, nowF, editBand, nullptr) == 0) ? still + 1 : 0;
+                prevF = nowF;
+            }
+            out << "STROKE D_on_dinh_ms=" << st.elapsed() << " still=" << still << "\n"; out.flush();
+        }
+        frame(QStringLiteral("D_8s_sau_undo"));
+        if (probeB) scrollZoomShot(QStringLiteral("B_old_25"));
+        int rows = INT_MAX;
+        for (const QImage& im : frames) if (!im.isNull()) rows = qMin(rows, im.height());
+        const Stat sA = stat(frames[0], rows);
+        // DE 24/12 10h50: so diem anh khac giua hai khung (trong vung region, rong = ca khung). Tra ve bbox cac diem khac.
+        auto diffPx = [&](const QImage& fa, const QImage& fb, const QRect& region, QRect* bboxOut) -> long long {
+            if (fa.isNull() || fb.isNull()) return -1;
+            const QImage ga = fa.convertToFormat(QImage::Format_Grayscale8);
+            const QImage gb = fb.convertToFormat(QImage::Format_Grayscale8);
+            long long n = 0;
+            int bx0 = INT_MAX, by0 = INT_MAX, bx1 = -1, by1 = -1;
+            const int w = qMin(ga.width(), gb.width());
+            const int h = qMin(rows, qMin(ga.height(), gb.height()));
+            for (int y = 0; y < h; ++y) {
+                const uchar* ra = ga.constScanLine(y);
+                const uchar* rb = gb.constScanLine(y);
+                for (int x = 0; x < w; ++x) {
+                    if (ra[x] == rb[x]) continue;
+                    if (!region.isNull() && !region.contains(QPoint(x, y))) continue;
+                    ++n;
+                    bx0 = qMin(bx0, x); by0 = qMin(by0, y); bx1 = qMax(bx1, x); by1 = qMax(by1, y);
+                }
+            }
+            if (bboxOut) *bboxOut = n > 0 ? QRect(QPoint(bx0, by0), QPoint(bx1, by1)) : QRect();
+            return n;
+        };
+        // DE 24/12 18h35 (muc 3): A vs A2 (cung khung, sau mot vong phong). Do lech + thu dich (dx,dy) trong ±2 px.
+        // Dich ve 0 = vi tri khung (lech do vong phong); khong ve 0 = anh ve lai o ti le khac (loi that, sua rieng).
+        if (refOk) {
+            QRect refBox;
+            const long long nRef = diffPx(refA, refA2, QRect(), &refBox);
+            const QImage ga = refA.convertToFormat(QImage::Format_Grayscale8);
+            const QImage gb = refA2.convertToFormat(QImage::Format_Grayscale8);
+            const int hh = qMin(rows, qMin(ga.height(), gb.height())), ww = qMin(ga.width(), gb.width());
+            long long bestN = -1; int bdx = 0, bdy = 0;
+            QString shifts;
+            for (int dy = -2; dy <= 2; ++dy)
+                for (int dx = -2; dx <= 2; ++dx) {
+                    long long n = 0;
+                    for (int y = 2; y < hh - 2; ++y) {
+                        const uchar* ra = ga.constScanLine(y);
+                        const uchar* rb = gb.constScanLine(y + dy);
+                        for (int x = 2; x < ww - 2; ++x) if (ra[x] != rb[x + dx]) ++n;
+                    }
+                    shifts += QStringLiteral(" (%1,%2)=%3").arg(dx).arg(dy).arg(n);
+                    if (bestN < 0 || n < bestN) { bestN = n; bdx = dx; bdy = dy; }
+                }
+            out << "REF_A_vs_A2 pxDoi=" << nRef << " bbox=" << refBox.x() << "," << refBox.y() << " " << refBox.width() << "x" << refBox.height()
+                << " | dich(dx,dy)=n:" << shifts << " | tot_nhat=(" << bdx << "," << bdy << ") n=" << bestN << "\n"; out.flush();
+        }
+        // Khung chu = bbox cac diem doi giua A va C (khung sau sua). Khong co chu moi (0 diem doi) ⇒ DO.
+        // DE 24/12 10h50: C doi 0 diem ⇒ DO; D so voi A trong khung chu > 20 diem ⇒ DO.
+        QRect textBox;
+        const long long cChanged = frames.size() >= 3 ? changedIn(frames[1], frames[2], editBand, &textBox) : -1;
+        // Khung null (GL khong doc duoc framebuffer) ⇒ KHONG co so do: DO, khong PASS gia.
+        bool framesOk = true;
+        for (const QImage& im : frames) framesOk = framesOk && !im.isNull();
+        const bool cOk = framesOk && cChanged > 0;
+        step(QStringLiteral("C_chu_moi_hien"), cOk, QStringLiteral("pxDoiSoVoiA=%1 khung=%2,%3 %4x%5").arg(cChanged)
+                .arg(textBox.x()).arg(textBox.y()).arg(textBox.width()).arg(textBox.height()));
+        for (size_t k = 0; k < frames.size(); ++k) {
+            const Stat s = stat(frames[k], rows);
+            out << "STROKE " << tags[k] << " rows=" << rows << " ink=" << QString::number(s.ink, 'f', 1) << " dark2=" << s.dark2 << " null=" << (s.null ? 1 : 0) << "\n";
+            if (k == 0) continue;
+            const double pct = sA.ink > 0 ? 100.0 * (s.ink - sA.ink) / sA.ink : 0.0;
+            // DE 24/12 18h35 (muc 4): D (k>=3) phai khop MOC A2 (cung trai qua vong phong). Vẫn in D-vs-A (changed).
+            const QImage& base = (k >= 3 && refOk) ? refA2 : frames[0];
+            const long long changed = diffPx(frames[0], frames[k], QRect(), nullptr);
+            const long long changedBase = diffPx(base, frames[k], QRect(), nullptr);
+            // Trong khung chu: D (sau Ctrl+Z) phai giong moc, toi da 20 diem. Khung C thi khong ap dung (C phai doi).
+            QRect inBoxBbox;
+            const long long inBox = (k >= 3 && !textBox.isNull()) ? diffPx(base, frames[k], textBox.adjusted(-2, -2, 2, 2), &inBoxBbox) : 0;
+            const bool dOk = framesOk && ((k < 3) || inBox <= 20);
+            if (k >= 3) step(QStringLiteral("D_hoan_tac_giong_A_trong_khung"), dOk, QStringLiteral("pxTrongKhung=%1 moc=%2").arg(inBox).arg(k >= 3 && refOk ? "A2" : "A"));
+            // DE 24/12 11h45 (4): NGOAI khung chu 0 diem doi so voi moc. Truoc day verdict chi xet khung ⇒ bo sot WD_B (ca trang toi 7,6 %).
+            const long long outside = (k >= 2 && !textBox.isNull()) ? changedBase - diffPx(base, frames[k], textBox.adjusted(-2, -2, 2, 2), nullptr) : 0;
+            const bool outOk = framesOk && outside == 0;
+            if (k >= 2) step(QStringLiteral("NGOAI_khung_0_px_") + tags[k], outOk, QStringLiteral("ngoaiKhung=%1").arg(outside));
+            // DE 24/12 (ngoai khung 81): bbox va 5 diem mau ngoai khung chu, de khoanh vung nguyen nhan (chi chan doan).
+            if (k >= 2 && outside > 0 && framesOk) {
+                const QImage ga = base.convertToFormat(QImage::Format_Grayscale8);
+                const QImage gb = frames[k].convertToFormat(QImage::Format_Grayscale8);
+                const QRect tb = textBox.adjusted(-2, -2, 2, 2);
+                int ox0 = INT_MAX, oy0 = INT_MAX, ox1 = -1, oy1 = -1, shown = 0;
+                QString samples;
+                const int hh = qMin(rows, qMin(ga.height(), gb.height())), ww = qMin(ga.width(), gb.width());
+                for (int y = 0; y < hh; ++y)
+                    for (int x = 0; x < ww; ++x) {
+                        if (ga.constScanLine(y)[x] == gb.constScanLine(y)[x] || tb.contains(QPoint(x, y))) continue;
+                        ox0 = qMin(ox0, x); oy0 = qMin(oy0, y); ox1 = qMax(ox1, x); oy1 = qMax(oy1, y);
+                        if (shown < 5) { samples += QStringLiteral(" (%1,%2 A=%3 D=%4)").arg(x).arg(y).arg(ga.constScanLine(y)[x]).arg(gb.constScanLine(y)[x]); ++shown; }
+                    }
+                out << "STROKE_OUT " << tags[k] << " bbox=" << ox0 << "," << oy0 << " " << (ox1 - ox0 + 1) << "x" << (oy1 - oy0 + 1)
+                    << " samples=" << samples << "\n";
+                // DE 24/12 14h45 muc b (chan doan): phan biet lech SAC (cung do xam lech it, vd. ANH/resample) va lech HINH HOC
+                // (dich 1-2 px). Dem diem lech co |da|<=8, va so sanh A voi D dich (dx,dy)=(1,0),(0,1),(-1,0),(0,-1),(2,2).
+                {
+                    const int hh2 = qMin(rows, qMin(ga.height(), gb.height())), ww2 = qMin(ga.width(), gb.width());
+                    long long sumAbs = 0, nAll = 0, nSmall = 0;
+                    for (int y = 4; y < hh2 - 4; ++y)
+                        for (int x = 4; x < ww2 - 4; ++x) {
+                            const int d = int(ga.constScanLine(y)[x]) - int(gb.constScanLine(y)[x]);
+                            if (d == 0) continue;
+                            ++nAll; sumAbs += qAbs(d); if (qAbs(d) <= 8) ++nSmall;
+                        }
+                    QStringList shifts;
+                    const int dxy[5][2] = {{1,0},{0,1},{-1,0},{0,-1},{2,2}};
+                    for (const auto& s : dxy) {
+                        long long same = 0, tot = 0;
+                        for (int y = 4; y < hh2 - 4; y += 2)
+                            for (int x = 4; x < ww2 - 4; x += 2) {
+                                ++tot;
+                                if (qAbs(int(ga.constScanLine(y)[x]) - int(gb.constScanLine(y + s[1])[x + s[0]])) <= 2) ++same;
+                            }
+                        shifts << QStringLiteral("(%1,%2)=%3%").arg(s[0]).arg(s[1]).arg(tot ? 100.0 * same / tot : 0.0, 0, 'f', 1);
+                    }
+                    out << "STROKE_TONE " << tags[k] << " lechPx=" << nAll << " meanAbs=" << (nAll ? double(sumAbs) / nAll : 0.0, 0, 'f', 2)
+                        << " nhoHon8=" << nSmall << " khopKhiDich(A~D cung 2 muc): " << shifts.join(' ') << "\n";
+                }
+            }
+            out << "STROKE_DIFF " << tags[k] << " pct=" << QString::number(pct, 'f', 2) << " verdict=" << (dOk && outOk && (k != 2 || cOk) ? "OK" : "RED")
+                << " pxDoiSoVoiA=" << changed << " base=" << (k >= 3 && refOk ? "A2" : "A") << " pxDoiSoVoiBase=" << changedBase << " pxTrongKhungChu=" << inBox << " ngoaiKhung=" << outside
+                << " bboxTrongKhung=" << inBoxBbox.x() << "," << inBoxBbox.y() << " " << inBoxBbox.width() << "x" << inBoxBbox.height();
+            if (k >= 3 && !textBox.isNull() && framesOk) {
+                // DE 24/12 15h45: do do lech lon nhat trong khung chu (muc xam) de phan biet nhieu khu rang cua va lech that.
+                const QImage ga = base.convertToFormat(QImage::Format_Grayscale8);
+                const QImage gb = frames[k].convertToFormat(QImage::Format_Grayscale8);
+                int maxd = 0, n20 = 0;
+                for (int y = qMax(0, textBox.top() - 2); y <= qMin(textBox.bottom() + 2, qMin(ga.height(), gb.height()) - 1); ++y)
+                    for (int x = qMax(0, textBox.left() - 2); x <= qMin(textBox.right() + 2, qMin(ga.width(), gb.width()) - 1); ++x) {
+                        const int dd = qAbs(int(ga.constScanLine(y)[x]) - int(gb.constScanLine(y)[x]));
+                        maxd = qMax(maxd, dd); if (dd > 20) ++n20;
+                    }
+                out << " maxDiffKhung=" << maxd << " n>20=" << n20;
+            }
+            out << "\n";
+        }
+        // DE 24/12 18h50 muc c (TR_PROBE_C=1): luu qua nut Save (onSaveFile), dong, mo lai; chu moi con dung trong tep.
+        // Kiem bang text PDFium cua trang (THAYDOI), khong bang diem anh (bo cuc sau mo lai khac luc sua).
+        if (qEnvironmentVariableIntValue("TR_PROBE_C") > 0 && framesOk && !textBox.isNull()) {
+            auto pageHasText = [](const QString& path, const QString& needle) -> QString {
+                PdfDocument::libAddRef();
+                QString txt;
+                PdfDocument d;
+                if (d.open(path)) {
+                    QMutexLocker lk(&s_pdfiumMutex);
+                    TR_HOLDER_TAG();
+                    if (FPDF_PAGE p = FPDF_LoadPage(d.raw(), 0)) {
+                        if (FPDF_TEXTPAGE tp = FPDFText_LoadPage(p)) {
+                            const int n = FPDFText_CountChars(tp);
+                            std::vector<unsigned short> buf(size_t(n) + 1, 0);
+                            FPDFText_GetText(tp, 0, n, buf.data());
+                            txt = QString::fromUtf16(reinterpret_cast<const char16_t*>(buf.data()));
+                            FPDFText_ClosePage(tp);
+                        }
+                        FPDF_ClosePage(p);
+                    }
+                }
+                PdfDocument::libRelease();
+                return txt.contains(needle) ? QStringLiteral("co") : QStringLiteral("khong");
+            };
+            // DE 24/12 20h02: sau Undo (D) tep KHONG co chu moi. Bam Redo, cho Redo tat + Undo bat + chu moi hien,
+            // roi moi luu. Chu moi = pixel doi trong khung chu (cung tieu chi "seen" cua C_chu_moi).
+            {
+                QAction* ra = w.findChild<QAction*>(QStringLiteral("contentEditRedo"));
+                QAction* ua2 = w.findChild<QAction*>(QStringLiteral("contentEditUndo"));
+                QElapsedTimer rw; rw.start();
+                while (rw.elapsed() < 10000 && !(ra && ra->isEnabled())) pump(50);
+                const bool redoOn = ra && ra->isEnabled();
+                if (redoOn) ra->trigger();
+                QElapsedTimer rv; rv.start();
+                bool redoSeen = false;
+                long long lastChg = -1; int lastLog = 0;
+                while (redoOn && rv.elapsed() < 60000 && !redoSeen) {
+                    pump(50);
+                    const QImage now = UiAutomation::readViewportFramebuffer(*view);
+                    lastChg = changedIn(frames[1], now, editBand, nullptr);
+                    redoSeen = !ra->isEnabled() && ua2 && ua2->isEnabled() && lastChg > 0;
+                    if (rv.elapsed() / 5000 != lastLog) {   // chan doan: moi 5 s
+                        lastLog = rv.elapsed() / 5000;
+                        out << "STROKE C_redo_cho ms=" << rv.elapsed() << " redoEnabled=" << (ra->isEnabled() ? 1 : 0)
+                            << " undoEnabled=" << (ua2 && ua2->isEnabled() ? 1 : 0) << " pxBandVsB=" << lastChg
+                            << " renderPending=" << (view->renderPending() ? 1 : 0) << "\n"; out.flush();
+                    }
+                }
+                out << "STROKE C_redo waitMs=" << rv.elapsed() << " redoOn=" << (redoOn ? 1 : 0) << " undoOn=" << (ua2 && ua2->isEnabled() ? 1 : 0) << "\n"; out.flush();
+                step(QStringLiteral("C_redo_chu_moi_hien"), redoSeen, QStringLiteral("ms=%1").arg(rv.elapsed()));
+                pump(300);
+            }
+            QString shaRoBefore;
+            if (phaseRo) {
+                shaRoBefore = fileShaHex(workPath);
+                QFile::setPermissions(workPath, QFileDevice::ReadOwner | QFileDevice::ReadUser);   // Windows: thuoc tinh chi doc
+            }
+            // DE 25/12 10h37 m4 (chi ghi hanh vi, khong sua): cung mot tep mo o cua so 2, roi Save o cua so 1.
+            MainWindow* twoWin = nullptr;
+            if (phaseTwo) {
+                twoWin = new MainWindow();
+                twoWin->resize(1280, 900);
+                if (offscreenWin) twoWin->setAttribute(Qt::WA_DontShowOnScreen);
+                twoWin->show();
+                twoWin->openFile(workPath);
+                QElapsedTimer tw; tw.start();
+                while (tw.elapsed() < 60000) {
+                    QCoreApplication::processEvents(); QThread::msleep(5);
+                    ContinuousView* cv = twoWin->continuousViewForProbe();
+                    if (cv && twoWin->probePageCount() > 0 && (cv->probeHasPageContent(0) || cv->hasSharpRegion(0)) && !cv->renderPending()) break;
+                }
+                out << "STROKE TWO_cua_so_2_mo_ms=" << tw.elapsed() << "\n"; out.flush();
+            }
+            QString saveErrC;
+            // DE 25/12 10h37 m4: anh cua so 2 truoc Save (chi do, khong sua).
+            QImage twoBefore;
+            if (twoWin) {
+                // Cho cua so 2 on dinh (khung khong doi 2 s, toi da 30 s) roi moi chup anh 'truoc'.
+                QElapsedTimer st2; st2.start(); QElapsedTimer stable2; stable2.start();
+                QImage last2;
+                // Ban net (sharp) cua trang 0 phai xuat hien truoc khi chup 'truoc' (toi da 20 s).
+                QElapsedTimer sh; sh.start();
+                while (sh.elapsed() < 20000) {
+                    QCoreApplication::processEvents(); QThread::msleep(20);
+                    ContinuousView* cv2 = twoWin->continuousViewForProbe();
+                    if (cv2 && cv2->hasSharpRegion(0)) break;
+                }
+                out << "STROKE TWO_sharp_truoc_save_ms=" << sh.elapsed() << "\n"; out.flush();
+                const int stableWant = qMax(500, qEnvironmentVariableIntValue("TR_PROBE_TWO_STABLE_MS") > 0 ? qEnvironmentVariableIntValue("TR_PROBE_TWO_STABLE_MS") : 2000);
+                while (st2.elapsed() < 30000 + stableWant && stable2.elapsed() < stableWant) {
+                    QCoreApplication::processEvents(); QThread::msleep(20);
+                    ContinuousView* cv2 = twoWin->continuousViewForProbe();
+                    if (!cv2) continue;
+                    const QImage cur = UiAutomation::readViewportFramebuffer(*cv2);
+                    if (cv2->renderPending() || cur != last2) { stable2.restart(); last2 = cur; }
+                }
+                out << "STROKE TWO_on_dinh_truoc_save_ms=" << st2.elapsed() << "\n"; out.flush();
+                if (ContinuousView* cv2 = twoWin->continuousViewForProbe()) twoBefore = UiAutomation::readViewportFramebuffer(*cv2);
+            }
+            const bool savedC = w.probeSaveViaGuiAsync(&saveErrC);
+            step(QStringLiteral("C_luu"), savedC, QStringLiteral("err=%1").arg(saveErrC));
+            if (twoWin) {
+                // Ghi hanh vi: hop thoai (modal) hien ra trong 3 s sau Save, va thanh trang thai cua hai cua so.
+                QTimer modalSeen;
+                modalSeen.setInterval(30);
+                QObject::connect(&modalSeen, &QTimer::timeout, &modalSeen, [&out]() {
+                    auto* mb = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+                    if (!mb) return;
+                    out << "STROKE TWO_hop_modal=" << mb->text().left(160).replace('\n', ' ') << "\n";
+                    out.flush();
+                    if (!mb->buttons().isEmpty()) mb->buttons().first()->click(); else mb->close();
+                });
+                modalSeen.start();
+                QElapsedTimer tm; tm.start();
+                while (tm.elapsed() < 3000) { QCoreApplication::processEvents(); QThread::msleep(5); }
+                modalSeen.stop();
+                auto statusOf = [](MainWindow* m) {
+                    auto* st = m->findChild<QLabel*>(QStringLiteral("contentEditStatusLabel"));
+                    return st ? st->text().replace('\n', ' ') : QStringLiteral("(khong co nhan)");
+                };
+                out << "STROKE TWO_trang_thai_cua_so_1=" << statusOf(&w) << "\n";
+                out << "STROKE TWO_trang_thai_cua_so_2=" << statusOf(twoWin) << "\n";
+                out << "STROKE TWO_luu_ket_qua=" << (savedC ? 1 : 0) << "\n";
+                {
+                    // Do pixel cua so 2 sau Save: so diem khac anh truoc Save (0 = khong doi).
+                    ContinuousView* cv2 = twoWin->continuousViewForProbe();
+                    const QImage twoAfter = cv2 ? UiAutomation::readViewportFramebuffer(*cv2) : QImage();
+                    long long diff = -1;
+                    if (!twoBefore.isNull() && !twoAfter.isNull() && twoBefore.size() == twoAfter.size()) {
+                        diff = 0;
+                        const QImage a = twoBefore.convertToFormat(QImage::Format_ARGB32), b = twoAfter.convertToFormat(QImage::Format_ARGB32);
+                        for (int y = 0; y < a.height(); ++y) {
+                            const QRgb* ra = reinterpret_cast<const QRgb*>(a.constScanLine(y));
+                            const QRgb* rb = reinterpret_cast<const QRgb*>(b.constScanLine(y));
+                            for (int x = 0; x < a.width(); ++x) if (ra[x] != rb[x]) ++diff;
+                        }
+                    }
+                    out << "STROKE TWO_cua_so_2_pixLech_truoc_sau_save=" << diff << "\n";
+                    // DE 25/12 10h37 m4: luu anh truoc/sau cua so 2 de xem bang mat (chi do).
+                    if (!twoBefore.isNull()) twoBefore.save(QDir::tempPath() + QStringLiteral("/two_truoc.png"));
+                    if (!twoAfter.isNull()) twoAfter.save(QDir::tempPath() + QStringLiteral("/two_sau.png"));
+                    out << "STROKE TWO_anh_luu=" << QDir::tempPath() << "/two_truoc.png|two_sau.png\n";
+                }
+                out.flush();
+                w.close();
+                twoWin->close();
+                delete twoWin;   // huy cua so 2 (do thoi gian tren dong_den_thoat)
+                twoWin = nullptr;
+                out << "STROKE C_round_dong_epoch_ms=" << QDateTime::currentMSecsSinceEpoch() << "\n";
+                out.flush();
+                return allOk ? 0 : 1;
+            }
+            if (phaseRo) {
+                // Bao loi hien tren thanh trang thai cua Edit (nguoi dung thay), khong phai hop thoai modal.
+                if (auto* st = w.findChild<QLabel*>(QStringLiteral("contentEditStatusLabel")))
+                    out << "STROKE RO_bao_loi_trang_thai=" << st->text().replace('\n', ' ') << "\n";
+                // Cua so con dirty ⇒ dong hoi "Discard?". Probe tra loi Discard de dong duoc (khong cho nguoi bam).
+                QTimer answer;
+                answer.setInterval(30);
+                QObject::connect(&answer, &QTimer::timeout, &answer, [&out]() {
+                    auto* mb = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+                    if (!mb) return;
+                    out << "STROKE RO_hop_dong_dong=" << mb->text().left(160).replace('\n', ' ') << "\n";
+                    out.flush();
+                    for (QAbstractButton* b : mb->buttons()) {
+                        const QString t = b->text().toLower();
+                        if (t.contains(QLatin1String("discard")) || t.contains(QLatin1String("don't")) || t.contains(QLatin1String("no"))) { b->click(); return; }
+                    }
+                    mb->close();
+                });
+                answer.start();
+                w.close();
+                answer.stop();
+            } else {
+                w.close();
+            }
+            if (phaseSave || phaseRo) {
+                // DE 25/12 10h37 m1: tien trinh nay KET THUC NGAY sau dong cua so; driver do ms tu moc nay toi luc tien trinh thoat.
+                out << "STROKE C_round_dong_epoch_ms=" << QDateTime::currentMSecsSinceEpoch() << "\n";
+                if (phaseRo) {
+                    const QString shaRoAfter = fileShaHex(workPath);
+                    out << "STROKE RO_tep_goc_khong_doi " << (shaRoAfter == shaRoBefore ? "PASS" : "FAIL")
+                        << " sha_truoc=" << shaRoBefore << " sau=" << shaRoAfter << " luu_bao_ok=" << (savedC ? 1 : 0) << "\n";
+                }
+                out.flush();
+                return allOk ? 0 : 1;
+            }
+            for (int i = 0; i < 80; ++i) { QCoreApplication::processEvents(); QThread::msleep(25); }
+            const QString textSaved = pageHasText(workPath, QStringLiteral("THAYDOI"));
+            // Chi thong tin: PDFium khong thay chu ghi bang ma glyph (hex Tj). Thu them pdftotext (neu co) truoc khi ket luan.
+            out << "STROKE_INFO C_luu_text_PDFium_THAYDOI=" << textSaved << "\n"; out.flush();
+            bool textOnDisk = textSaved == QLatin1String("co");
+            if (!textOnDisk) {
+                QProcess pt;
+                pt.start(QStringLiteral("pdftotext"), {workPath, QStringLiteral("-")});
+                if (pt.waitForFinished(60000) && pt.readAllStandardOutput().contains("THAYDOI")) textOnDisk = true;
+                out << "STROKE_INFO C_luu_pdftotext_THAYDOI=" << (textOnDisk ? "co" : "khong") << "\n"; out.flush();
+            }
+            step(QStringLiteral("C_luu_co_chu_moi_trong_tep"), savedC && textOnDisk,
+                 QStringLiteral("pdfium=%1").arg(textSaved));
+            MainWindow w2;
+            w2.resize(1280, 900);
+            if (offscreenWin) w2.setAttribute(Qt::WA_DontShowOnScreen);
+            w2.show();
+            w2.openFile(workPath);
+            ContinuousView* v2 = nullptr;
+            QElapsedTimer o2; o2.start();
+            while (o2.elapsed() < 180000 && !v2) {
+                pump(50);
+                ContinuousView* cv = w2.continuousViewForProbe();
+                if (cv && w2.probePageCount() > 0 && (cv->probeHasPageContent(0) || cv->hasSharpRegion(0)) && !cv->renderPending()) v2 = cv;
+            }
+            bool reopenOk = v2 != nullptr;
+            if (v2) {
+                QImage last2 = UiAutomation::readViewportFramebuffer(*v2);
+                QElapsedTimer st2; st2.start(); QElapsedTimer stable2; stable2.start();
+                while (st2.elapsed() < 60000 && stable2.elapsed() < 3000) {
+                    pump(200);
+                    const QImage cur = UiAutomation::readViewportFramebuffer(*v2);
+                    if (v2->renderPending() || cur != last2) { stable2.restart(); last2 = cur; }
+                }
+                const QImage reopened = UiAutomation::readViewportFramebuffer(*v2);
+                if (!reopened.isNull()) reopened.save(QDir::tempPath() + QStringLiteral("/stroke_C_mo_lai.png"));
+                reopenOk = reopenOk && !reopened.isNull();
+            }
+            step(QStringLiteral("C_mo_lai_hien_thi"), reopenOk, QStringLiteral("saved=%1").arg(workPath));
+            const QString textAfter = pageHasText(workPath, QStringLiteral("THAYDOI"));
+            out << "STROKE_INFO C_mo_lai_text_PDFium_THAYDOI=" << textAfter << "\n"; out.flush();
+            // DE 24/12 20h02: chu moi con dung sau khi mo lai = cua so mo lai hien thi + tep van co chu moi (cung tieu chi luu).
+            step(QStringLiteral("C_mo_lai_chu_moi_dung"), reopenOk && textOnDisk,
+                 QStringLiteral("pdfium=%1").arg(textAfter));
+            w2.close();
+        }
+        out.flush();
+        return allOk ? 0 : 1;
+    }
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--edit-drag-undo-probe")) {
+        const QString inPath = QString::fromLocal8Bit(argv[2]);
+        const QString workPath = QString::fromLocal8Bit(argv[3]);
+        QTextStream out(stdout);
+        bool allOk = true;
+        auto step = [&](const QString& name, bool ok, const QString& detail = QString()) {
+            allOk = allOk && ok;
+            out << "DRAGUNDO " << name << (ok ? " PASS" : " FAIL") << (detail.isEmpty() ? QString() : QStringLiteral(" ") + detail) << "\n";
+            out.flush();
+            return ok;
+        };
+        // Net ngang goc y=500 (x 80..400): tra ve (x0, so luong net tim thay) cua tep.
+        auto strokeInfo = [](const QString& path, int* count) -> double {
+            double x0 = -1; int n = 0;
+            PdfDocument d;
+            if (d.open(path)) {
+                if (FPDF_PAGE pg = FPDF_LoadPage(d.raw(), 0)) {
+                    const int nObj = FPDFPage_CountObjects(pg);
+                    for (int i = 0; i < nObj; ++i) {
+                        FPDF_PAGEOBJECT o = FPDFPage_GetObject(pg, i);
+                        if (FPDFPageObj_GetType(o) != FPDF_PAGEOBJ_PATH) continue;
+                        float l = 0, b = 0, r = 0, t = 0;
+                        if (!FPDFPageObj_GetBounds(o, &l, &b, &r, &t)) continue;
+                        if (r - l > 150 && (t - b) < 10 && std::abs(b - 498.5) < 4) { x0 = l; ++n; }
+                    }
+                    FPDF_ClosePage(pg);
+                }
+                d.close();
+            }
+            if (count) *count = n;
+            return x0;
+        };
+        QFile::remove(workPath);
+        if (!QFile::copy(inPath, workPath)) { step(QStringLiteral("copy"), false); return 2; }
+        const double origX0 = strokeInfo(inPath, nullptr);
+        if (!step(QStringLiteral("baseline"), origX0 > 0, QStringLiteral("x0=%1").arg(origX0))) return 1;
+
+        MainWindow w;
+        w.resize(1280, 900);
+        w.show();
+        w.openFile(workPath);
+        auto pump = [](int ms) { QElapsedTimer t; t.start(); while (t.elapsed() < ms) { QCoreApplication::processEvents(); QThread::msleep(5); } };
+        ContinuousView* view = nullptr;
+        QElapsedTimer openT; openT.start();
+        while (openT.elapsed() < 120000 && !view) {
+            pump(50);
+            ContinuousView* cv = w.continuousViewForProbe();
+            // DE 23/12 (22/12 22h55): trang vector khong co anh trang ⇒ cho probeHasPageContent, khong cho hasPageImage mai.
+            if (cv && w.probePageCount() > 0 && (cv->probeHasPageContent(0) || cv->hasSharpRegion(0)) && !cv->renderPending()) view = cv;
+        }
+        if (!step(QStringLiteral("open"), view != nullptr)) return 1;
+        pump(800);
+        view = w.continuousViewForProbe();
+        if (!view) { step(QStringLiteral("open"), false, QStringLiteral("no view")); return 1; }
+        view->setFocus();
+        QWidget* vp = view->viewport();
+        pump(300);
+        auto pressShortcut = [&w](const QKeySequence& seq) {
+            for (QAction* a : w.findChildren<QAction*>()) {
+                if (a->isEnabled() && !a->shortcut().isEmpty() && a->shortcut() == seq) {
+                    QShortcutEvent se(seq, 0, false); QCoreApplication::sendEvent(a, &se);
+                }
+            }
+        };
+        auto sendMouse = [](QWidget* target, QEvent::Type type, const QPoint& pos, Qt::MouseButton btn, Qt::MouseButtons btns) {
+            QMouseEvent ev(type, QPointF(pos), QPointF(target->mapToGlobal(pos)), btn, btns, Qt::NoModifier);
+            QCoreApplication::sendEvent(target, &ev);
+        };
+        auto waitReady = [&](int ms) { QElapsedTimer t; t.start(); while (t.elapsed() < ms && w.property("contentEditStatus").toString() != QLatin1String("ready")) pump(50); pump(100); };
+        auto pdfPointWidget = [&](const QPointF& p) -> QPoint {
+            double pw = 0, ph = 0; int rot = 0; QPointF box;
+            PdfDocument g;
+            if (g.open(inPath)) {
+                if (FPDF_PAGE pg = FPDF_LoadPage(g.raw(), 0)) {
+                    pw = FPDF_GetPageWidthF(pg); ph = FPDF_GetPageHeightF(pg);
+                    rot = FPDFPage_GetRotation(pg); box = pdfBoxOrigin(pg);
+                    FPDF_ClosePage(pg);
+                }
+                g.close();
+            }
+            const QPointF disp = pdfToDisp(p.x(), p.y(), pw, ph, rot, box.x(), box.y());
+            return view->contentEditTransform(0).map(disp).toPoint();
+        };
+        auto ensureIn = [&](const QPointF& pdfP) -> QPoint {
+            QPoint p;
+            for (int k = 0; k < 4; ++k) {
+                p = pdfPointWidget(pdfP);
+                if (vp->rect().contains(p)) break;
+                if (QScrollBar* sb = view->verticalScrollBar()) sb->setValue(sb->value() + (p.y() - vp->height() / 2));
+                pump(120);
+            }
+            return p;
+        };
+        // Chon net roi keo +60 px. Khong doi bytes (de Ctrl+Z vao luc bytes chua ve).
+        auto selectAndDrag = [&]() -> bool {
+            // DE 23/12 04h52: sau khi cuon, bo cuc/transform can thoi gian on dinh; tinh lai toa do sau khi on dinh.
+            ensureIn(QPointF(240, 500));
+            pump(250);
+            // Thu chon toi 3 lan (sel-miss doi khi do bo cuc dang on dinh); moi lan tinh lai toa do.
+            QPoint ln;
+            for (int attempt = 0; attempt < 3; ++attempt) {
+                ln = ensureIn(QPointF(240, 500));
+                sendMouse(vp, QEvent::MouseMove, ln, Qt::NoButton, Qt::NoButton);
+                pump(60);
+                sendMouse(vp, QEvent::MouseButtonPress, ln, Qt::LeftButton, Qt::LeftButton);
+                sendMouse(vp, QEvent::MouseButtonRelease, ln, Qt::LeftButton, Qt::NoButton);
+                pump(600);
+                if (w.property("contentEditSelectionCount").toInt() == 1) break;
+                out << "DRAGUNDO sel-retry attempt=" << attempt << "\n"; out.flush();
+                pump(200);
+            }
+            if (w.property("contentEditSelectionCount").toInt() != 1) {
+                out << "DRAGUNDO sel-miss at=(" << ln.x() << "," << ln.y() << ") status=" << w.property("contentEditStatus").toString()
+                    << " err=" << w.property("contentEditError").toString() << " hover=" << w.property("contentEditHoverCount").toInt()
+                    << " ready=" << (w.property("contentEditStatus").toString() == QLatin1String("ready")) << "\n";
+                out.flush();
+                return false;
+            }
+            {
+                const QRectF b = w.property("contentEditSelectionPdfBounds").toRectF();
+                out << "DRAGUNDO sel-bounds x=" << b.left() << " y=" << b.bottom() << " w=" << b.width() << "\n"; out.flush();
+            }
+            sendMouse(vp, QEvent::MouseButtonPress, ln, Qt::LeftButton, Qt::LeftButton);
+            for (int s = 1; s <= 4; ++s) sendMouse(vp, QEvent::MouseMove, ln + QPoint(15 * s, 0), Qt::NoButton, Qt::LeftButton);
+            sendMouse(vp, QEvent::MouseButtonRelease, ln + QPoint(60, 0), Qt::LeftButton, Qt::NoButton);
+            return true;
+        };
+
+        // DE 23/12 03h58 muc 2c (audit): anh TRUOC khi bat Edit (khong overlay Edit) de tach "che do Edit" khoi "undo".
+        // DE 23/12 03h58 muc 2c (audit): chuan hoa hinh hoc truoc moi lan chup: cuon ve (0,0), ve lai trang, cho vung net on dinh.
+        auto settleSharp = [&](const char* tag) -> QRect {
+            view->verticalScrollBar()->setValue(0);
+            view->horizontalScrollBar()->setValue(0);
+            view->invalidatePage(0);
+            QElapsedTimer zt; zt.start(); QSize lastSz; QElapsedTimer stable; stable.start();
+            while (zt.elapsed() < 20000) {
+                QCoreApplication::processEvents(); QThread::msleep(5);
+                const QSize sz = view->probeSharpRegion().size();
+                if (sz != lastSz) { lastSz = sz; stable.restart(); }
+                if (view->hasSharpRegion(0) && !view->renderPending() && stable.elapsed() >= 600) break;
+            }
+            pump(200);
+            const QRect r = view->probeSharpRegion();
+            out << "DRAGUNDO settle " << tag << " region=" << r.x() << "," << r.y() << " " << r.width() << "x" << r.height()
+                << " scroll=" << view->verticalScrollBar()->value() << "," << view->horizontalScrollBar()->value() << "\n"; out.flush();
+            return r;
+        };
+        // DE 23/12 03h58 muc 2c (audit): GHIM zoom truoc khi chup anh tham chieu.
+        view->setZoom(0.8375);
+        settleSharp("pinned");
+        {
+            // Cho kich thuoc vung net ON DINH (khong doi trong 600 ms) thay vi chi cho 'co vung net': vung cu co the con.
+            QElapsedTimer zt; zt.start(); QSize lastSz; QElapsedTimer stable; stable.start();
+            while (zt.elapsed() < 20000) {
+                QCoreApplication::processEvents(); QThread::msleep(5);
+                const QSize sz = view->probeSharpRegion().size();
+                if (sz != lastSz) { lastSz = sz; stable.restart(); }
+                if (view->hasSharpRegion(0) && !view->renderPending() && stable.elapsed() >= 600) break;
+            }
+            pump(200);
+        }
+        out << "DRAGUNDO pinned-zoom=" << view->zoom() << " region=" << view->probeSharpRegion().width() << "x" << view->probeSharpRegion().height() << "\n"; out.flush();
+        const QImage preEditImg = view->probeSharpImage();
+        const QRect preEditRegion = view->probeSharpRegion();
+        // Doi chung: 3 lan ve lai trang KHONG thao tac, moi lan so voi preEditImg (render co on dinh khong?).
+        for (int ci = 0; ci < 3; ++ci) {
+        view->invalidatePage(0);
+        {
+            QElapsedTimer cw; cw.start();
+            while (cw.elapsed() < 15000 && !(view->hasSharpRegion(0) && !view->renderPending())) { QCoreApplication::processEvents(); QThread::msleep(5); }
+            pump(200);
+            const QImage ctrlImg = view->probeSharpImage();
+            const QRect ctrlRegion = view->probeSharpRegion();
+            int ctrlMism = -1; const QRect ovC = preEditRegion.intersected(ctrlRegion);
+            if (!preEditImg.isNull() && !ctrlImg.isNull() && !ovC.isEmpty()) {
+                ctrlMism = 0;
+                for (int y = ovC.top(); y <= ovC.bottom(); ++y)
+                    for (int x = ovC.left(); x <= ovC.right(); ++x) {
+                        const int bx = x - preEditRegion.left(), by = y - preEditRegion.top();
+                        const int ax = x - ctrlRegion.left(), ay = y - ctrlRegion.top();
+                        if (bx < 0 || by < 0 || bx >= preEditImg.width() || by >= preEditImg.height()) continue;
+                        if (ax < 0 || ay < 0 || ax >= ctrlImg.width() || ay >= ctrlImg.height()) continue;
+                        if (ctrlImg.pixel(ax, ay) != preEditImg.pixel(bx, by)) ++ctrlMism;
+                    }
+            }
+            out << "DRAGUNDO control-rerender-no-edit try=" << ci << " mismatchPx=" << ctrlMism << " region=" << ctrlRegion.width() << "x" << ctrlRegion.height() << "\n"; out.flush();
+        }
+        }
+        pressShortcut(QKeySequence(QStringLiteral("Ctrl+E")));
+        waitReady(8000);
+        if (!step(QStringLiteral("edit-on"), w.property("contentEditStatus").toString() == QLatin1String("ready"))) return 1;
+
+        // DE 23/12 03h58 muc 2c (anh): anh sharp goc truoc moi vong; sau hoan tac het phai khop 0 px.
+        const QImage rapidBefore = view->probeSharpImage(); const double rapidZoomBefore = view->zoom(); const QRect rapidRegionBefore = view->probeSharpRegion();
+        // DE 23/12 03h58 muc 2c (audit): vi tri ky tu truoc vong (toa do trang), chi ghi log.
+        const QVector<QRectF> rapidCharsBefore = w.probeCharBoxesPdf(0, 4000);
+        // 5 vong: keo -> Ctrl+Z ngay -> cho on dinh ngan (khong doi bytes) -> lap lai.
+        bool cyclesOk = true;
+        for (int k = 0; k < 5 && cyclesOk; ++k) {
+            cyclesOk = selectAndDrag();
+            out << "DRAGUNDO cycle=" << k << " drag sel=" << w.property("contentEditSelectionCount").toInt()
+                << " status=" << w.property("contentEditStatus").toString() << "\n";
+            out.flush();
+            pressShortcut(QKeySequence(QStringLiteral("Ctrl+Z")));
+            // DE 23/12 (do Undo): dung dong ho dung luc: tu Ctrl+Z toi khi status ready LAN DAU sau khi busy.
+            // (waitReady cu cong them pump(100) co dinh, lam Undo bi do cao hon thuc te 100 ms.)
+            QElapsedTimer ut; ut.start();
+            QElapsedTimer busyWait; busyWait.start();
+            while (busyWait.elapsed() < 300 && w.property("contentEditStatus").toString() == QLatin1String("ready")) {
+                QCoreApplication::processEvents(); QThread::msleep(2);
+            }
+            const qint64 busyAt = ut.elapsed();
+            while (ut.elapsed() < 8000 && w.property("contentEditStatus").toString() != QLatin1String("ready")) {
+                QCoreApplication::processEvents(); QThread::msleep(2);
+            }
+            out << "DRAGUNDO cycle=" << k << " undo busyAt=" << busyAt << "ms\n"; out.flush();
+            QAction* ua = w.findChild<QAction*>(QStringLiteral("contentEditUndo"));
+            out << "DRAGUNDO cycle=" << k << " undo ms=" << ut.elapsed() << " undoEnabled=" << (ua && ua->isEnabled())
+                << " status=" << w.property("contentEditStatus").toString() << "\n";
+            out.flush();
+        }
+        step(QStringLiteral("cycles-select"), cyclesOk, QStringLiteral("5 vong keo+undo"));
+
+        // DE 23/12 03h58 muc 2c: 5 vong keo -> Ctrl+Z -> keo lai KHONG cho ready (bytes co the chua ve).
+        bool rapidOk = true;
+        for (int k = 0; k < 5 && rapidOk; ++k) {
+            rapidOk = selectAndDrag();
+            out << "DRAGUNDO rapid-drag k=" << k << " ok=" << rapidOk << " status=" << w.property("contentEditStatus").toString()
+                << " sel=" << w.property("contentEditSelectionCount").toInt() << "\n"; out.flush();
+            pressShortcut(QKeySequence(QStringLiteral("Ctrl+Z")));
+            QAction* ra = w.findChild<QAction*>(QStringLiteral("contentEditUndo"));
+            out << "DRAGUNDO rapid k=" << k << " sel=" << w.property("contentEditSelectionCount").toInt()
+                << " status=" << w.property("contentEditStatus").toString() << " undoEnabled=" << (ra && ra->isEnabled()) << "\n";
+            out.flush();
+        }
+        step(QStringLiteral("rapid-cycles"), rapidOk, QStringLiteral("5 vong keo+undo khong cho"));
+
+        // Hoan tac het (Ctrl+Z den khi nut Undo tat), roi xac nhan net ve goc truoc khi keo lan cuoi.
+        // DE 23/12 03h58 muc 2c: cho hang doi xa het (Ctrl+Z xep hang sau Transform) truoc khi dem undo con lai.
+        {
+            QElapsedTimer settle; settle.start();
+            waitReady(8000);
+            pump(400);
+            out << "DRAGUNDO rapid-settle ms=" << settle.elapsed() << " status=" << w.property("contentEditStatus").toString() << "\n"; out.flush();
+        }
+        int undoAll = 0;
+        for (int i = 0; i < 40; ++i) {
+            QAction* u = w.findChild<QAction*>(QStringLiteral("contentEditUndo"));
+            if (!u || !u->isEnabled()) break;
+            pressShortcut(QKeySequence(QStringLiteral("Ctrl+Z")));
+            ++undoAll; waitReady(8000);
+        }
+        out << "DRAGUNDO undo-all n=" << undoAll << "\n"; out.flush();
+        step(QStringLiteral("rapid-undo-complete"), undoAll == 0, QStringLiteral("undo con lai sau hoan tac het: %1").arg(undoAll));
+        // Anh sau hoan tac het phai khop anh goc truoc vong (0 px).
+        waitReady(8000); pump(400);
+        const QImage rapidAfter = view->probeSharpImage();
+        // DE 23/12 03h58 muc 2c (audit): dong thoi gian: anh net sau hoan tac co TU HOI TU ve preEdit khong (khong ve lai)?
+        {
+            QElapsedTimer tl; tl.start();
+            int prev = -2;
+            for (int target : {0, 300, 1000, 3000}) {
+                while (tl.elapsed() < target) { QCoreApplication::processEvents(); QThread::msleep(5); }
+                const QImage im = view->probeSharpImage(); const QRect rg = view->probeSharpRegion();
+                int mm = -1; const QRect ov = preEditRegion.intersected(rg);
+                if (!preEditImg.isNull() && !im.isNull() && ov.size() == preEditRegion.size() && rg.size() == preEditRegion.size()) {
+                    mm = 0;
+                    for (int y = ov.top(); y <= ov.bottom(); ++y)
+                        for (int x = ov.left(); x <= ov.right(); ++x) {
+                            const int bx = x - preEditRegion.left(), by = y - preEditRegion.top();
+                            const int ax = x - rg.left(), ay = y - rg.top();
+                            if (bx < 0 || by < 0 || bx >= preEditImg.width() || by >= preEditImg.height()) continue;
+                            if (ax < 0 || ay < 0 || ax >= im.width() || ay >= im.height()) continue;
+                            if (im.pixel(ax, ay) != preEditImg.pixel(bx, by)) ++mm;
+                        }
+                }
+                out << "DRAGUNDO timeline t=" << target << "ms mismatchPx=" << mm << " region=" << rg.width() << "x" << rg.height()
+                    << " regionXY=" << rg.x() << "," << rg.y() << " scroll=" << view->verticalScrollBar()->value() << "," << view->horizontalScrollBar()->value()
+                    << " preXY=" << preEditRegion.x() << "," << preEditRegion.y() << " rev=" << view->probeContentRevision(0) << "\n"; out.flush();
+                prev = mm;
+            }
+            (void)prev;
+        }
+        // DE 23/12 03h58 muc 2c (audit): ve lai trang tu du lieu sau hoan tac roi so voi anh truoc vong (chi log).
+        view->invalidatePage(0);
+        {
+            QElapsedTimer fr; fr.start();
+            while (fr.elapsed() < 15000 && !(view->hasSharpRegion(0) && !view->renderPending())) { QCoreApplication::processEvents(); QThread::msleep(5); }
+            pump(200);
+            const QImage freshImg = view->probeSharpImage();
+            int freshMism = -1;
+            const QRect freshRegion = view->probeSharpRegion();
+            const QRect ov = rapidRegionBefore.intersected(freshRegion);
+            if (!rapidBefore.isNull() && !freshImg.isNull() && !ov.isEmpty()) {
+                freshMism = 0;
+                for (int y = ov.top(); y <= ov.bottom(); ++y)
+                    for (int x = ov.left(); x <= ov.right(); ++x) {
+                        const int bx = x - rapidRegionBefore.left(), by = y - rapidRegionBefore.top();
+                        const int ax = x - freshRegion.left(), ay = y - freshRegion.top();
+                        if (bx < 0 || by < 0 || bx >= rapidBefore.width() || by >= rapidBefore.height()) continue;
+                        if (ax < 0 || ay < 0 || ax >= freshImg.width() || ay >= freshImg.height()) continue;
+                        if (freshImg.pixel(ax, ay) != rapidBefore.pixel(bx, by)) ++freshMism;
+                    }
+            }
+            out << "DRAGUNDO rapid-fresh mismatchPx=" << freshMism << " ms=" << fr.elapsed() << " freshRegion=" << freshRegion.width() << "x" << freshRegion.height() << "\n"; out.flush();
+            // DE 23/12 03h58 muc 2c (audit): so anh sau hoan tac voi anh TRUOC khi bat Edit.
+            int preMism = -1; const QRect ovP = preEditRegion.intersected(freshRegion);
+            if (!preEditImg.isNull() && !freshImg.isNull() && !ovP.isEmpty()) {
+                preMism = 0;
+                for (int y = ovP.top(); y <= ovP.bottom(); ++y)
+                    for (int x = ovP.left(); x <= ovP.right(); ++x) {
+                        const int bx = x - preEditRegion.left(), by = y - preEditRegion.top();
+                        const int ax = x - freshRegion.left(), ay = y - freshRegion.top();
+                        if (bx < 0 || by < 0 || bx >= preEditImg.width() || by >= preEditImg.height()) continue;
+                        if (ax < 0 || ay < 0 || ax >= freshImg.width() || ay >= freshImg.height()) continue;
+                        if (freshImg.pixel(ax, ay) != preEditImg.pixel(bx, by)) ++preMism;
+                    }
+            }
+            out << "DRAGUNDO rapid-vs-preedit mismatchPx=" << preMism << " preEditRegion=" << preEditRegion.width() << "x" << preEditRegion.height() << "\n"; out.flush();
+            // DE 23/12 03h58 muc 2c: GATE (tieu chi DE: "cuoi cung khop render moi, lech 0 px"): sau 5 vong keo-undo nhanh
+            // + hoan tac het, ban VE LAI TRUC TIEP (render PDFium, khong qua duong tile) phai khop truoc-Edit 0 px.
+            // Anh net TU DONG di duong tile (level 72 dpi lay mau xuong 60,3 dpi) khac render truc tiep: KHONG thuoc gate nay,
+            // ghi rieng qua [tile-install] va timeline (xem YEU_CAU_RAPID_UNDO.md).
+            step(QStringLiteral("rapid-final-0px"), freshMism == 0 && preMism == 0,
+                 QStringLiteral("fresh=%1 vsPreEdit=%2").arg(freshMism).arg(preMism));
+        }
+        // DE 23/12 03h58 muc 2c: so pixel tren PHAN GIAO hai vung net (toa do trang, cung zoom, cung trang).
+        const QRect regionAfterR = view->probeSharpRegion();
+        int rapidMism = -1; int rapidOverlapPx = 0; QRect rapidBox;
+        if (!rapidBefore.isNull() && !rapidAfter.isNull() && rapidZoomBefore == view->zoom()) {
+            const QRect overlap = rapidRegionBefore.intersected(regionAfterR);
+            if (!overlap.isEmpty()) {
+                rapidMism = 0;
+                rapidOverlapPx = overlap.width() * overlap.height();
+                for (int y = overlap.top(); y <= overlap.bottom(); ++y)
+                    for (int x = overlap.left(); x <= overlap.right(); ++x) {
+                        const int bx = x - rapidRegionBefore.left(), by = y - rapidRegionBefore.top();
+                        const int ax = x - regionAfterR.left(), ay = y - regionAfterR.top();
+                        if (bx < 0 || by < 0 || bx >= rapidBefore.width() || by >= rapidBefore.height()) continue;
+                        if (ax < 0 || ay < 0 || ax >= rapidAfter.width() || ay >= rapidAfter.height()) continue;
+                        if (rapidAfter.pixel(ax, ay) != rapidBefore.pixel(bx, by)) {
+                            ++rapidMism;
+                            rapidBox |= QRect(x, y, 1, 1);
+                        }
+                    }
+            }
+        }
+        {
+            const QVector<QRectF> rapidCharsAfter = w.probeCharBoxesPdf(0, 4000);
+            double maxDelta = 0; int diffCount = 0;
+            const int n = qMin(rapidCharsBefore.size(), rapidCharsAfter.size());
+            for (int i = 0; i < n; ++i) {
+                const QRectF& a = rapidCharsBefore[i]; const QRectF& b = rapidCharsAfter[i];
+                const double d = qMax(qAbs(a.left() - b.left()), qAbs(a.top() - b.top()));
+                maxDelta = qMax(maxDelta, d);
+                if (d > 0.01) ++diffCount;
+            }
+            out << "DRAGUNDO rapid-chars before=" << rapidCharsBefore.size() << " after=" << rapidCharsAfter.size()
+                << " movedCount=" << diffCount << " maxDeltaPt=" << maxDelta << "\n"; out.flush();
+        }
+        out << "DRAGUNDO rapid-pixels overlapPx=" << rapidOverlapPx << " mismatchPx=" << rapidMism << " mismatchBox=" << rapidBox.left() << "," << rapidBox.top() << " " << rapidBox.width() << "x" << rapidBox.height() << " before=" << rapidBefore.width() << "x" << rapidBefore.height() << " after=" << rapidAfter.width() << "x" << rapidAfter.height()
+            << " zoomBefore=" << rapidZoomBefore << " zoomAfter=" << view->zoom()
+            << " regionBefore=" << rapidRegionBefore.width() << "x" << rapidRegionBefore.height()
+            << " regionAfter=" << view->probeSharpRegion().width() << "x" << view->probeSharpRegion().height() << "\n"; out.flush();
+        // Chi log (chua gate): kich thuoc anh sharp truoc/sau khac nhau, chua so 0 px duoc. Xem YEU_CAU_RAPID_UNDO.md.
+
+        // Vong cuoi: keo that, LUU NGAY (khong cho xong: DE 23/12 03h58 muc 2b), roi kiem tra tep mo lai.
+        const bool finalDrag = selectAndDrag();
+        step(QStringLiteral("final-drag"), finalDrag);
+        // DE 23/12 03h58 muc 2a: zoom ngay sau khi tha chuot (bytes chua ve), roi luu: tep mo lai phai co chu o vi tri moi.
+        QAction* zoomIn = w.findChild<QAction*>(QStringLiteral("cmd.view.zoom.in.menu"));
+        step(QStringLiteral("zoom-after-drag-action"), zoomIn != nullptr);
+        if (zoomIn) zoomIn->trigger();
+
+        QFile initF(workPath); initF.open(QIODevice::ReadOnly); const QByteArray initBytes = initF.readAll(); initF.close();
+        const QFileInfo initInfo(workPath);
+        const qint64 initSize = initInfo.size();
+        const QDateTime initMod = initInfo.lastModified();
+        pressShortcut(QKeySequence(QStringLiteral("Ctrl+S")));
+        bool saved = false;
+        // DE 24/12 03h42 muc 1 (cung loi o cac bai khac): chi hoi metadata, doc tep MOT lan sau khi doi.
+        bool changed = false;
+        for (int i = 0; i < 300 && !changed; ++i) {
+            pump(100);
+            const QFileInfo fi(workPath);
+            changed = fi.size() != initSize || fi.lastModified() != initMod;
+        }
+        pump(1500);
+        { QFile f(workPath); if (f.open(QIODevice::ReadOnly)) saved = f.readAll() != initBytes; }
+        step(QStringLiteral("save"), saved);
+        w.probeCloseTab(0);
+        pump(800);
+        w.openFile(workPath);
+        for (int i = 0; i < 240 && w.probePageCount() == 0; ++i) pump(50);
+        pump(1500);
+        w.probeCloseTab(0);
+        pump(500);
+
+        int count = 0;
+        const double finalX0 = strokeInfo(workPath, &count);
+        const double dx = finalX0 - origX0;
+        step(QStringLiteral("stroke-moved"), finalX0 > 0 && dx > 1.0 && count == 1,
+             QStringLiteral("x0 %1 -> %2 dx=%3 n=%4").arg(origX0).arg(finalX0).arg(dx).arg(count));
+        out << (allOk ? "DRAGUNDO RESULT PASS\n" : "DRAGUNDO RESULT FAIL\n");
+        out.flush();
+        return allOk ? 0 : 1;
+    }
+
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--edit-journey-probe")) {
+        const QString inPath = QString::fromLocal8Bit(argv[2]);
+        const QString workPath = QString::fromLocal8Bit(argv[3]);
+        QTextStream out(stdout);
+        bool allOk = true;
+        int journeySkipped = 0;
+        auto step = [&](const QString& name, bool ok, const QString& detail = QString()) {
+            allOk = allOk && ok;
+            out << "JOURNEY " << name << (ok ? " PASS" : " FAIL") << (detail.isEmpty() ? QString() : QStringLiteral(" ") + detail) << "\n";
+            out.flush();
+            return ok;
+        };
+        QFile::remove(workPath);
+        if (!QFile::copy(inPath, workPath)) { step(QStringLiteral("copy"), false); return 2; }
+        MainWindow w;
+        w.resize(1280, 900);
+        w.show();
+        w.openFile(workPath);
+        auto pump = [](int ms) { QElapsedTimer t; t.start(); while (t.elapsed() < ms) { QCoreApplication::processEvents(); QThread::msleep(5); } };
+        ContinuousView* view = nullptr;
+        QElapsedTimer openT; openT.start();
+        while (openT.elapsed() < 120000 && !view) {
+            pump(50);
+            ContinuousView* cv = w.continuousViewForProbe();
+            // DE 23/12 (22/12 22h55): trang vector khong co anh trang ⇒ cho probeHasPageContent, khong cho hasPageImage mai.
+            if (cv && w.probePageCount() > 0 && (cv->probeHasPageContent(0) || cv->hasSharpRegion(0)) && !cv->renderPending()) view = cv;
+        }
+        if (!step(QStringLiteral("open"), view != nullptr)) return 1;
+        pump(800);
+        view = w.continuousViewForProbe();
+        if (!view) { step(QStringLiteral("open"), false, QStringLiteral("no view")); return 1; }
+        view->setFocus();
+        QWidget* vp = view->viewport();
+        pump(300);
+        auto pressShortcut = [&w](const QKeySequence& seq) -> bool {
+            bool any = false;
+            for (QAction* a : w.findChildren<QAction*>()) {
+                if (a->isEnabled() && !a->shortcut().isEmpty() && a->shortcut() == seq) {
+                    QShortcutEvent se(seq, 0, false); QCoreApplication::sendEvent(a, &se); any = true;
+                }
+            }
+            return any;
+        };
+        auto sendKey = [](QWidget* target, int key, Qt::KeyboardModifiers mod, const QString& text = QString()) {
+            QKeyEvent kp(QEvent::KeyPress, key, mod, text); QCoreApplication::sendEvent(target, &kp);
+            QKeyEvent kr(QEvent::KeyRelease, key, mod, text); QCoreApplication::sendEvent(target, &kr);
+        };
+        auto sendMouse = [](QWidget* target, QEvent::Type type, const QPoint& pos, Qt::MouseButton btn, Qt::MouseButtons btns) {
+            QMouseEvent ev(type, QPointF(pos), QPointF(target->mapToGlobal(pos)), btn, btns, Qt::NoModifier);
+            QCoreApplication::sendEvent(target, &ev);
+        };
+        auto contentAction = [&w](const char* name) -> QAction* { return w.findChild<QAction*>(QString::fromLatin1(name)); };
+        // Toa do PDF (goc duoi-trai) -> diem chuot trong viewport (cung cong thuc keys-hl).
+        auto pdfPointWidget = [&](const QPointF& p) -> QPoint {
+            double pw = 0, ph = 0; int rot = 0; QPointF box;
+            PdfDocument g;
+            if (g.open(inPath)) {
+                if (FPDF_PAGE pg = FPDF_LoadPage(g.raw(), 0)) {
+                    pw = FPDF_GetPageWidthF(pg); ph = FPDF_GetPageHeightF(pg);
+                    rot = FPDFPage_GetRotation(pg); box = pdfBoxOrigin(pg);
+                    FPDF_ClosePage(pg);
+                }
+                g.close();
+            }
+            const QPointF disp = pdfToDisp(p.x(), p.y(), pw, ph, rot, box.x(), box.y());
+            return view->contentEditTransform(0).map(disp).toPoint();
+        };
+        auto ensureIn = [&](const QPointF& pdfP) -> QPoint {
+            QPoint p;
+            for (int k = 0; k < 4; ++k) {
+                p = pdfPointWidget(pdfP);
+                if (vp->rect().contains(p)) break;
+                if (QScrollBar* sb = view->verticalScrollBar()) sb->setValue(sb->value() + (p.y() - vp->height() / 2));
+                pump(120);
+            }
+            return p;
+        };
+        auto waitReady = [&](int ms) { QElapsedTimer t; t.start(); while (t.elapsed() < ms && w.property("contentEditStatus").toString() != QLatin1String("ready")) pump(50); pump(150); };
+        // Chu cua tep mau (PDF): dong dau "Tiếng Việt mẫu" o (60,120) co chu tren 28 pt. Lay ky tu dau.
+        QVector<QRectF> chars = w.probeCharBoxesPdf(0, 2000);
+        for (int i = 0; i < 200 && chars.size() < 4; ++i) { pump(100); chars = w.probeCharBoxesPdf(0, 2000); }
+
+        // 1) Bat Edit bang phim Ctrl+E.
+        pressShortcut(QKeySequence(QStringLiteral("Ctrl+E")));
+        waitReady(8000);
+        if (!step(QStringLiteral("edit-on"), w.property("contentEditStatus").toString() == QLatin1String("ready"))) return 1;
+        // DE 24/12 muc C: "goc" cua Undo-het la so doi tuong TRUOC khi sua chu (sua chu co the tang so doi tuong).
+        const int objEditOn = w.property("contentEditObjectCount").toInt();
+
+        // 2) Chu: chon, nhap dup, go chu moi trong hop thoai, Enter.
+        const QString newText = QStringLiteral("Ệ Ữ Ắ Ộ đ");
+        bool typed = false;
+        QTimer filler;
+        QObject::connect(&filler, &QTimer::timeout, &w, [&]() {
+            for (QWidget* top : QApplication::allWidgets()) {
+                auto* dlg = qobject_cast<QDialog*>(top);
+                if (!dlg || !dlg->isVisible() || dlg->objectName() != QLatin1String("contentEditTextDialog")) continue;
+                if (auto* val = dlg->findChild<QLineEdit*>(QStringLiteral("contentEditTextValue"))) {
+                    val->selectAll(); val->setFocus();
+                    for (QChar ch : newText) sendKey(val, ch == QLatin1Char(' ') ? Qt::Key_Space : int(ch.unicode()), Qt::NoModifier, QString(ch));
+                    typed = true;
+                    sendKey(val, Qt::Key_Return, Qt::NoModifier);
+                    if (dlg->isVisible()) dlg->accept();
+                }
+            }
+        });
+        filler.start(20);
+        // 24/12: tep KHONG co hop ky tu doc duoc (vd. in.pdf) ⇒ truoc day chars.at(0) tren vector rong = crash
+        // cua chinh probe. Gio bao FAIL ro rang roi dung, khong dung tiep.
+        if (chars.isEmpty()) {
+            step(QStringLiteral("text-edit"), false, QStringLiteral("no-char-boxes (tep khong co chu doc duoc)"));
+            filler.stop();
+            return 1;
+        }
+        const QPoint tp = ensureIn(chars.at(0).center());
+        sendMouse(vp, QEvent::MouseMove, tp, Qt::NoButton, Qt::NoButton);
+        pump(60);
+        sendMouse(vp, QEvent::MouseButtonPress, tp, Qt::LeftButton, Qt::LeftButton);
+        sendMouse(vp, QEvent::MouseButtonRelease, tp, Qt::LeftButton, Qt::NoButton);
+        pump(1500);
+        const QPoint tpDbl = ensureIn(chars.at(0).center());
+        sendMouse(vp, QEvent::MouseButtonDblClick, tpDbl, Qt::LeftButton, Qt::LeftButton);
+        sendMouse(vp, QEvent::MouseButtonRelease, tpDbl, Qt::LeftButton, Qt::NoButton);
+        for (int i = 0; i < 80 && !typed; ++i) pump(100);
+        filler.stop();
+        waitReady(20000);
+        step(QStringLiteral("text-edit"), typed && w.property("contentEditError").toString().isEmpty(),
+             QStringLiteral("status=%1").arg(w.property("contentEditStatus").toString()));
+
+        // 3) Net: chon duong thang (PDF y=500, x=240), keo sang phai 60 px.
+        const QPoint ln = ensureIn(QPointF(240, 500));
+        sendMouse(vp, QEvent::MouseMove, ln, Qt::NoButton, Qt::NoButton);
+        pump(60);
+        sendMouse(vp, QEvent::MouseButtonPress, ln, Qt::LeftButton, Qt::LeftButton);
+        sendMouse(vp, QEvent::MouseButtonRelease, ln, Qt::LeftButton, Qt::NoButton);
+        pump(600);
+        const int selLine = w.property("contentEditSelectionCount").toInt();
+        // DE 23/12 (YEU_CAU_JOURNEY_FORM muc 1): buoc net/hinh khong co trong tep ghi SKIP, khong tinh FAIL.
+        const bool hasStroke = selLine == 1;
+        if (hasStroke) step(QStringLiteral("select-stroke"), true, QStringLiteral("sel=%1").arg(selLine));
+        else { ++journeySkipped; out << "JOURNEY select-stroke SKIP (khong co net tai 240,500)\n"; out.flush(); }
+        if (hasStroke) {
+        // DE 24/12 muc 1: KEO VAT CHUA CHON TRUOC — bo chon (Esc), nhan xuong tren net roi keo 60 px trong cung lan nhan.
+        // Dat PASS khi vat van duoc chon (sel=1, khong "0 selected") va khong co loi; roi Ctrl+Z hoan tac de cac buoc sau khong doi.
+        const QRectF boundsBefore = w.property("contentEditSelectionPdfBounds").toRectF();
+        sendKey(vp, Qt::Key_Escape, Qt::NoModifier);
+        pump(200);
+        const QPoint lnU = ensureIn(QPointF(240, 500));
+        sendMouse(vp, QEvent::MouseMove, lnU, Qt::NoButton, Qt::NoButton);
+        pump(60);
+        sendMouse(vp, QEvent::MouseButtonPress, lnU, Qt::LeftButton, Qt::LeftButton);
+        for (int s = 1; s <= 4; ++s) sendMouse(vp, QEvent::MouseMove, lnU + QPoint(15 * s, 0), Qt::NoButton, Qt::LeftButton);
+        sendMouse(vp, QEvent::MouseButtonRelease, lnU + QPoint(60, 0), Qt::LeftButton, Qt::NoButton);
+        waitReady(20000);
+        const int selU = w.property("contentEditSelectionCount").toInt();
+        // Do dich that: bien gioi (PDF) cua vat duoc chon SAU keo phai lech so voi TRUOC keo (> 1 pt).
+        const double movedPt = w.property("contentEditSelectionPdfBounds").toRectF().left() - boundsBefore.left();
+        step(QStringLiteral("drag-unselected-stroke"), selU == 1 && std::abs(movedPt) > 1.0 && w.property("contentEditError").toString().isEmpty(),
+             QStringLiteral("sel=%1 dx_pt=%2").arg(selU).arg(movedPt, 0, 'f', 2));
+        pressShortcut(QKeySequence(QStringLiteral("Ctrl+Z")));
+        waitReady(20000);
+        const QPoint ln2 = ensureIn(QPointF(240, 500));
+        sendMouse(vp, QEvent::MouseButtonPress, ln2, Qt::LeftButton, Qt::LeftButton);
+        for (int s = 1; s <= 4; ++s) sendMouse(vp, QEvent::MouseMove, ln2 + QPoint(15 * s, 0), Qt::NoButton, Qt::LeftButton);
+        sendMouse(vp, QEvent::MouseButtonRelease, ln2 + QPoint(60, 0), Qt::LeftButton, Qt::NoButton);
+        waitReady(20000);
+        step(QStringLiteral("drag-stroke"), w.property("contentEditError").toString().isEmpty());
+
+        // 4) Doi mau net: hop thuoc tinh "Stroke" = #FF0000, Apply to selection.
+        if (auto* stroke = w.findChild<QLineEdit*>(QStringLiteral("contentEditStroke"))) stroke->setText(QStringLiteral("#FF0000"));
+        if (QAction* apply = contentAction("contentEditApplyProperties")) apply->trigger();
+        waitReady(20000);
+        step(QStringLiteral("recolor"), w.property("contentEditError").toString().isEmpty());
+        } else { journeySkipped += 2; out << "JOURNEY drag-stroke SKIP\nJOURNEY recolor SKIP\n"; out.flush(); }
+
+        // 5) Xoa mot doi tuong: hinh chu nhat (tam PDF (165,350)) bang nut Delete.
+        const QPoint rc = ensureIn(QPointF(165, 350));
+        sendMouse(vp, QEvent::MouseMove, rc, Qt::NoButton, Qt::NoButton);
+        pump(60);
+        sendMouse(vp, QEvent::MouseButtonPress, rc, Qt::LeftButton, Qt::LeftButton);
+        sendMouse(vp, QEvent::MouseButtonRelease, rc, Qt::LeftButton, Qt::NoButton);
+        pump(600);
+        const int objBeforeDel = w.property("contentEditObjectCount").toInt();
+        const bool hasShape = w.property("contentEditSelectionCount").toInt() == 1;
+        int objAfterDel = objBeforeDel;
+        if (hasShape) {
+        if (QAction* del = contentAction("contentEditDelete")) del->trigger();
+        {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < 20000 && w.property("contentEditObjectCount").toInt() != objBeforeDel - 1) pump(50);
+        }
+        waitReady(20000);
+        objAfterDel = w.property("contentEditObjectCount").toInt();
+        step(QStringLiteral("delete"), objAfterDel == objBeforeDel - 1, QStringLiteral("obj %1->%2").arg(objBeforeDel).arg(objAfterDel));
+        } else { ++journeySkipped; out << "JOURNEY delete SKIP (khong chon duoc hinh)\n"; out.flush(); }
+
+        // 6) Ctrl+Z den het (undo nut con bat).
+        int undoN = 0;
+        for (int i = 0; i < 40; ++i) {
+            QAction* u = contentAction("contentEditUndo");
+            if (!u || !u->isEnabled()) break;
+            pressShortcut(QKeySequence(QStringLiteral("Ctrl+Z")));
+            ++undoN; waitReady(8000);
+        }
+        const int objUndone = w.property("contentEditObjectCount").toInt();
+        QAction* uAfter = contentAction("contentEditUndo");
+        step(QStringLiteral("undo-all"), undoN > 0 && (!uAfter || !uAfter->isEnabled()) && objUndone == objEditOn,
+             QStringLiteral("n=%1 obj=%2 (goc %3)").arg(undoN).arg(objUndone).arg(objEditOn));
+
+        // 7) Ctrl+Y den het (redo nut con bat).
+        int redoN = 0;
+        for (int i = 0; i < 40; ++i) {
+            QAction* r = contentAction("contentEditRedo");
+            if (!r || !r->isEnabled()) break;
+            pressShortcut(QKeySequence(QStringLiteral("Ctrl+Y")));
+            ++redoN; waitReady(8000);
+        }
+        const int objRedone = w.property("contentEditObjectCount").toInt();
+        QAction* rAfter = contentAction("contentEditRedo");
+        step(QStringLiteral("redo-all"), redoN == undoN && (!rAfter || !rAfter->isEnabled()) && objRedone == objAfterDel,
+             QStringLiteral("n=%1 obj=%2 (xoa %3)").arg(redoN).arg(objRedone).arg(objAfterDel));
+
+        // 8) Ctrl+S, dong, mo lai.
+        QFile initF(workPath); initF.open(QIODevice::ReadOnly); const QByteArray initBytes = initF.readAll(); initF.close();
+        const QFileInfo initInfo(workPath);
+        const qint64 initSize = initInfo.size();
+        const QDateTime initMod = initInfo.lastModified();
+        // DE 24/12 03h42 muc 2 (bai giu tep): TR_JOURNEY_HOLD_SAVE_MS=N giu tep dich bang handle chi FILE_SHARE_READ
+        // (khong co SHARE_DELETE) trong N ms ngay truoc Ctrl+S, nhu OneDrive/antivirus. N=1000 ⇒ luu dat; N=8000 ⇒ loi dung.
+        const int holdMs = qEnvironmentVariableIntValue("TR_JOURNEY_HOLD_SAVE_MS");
+        HANDLE holdHandle = INVALID_HANDLE_VALUE;
+        if (holdMs > 0)
+            holdHandle = CreateFileW(reinterpret_cast<LPCWSTR>(workPath.utf16()), GENERIC_READ, FILE_SHARE_READ,
+                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        QElapsedTimer holdClock; holdClock.start();
+        pressShortcut(QKeySequence(QStringLiteral("Ctrl+S")));
+        bool saved = false;
+        // DE 24/12 03h42 muc 1: khong doc ca tep (270 MB) moi 100 ms, vi chinh viec doc giu tep va chan buoc thay tep.
+        // Chi hoi thong tin metadata (khong mo tep) cho toi khi kich thuoc/mtime doi, roi doc tep DUY NHAT mot lan.
+        QElapsedTimer saveClock; saveClock.start();
+        bool changed = false;
+        for (int i = 0; i < 300 && !changed; ++i) {
+            pump(100);
+            if (holdHandle != INVALID_HANDLE_VALUE && holdClock.elapsed() >= holdMs) { CloseHandle(holdHandle); holdHandle = INVALID_HANDLE_VALUE; }
+            const QFileInfo fi(workPath);
+            changed = fi.size() != initSize || fi.lastModified() != initMod;
+            // Luu da that bai (UI bao "File is in use"): dung cho ngay, khong cho het 30 s.
+            if (!changed && w.property("contentEditError").toString().contains(QStringLiteral("File is in use"))) break;
+        }
+        if (holdHandle != INVALID_HANDLE_VALUE) { CloseHandle(holdHandle); holdHandle = INVALID_HANDLE_VALUE; }
+        const qint64 saveWaitMs = saveClock.elapsed();
+        pump(1500);
+        { QFile f(workPath); if (f.open(QIODevice::ReadOnly)) { saved = f.readAll() != initBytes; } }
+        step(QStringLiteral("save"), saved, QStringLiteral("wait_ms=%1 changed=%2 hold_ms=%3").arg(saveWaitMs).arg(changed).arg(holdMs));
+        if (!saved && holdMs > 0) {
+            // DE 24/12 03h42 muc 2: hop "File is in use" (Retry / Save As / Cancel) co hien that khong? Do bang objectName, khong bam.
+            pump(200);
+            bool inUseShown = false;
+            for (QWidget* top : QApplication::topLevelWidgets())
+                if (top->objectName() == QLatin1String("contentEditSaveInUse") && top->isVisible()) inUseShown = true;
+            step(QStringLiteral("save-in-use-dialog"), inUseShown);
+        }
+        if (!saved && holdMs > 0) {
+            // DE 24/12 03h42 muc 3: sau luu truot, dong tab mo hop hoi luu MODAL. Probe tu tra loi "Cancel" (reject) cho
+            // moi hop modal, ghi lai hop da thay, roi kiem: tab van mo, app van phan hoi, ban goc van nguyen byte.
+            int prompts = 0;
+            QTimer answer; answer.setInterval(100);
+            QObject::connect(&answer, &QTimer::timeout, [&] {
+                auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+                if (!box) return;
+                ++prompts;
+                out << "JOURNEY close-prompt-seen title=" << box->windowTitle() << " text=" << box->text().left(60) << "\n"; out.flush();
+                box->reject();
+            });
+            answer.start();
+            w.probeCloseTab(0);
+            answer.stop();
+            pump(800);
+            const bool stillOpen = w.probePageCount() > 0;
+            step(QStringLiteral("close-after-failed-save"), stillOpen && prompts > 0,
+                 QStringLiteral("prompts=%1 tabOpen=%2").arg(prompts).arg(stillOpen));
+            return allOk ? 0 : 1;
+        }
+
+        w.probeCloseTab(0);
+        pump(800);
+        w.openFile(workPath);
+        for (int i = 0; i < 240 && w.probePageCount() == 0; ++i) pump(50);
+        pump(1500);
+        step(QStringLiteral("reopen"), w.probePageCount() > 0);
+        w.probeCloseTab(0);
+        pump(500);
+
+        // 9) Kiem tra tep da luu (PDFium doc lai).
+        bool textOk = false, rectGone = true, strokeMoved = false, strokeRed = false;
+        double strokeX0 = 0;
+        {
+            PdfDocument chk;
+            if (chk.open(workPath)) {
+                if (FPDF_PAGE pg = FPDF_LoadPage(chk.raw(), 0)) {
+                    if (FPDF_TEXTPAGE tp2 = FPDFText_LoadPage(pg)) {
+                        const int cnt = FPDFText_CountChars(tp2);
+                        std::vector<unsigned short> buf(size_t(cnt) + 1, 0);
+                        FPDFText_GetText(tp2, 0, cnt, reinterpret_cast<unsigned short*>(buf.data()));
+                        const QString all = QString::fromUtf16(reinterpret_cast<const char16_t*>(buf.data()));
+                        textOk = all.contains(newText.normalized(QString::NormalizationForm_C));
+                        FPDFText_ClosePage(tp2);
+                    }
+                    const int nObj = FPDFPage_CountObjects(pg);
+                    for (int i = 0; i < nObj; ++i) {
+                        FPDF_PAGEOBJECT o = FPDFPage_GetObject(pg, i);
+                        if (FPDFPageObj_GetType(o) != FPDF_PAGEOBJ_PATH) continue;
+                        float l = 0, b = 0, r = 0, t = 0;
+                        if (!FPDFPageObj_GetBounds(o, &l, &b, &r, &t)) continue;
+                        // Hinh chu nhat goc (80,300)-(250,400): phai khong con.
+                        if (std::abs(l - 80) < 2 && std::abs(r - 250) < 2 && std::abs(b - 300) < 2 && std::abs(t - 400) < 2) rectGone = false;
+                        // Net goc y=500, x 80..400: tim net ngang (cao < 10) co x0 da dich.
+                        if (r - l > 150 && (t - b) < 10 && std::abs(b - 498.5) < 4) {
+                            strokeX0 = l; strokeMoved = l > 84;
+                            unsigned R = 0, G = 0, B = 0, A = 0;
+                            if (FPDFPageObj_GetStrokeColor(o, &R, &G, &B, &A)) strokeRed = R == 255 && G == 0 && B == 0;
+                        }
+                    }
+                    FPDF_ClosePage(pg);
+                }
+                chk.close();
+            }
+        }
+        step(QStringLiteral("text-unicode"), textOk, QStringLiteral("text=%1").arg(newText));
+        if (hasShape) step(QStringLiteral("delete-persist"), rectGone);
+        else { ++journeySkipped; out << "JOURNEY delete-persist SKIP\n"; out.flush(); }
+        if (hasStroke) {
+            step(QStringLiteral("stroke-moved"), strokeMoved, QStringLiteral("x0=%1").arg(strokeX0));
+            step(QStringLiteral("stroke-color"), strokeRed);
+        } else { journeySkipped += 2; out << "JOURNEY stroke-moved SKIP\nJOURNEY stroke-color SKIP\n"; out.flush(); }
+        out << "JOURNEY VERDICT " << (allOk ? "PASS" : "FAIL") << " skipped=" << journeySkipped << "\n"; out.flush();
+        return allOk ? 0 : 1;
+    }
+    // DE 22/12 muc 4: --keys-hl-probe <in.pdf> <work.pdf> ⇒ K + keo chuot tao highlight, Ctrl+E + double-click sua chu,
+    // Ctrl+S, dong tab, mo lai. Moi thao tac la phim/chuot QTest that (khong goi API tao chu thich). In KEYHL ... VERDICT.
+    if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--keys-hl-probe")) {
+        const QString inPath = QString::fromLocal8Bit(argv[2]);
+        const QString workPath = QString::fromLocal8Bit(argv[3]);
+        QTextStream out(stdout);
+        QFile::remove(workPath);
+        if (!QFile::copy(inPath, workPath)) { out << "KEYHL FAIL copy\n"; out.flush(); return 2; }
+        QFile initF(workPath); initF.open(QIODevice::ReadOnly); const QByteArray initBytes = initF.readAll(); initF.close();
+        MainWindow w;
+        w.resize(1280, 900);
+        w.show();
+        w.openFile(workPath);
+        auto pump = [](int ms) { QElapsedTimer t; t.start(); while (t.elapsed() < ms) { QCoreApplication::processEvents(); QThread::msleep(5); } };
+        ContinuousView* view = nullptr;
+        QElapsedTimer openT; openT.start();
+        while (openT.elapsed() < 120000 && !view) {
+            pump(50);
+            ContinuousView* cv = w.continuousViewForProbe();
+            // DE 23/12 (22/12 22h55): trang vector khong co anh trang ⇒ cho probeHasPageContent, khong cho hasPageImage mai.
+            if (cv && w.probePageCount() > 0 && (cv->probeHasPageContent(0) || cv->hasSharpRegion(0)) && !cv->renderPending()) view = cv;
+        }
+        if (!view) { out << "KEYHL FAIL open\n"; out.flush(); return 1; }
+        // Duong mac dinh cua nguoi dung: Continuous (m_fastMode=true). Khong ep paged: Edit bam tren viewport
+        // cua Continuous (probe cu ep paged roi bam nham viewport nen khong chon duoc).
+        pump(800);
+        view = w.continuousViewForProbe();
+        if (!view) { out << "KEYHL FAIL view\n"; out.flush(); return 1; }
+        view->setFocus();
+        QWidget* vp = view->viewport();
+        pump(300);
+        // Su kien that gui qua he thong su kien (khong QTest: TorReader khong link Qt6::Test).
+        // Phim tat: sendEvent(KeyPress) KHONG kich hoat shortcut (da do: tool van Pan). Dung dung duong cua repo
+        // (EditBetaEvidence.cpp:148): QShortcutEvent gui toi QAction co dung to hop phim do.
+        auto pressShortcut = [&w](const QKeySequence& seq) -> bool {
+            bool any = false;
+            for (QAction* a : w.findChildren<QAction*>()) {
+                if (a->isEnabled() && !a->shortcut().isEmpty() && a->shortcut() == seq) {
+                    QShortcutEvent se(seq, 0, false); QCoreApplication::sendEvent(a, &se); any = true;
+                }
+            }
+            return any;
+        };
+        auto sendKey = [](QWidget* target, int key, Qt::KeyboardModifiers mod, const QString& text = QString()) {
+            QKeyEvent kp(QEvent::KeyPress, key, mod, text); QCoreApplication::sendEvent(target, &kp);
+            QKeyEvent kr(QEvent::KeyRelease, key, mod, text); QCoreApplication::sendEvent(target, &kr);
+        };
+        auto sendMouse = [](QWidget* target, QEvent::Type type, const QPoint& pos, Qt::MouseButton btn, Qt::MouseButtons btns) {
+            QMouseEvent ev(type, QPointF(pos), QPointF(target->mapToGlobal(pos)), btn, btns, Qt::NoModifier);
+            QCoreApplication::sendEvent(target, &ev);
+        };
+        const int annot0 = w.probeAnnotCount();
+        // 1) Highlight: phim K (cong cu Highlight) roi keo chuot qua 4 ky tu.
+        pressShortcut(QKeySequence(QStringLiteral("K")));
+        pump(200);
+        QVector<QRectF> chars = w.probeCharBoxesPdf(0, 2000);
+        for (int i = 0; i < 200 && chars.size() < 12; ++i) { pump(100); chars = w.probeCharBoxesPdf(0, 2000); }
+        // Chu nam ngoai CropBox (hop hien thi) khong bam duoc: chi lay chu co tam nam trong CropBox trang 0.
+        // DE 22/12 muc 4: CropBox co the lech goc (vd x tu -535, mep tren y=1587), nen KHONG loc theo x>=0,y>=0.
+        QRectF cropBox;
+        {
+            PdfDocument cb;
+            if (cb.open(inPath)) {
+                if (FPDF_PAGE cpg = FPDF_LoadPage(cb.raw(), 0)) {
+                    float cl = 0.f, cbm = 0.f, cr = 0.f, ct = 0.f;
+                    if (FPDFPage_GetCropBox(cpg, &cl, &cbm, &cr, &ct) || FPDFPage_GetMediaBox(cpg, &cl, &cbm, &cr, &ct))
+                        cropBox = QRectF(QPointF(cl, ct), QPointF(cr, cbm)).normalized();
+                    FPDF_ClosePage(cpg);
+                }
+                cb.close();
+            }
+        }
+        { QVector<QRectF> on; for (const QRectF& q : chars) if (cropBox.contains(q.center())) on.append(q); chars = on; }
+        if (chars.size() < 12) { out << "KEYHL FAIL charBoxes=" << chars.size() << "\n"; out.flush(); return 1; }
+        // Tam ky tu (PDF, goc duoi-trai) -> diem chuot trong viewport Continuous: pdfToDisp (CropBox origin, Hd = chieu cao CropBox,
+        // tuc (x - cropLeft, cropTop - y) khi khong xoay), roi contentEditTransform.
+        auto pdfCharCenterWidget = [&](const QRectF& r) -> QPoint {
+            // Cung cong thuc voi EditPage::pdfToDisplay (xoay trang + goc MediaBox), roi contentEditTransform.
+            const QRectF n = r.normalized();
+            double pw = 0, ph = 0; int rot = 0; QPointF box;
+            PdfDocument g;
+            if (g.open(inPath)) {
+                if (FPDF_PAGE pg = FPDF_LoadPage(g.raw(), 0)) {
+                    pw = FPDF_GetPageWidthF(pg); ph = FPDF_GetPageHeightF(pg);
+                    rot = FPDFPage_GetRotation(pg); box = pdfBoxOrigin(pg);
+                    FPDF_ClosePage(pg);
+                }
+                g.close();
+            }
+            const QPointF disp = pdfToDisp(n.center().x(), n.center().y(), pw, ph, rot, box.x(), box.y());
+            return view->contentEditTransform(0).map(disp).toPoint();
+        };
+        // Diem bam phai nam trong viewport: ngoai thi cuon de dua diem vao giua viewport (toi 4 lan).
+        auto ensureInViewport = [&](const QRectF& pdfR) -> QPoint {
+            QPoint p;
+            for (int k = 0; k < 4; ++k) {
+                p = pdfCharCenterWidget(pdfR);
+                if (vp->rect().contains(p)) break;
+                if (QScrollBar* sb = view->verticalScrollBar()) sb->setValue(sb->value() + (p.y() - vp->height() / 2));
+                pump(120);
+            }
+            return p;
+        };
+        const QPoint a = ensureInViewport(chars.at(0));
+        const QPoint b = ensureInViewport(chars.at(3));
+        out << "KEYHL pt a=" << a.x() << "," << a.y() << " b=" << b.x() << "," << b.y() << " vp=" << vp->width() << "x" << vp->height() << "\n"; out.flush();
+        sendMouse(vp, QEvent::MouseButtonPress, a, Qt::LeftButton, Qt::LeftButton);
+        for (int s = 1; s <= 4; ++s) sendMouse(vp, QEvent::MouseMove, QPoint(a.x() + (b.x() - a.x()) * s / 4, a.y() + (b.y() - a.y()) * s / 4), Qt::NoButton, Qt::LeftButton);
+        sendMouse(vp, QEvent::MouseButtonRelease, b, Qt::LeftButton, Qt::NoButton);
+        pump(600);
+        const int annotHl = w.probeAnnotCount();
+        out << "KEYHL annot0=" << annot0 << " afterDrag=" << annotHl << " types=" << w.probeAnnotTypeCounts() << "\n"; out.flush();
+        // 2) Edit (Ctrl+E) bang phim, double-click mot chu, go chu moi bang dialog that.
+        // Tat cong cu Highlight (K lan nua, action checkable) de double-click vao chu la Edit, khong phai ve highlight.
+        // DE 22/12 muc 1 (KEYHL_HLON=1): giu cong cu Highlight BAT roi moi Ctrl+E, khong tat.
+        if (qEnvironmentVariableIntValue("KEYHL_HLON") != 1) {
+            pressShortcut(QKeySequence(QStringLiteral("K")));
+            pump(200);
+        }
+        pressShortcut(QKeySequence(QStringLiteral("Ctrl+E")));
+        for (int i = 0; i < 80 && w.property("contentEditStatus").toString() != QLatin1String("ready"); ++i) pump(100);
+        out << "KEYHL editStatus=" << w.property("contentEditStatus").toString() << "\n"; out.flush();
+        bool typed = false;
+        QTimer filler;
+        QObject::connect(&filler, &QTimer::timeout, &w, [&]() {
+            // QDialog co parent (QDialog dialog(&host)) KHONG nam trong topLevelWidgets(): quet allWidgets().
+            for (QWidget* top : QApplication::allWidgets()) {
+                auto* dlg = qobject_cast<QDialog*>(top);
+                if (!dlg || !dlg->isVisible() || dlg->objectName() != QLatin1String("contentEditTextDialog")) continue;
+                if (auto* val = dlg->findChild<QLineEdit*>(QStringLiteral("contentEditTextValue"))) {
+                    val->selectAll(); val->setFocus(); for (QChar ch : QStringLiteral("KEYHLZ")) sendKey(val, ch.unicode() >= 'a' ? ch.toUpper().unicode() : ch.unicode(), Qt::NoModifier, QString(ch)); typed = true; dlg->accept();
+                }
+            }
+        });
+        filler.start(20);
+        const QPoint tp = ensureInViewport(chars.at(10));
+        out << "KEYHL textPt=" << tp.x() << "," << tp.y() << "\n"; out.flush();
+        // Chan doan: mot click chon duoc doi tuong chua (contentEditSelectionCount) truoc khi double-click.
+        sendMouse(vp, QEvent::MouseMove, tp, Qt::NoButton, Qt::NoButton);
+        pump(60);
+        sendMouse(vp, QEvent::MouseButtonPress, tp, Qt::LeftButton, Qt::LeftButton);
+        sendMouse(vp, QEvent::MouseButtonRelease, tp, Qt::LeftButton, Qt::NoButton);
+        // DE 22/12 (KEYHL_FAST=1): nhap dup ngay sau nhap dau (80 ms), khong cho pick xong.
+        const bool fastDup = qEnvironmentVariableIntValue("KEYHL_FAST") == 1;
+        pump(fastDup ? 80 : 1500);
+        out << "KEYHL selCount=" << w.property("contentEditSelectionCount").toInt() << "\n"; out.flush();
+        // Nhan dup: pick nen (sau release) phai xong truoc, neu khong DblClick bi bo qua (pickJob != null).
+        if (!fastDup) pump(1500);
+        // Diem dup tinh LAI sau khi view on dinh (cuon/relayout co the doi transform trong luc cho).
+        const QPoint tpDbl = ensureInViewport(chars.at(10));
+        out << "KEYHL dblPt=" << tpDbl.x() << "," << tpDbl.y() << "\n"; out.flush();
+        sendMouse(vp, QEvent::MouseButtonDblClick, tpDbl, Qt::LeftButton, Qt::LeftButton); sendMouse(vp, QEvent::MouseButtonRelease, tpDbl, Qt::LeftButton, Qt::NoButton);
+        out << "KEYHL dblSent selCount=" << w.property("contentEditSelectionCount").toInt() << " status=" << w.property("contentEditStatus").toString() << "\n"; out.flush();
+        for (int i = 0; i < 60 && !typed; ++i) pump(100);
+        out << "KEYHL afterWait typed=" << typed << " status=" << w.property("contentEditStatus").toString() << " err=" << w.property("contentEditError").toString() << "\n"; out.flush();
+        filler.stop();
+        pump(800);
+        // Doi thao tac sua (ReadText/ReplaceText) xong (status ready) truoc khi Ctrl+S, toi 20 s.
+        for (int i = 0; i < 200 && w.property("contentEditStatus").toString() != QLatin1String("ready"); ++i) pump(100);
+        out << "KEYHL preSave status=" << w.property("contentEditStatus").toString() << "\n"; out.flush();
+        pressShortcut(QKeySequence(QStringLiteral("Ctrl+S")));
+        bool saved = false;
+        // DE 24/12 03h42 muc 1: chi hoi metadata trong luc luu, doc tep MOT lan sau khi doi.
+        const QFileInfo keysInfo(workPath);
+        const qint64 keysSize = keysInfo.size();
+        const QDateTime keysMod = keysInfo.lastModified();
+        bool keysChanged = false;
+        for (int i = 0; i < 300 && !keysChanged; ++i) {
+            pump(100);
+            const QFileInfo fi(workPath);
+            keysChanged = fi.size() != keysSize || fi.lastModified() != keysMod;
+        }
+        pump(1500);
+        { QFile f(workPath); if (f.open(QIODevice::ReadOnly)) saved = f.readAll() != initBytes; }
+        // 4) Dong tab, mo lai va kiem tra: highlight (Highlight trong dem) va chu moi con.
+        w.probeCloseTab(0);
+        pump(800);
+        w.openFile(workPath);
+        for (int i = 0; i < 240 && w.probePageCount() == 0; ++i) pump(50);
+        pump(1500);
+        const int annotReopen = w.probeAnnotCount();
+        const QString typesReopen = w.probeAnnotTypeCounts();
+        out << "KEYHL reopenAnnot=" << annotReopen << " types=" << typesReopen << "\n"; out.flush();
+        w.probeCloseTab(0);
+        pump(500);
+        bool textOk = false;
+        {
+            PdfDocument chk;
+            if (chk.open(workPath)) {
+                FPDF_PAGE pg = FPDF_LoadPage(chk.raw(), 0);
+                if (pg) {
+                    FPDF_TEXTPAGE tp2 = FPDFText_LoadPage(pg);
+                    if (tp2) {
+                        const int cnt = FPDFText_CountChars(tp2);
+                        std::vector<unsigned short> buf(size_t(cnt) + 1, 0);
+                        FPDFText_GetText(tp2, 0, cnt, reinterpret_cast<unsigned short*>(buf.data()));
+                        const QString all = QString::fromUtf16(reinterpret_cast<const char16_t*>(buf.data()));
+                        textOk = all.contains(QStringLiteral("KEYHLZ"));
+                        FPDFText_ClosePage(tp2);
+                    }
+                    FPDF_ClosePage(pg);
+                }
+                chk.close();
+            }
+        }
+        const bool hlOk = annotHl > annot0 && annotReopen >= annotHl && typesReopen.contains(QStringLiteral("Highlight"));
+        const bool pass = typed && saved && hlOk && textOk;
+        out << "KEYHL highlightOk=" << hlOk << " textOk=" << textOk << "\n";
+        out << "KEYHL VERDICT " << (pass ? "PASS" : "FAIL") << "\n"; out.flush();
+        return pass ? 0 : 1;
+    }
     if (argc >= 4 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--t1b-probe")) {
         const QString inPath  = QString::fromLocal8Bit(argv[2]);
         const QString outPath = QString::fromLocal8Bit(argv[3]);
@@ -11708,6 +15971,7 @@ static int trMainImpl(int argc, char* argv[]) {
         pump(300);
         auto* tb = w.currentTabForProbe();
         if (!tb || !tb->annotMgr) { out << "T1B FAIL: khong mo duoc tab\n"; out.flush(); return 1; }
+        const bool orderMode = qEnvironmentVariableIntValue("T12_ORDER") > 0;   // T12_ORDER: chu thich tao sau khi sua chu
         // T12 chu thich: T12_ANNOT_UNDO=1 ⇒ tao chu thich DUNG duong UI (co muc undo AddNote).
         if (qEnvironmentVariableIntValue("T12_ANNOT_UNDO") > 0) {
             if (!w.probeCreateTextUndoable(0, 60.0, 600.0, 200.0, 40.0, QStringLiteral("t1b"))) {
@@ -11717,7 +15981,8 @@ static int trMainImpl(int argc, char* argv[]) {
         } else
         // Race harness (19/12): mo tab xong moi dem trang nhung annotMgr co the chua san sang ⇒ createInlineNote
         // tra false (loi rong). Thu lai toi 10 s thay vi thoat FAIL ngay.
-        if (!(qEnvironmentVariableIntValue("T12_ANNOT_UNDO") > 0)) {
+        // T12_ORDER=1 (DE 18/12 muc 5): chu thich tao SAU khi sua chu (moc thoi gian moi hon), khong tao truoc.
+        if (!(qEnvironmentVariableIntValue("T12_ANNOT_UNDO") > 0) && !orderMode) {
             QElapsedTimer ct; ct.start(); bool made = false;
             while (!made && ct.elapsed() < 10000) {
                 made = tb->annotMgr->createInlineNote(0, QRectF(60.0, 600.0, 200.0, 40.0), QStringLiteral("t1b"),
@@ -11730,7 +15995,16 @@ static int trMainImpl(int argc, char* argv[]) {
         tb->dirty = true;
 
         // Edit BAT + xoa noi dung (Ctrl+A, Delete) ⇒ noi dung Edit dirty (cung kich ban L2Ui).
-        if (auto* entry = w.findChild<QAction*>(QStringLiteral("contentEditEntry"))) entry->setChecked(true);
+        // M4 (DE 22/12 muc 4): View Fast (mac dinh) khoa view cao 0 ⇒ canEdit=false ⇒ Edit tu tat (replaced=0,
+        // harness PASS rong). Tat Fast TRUOC khi bat Edit, roi bat Edit trong vong lap.
+        w.probeSetFastMode(false);
+        pump(1000);
+        for (int tries = 0; tries < 50; ++tries) {
+            if (auto* entry = w.findChild<QAction*>(QStringLiteral("contentEditEntry"))) entry->setChecked(true);
+            pump(100);
+            if (w.property("contentEditStatus").toString() == QLatin1String("ready")) break;
+        }
+        out << "T1B editOn=" << w.property("contentEditStatus").toString() << "\n"; out.flush();
         pump(1500);
         // T1b buoc probe: DOI CHU THAT: quet luoi chuot de chon 1 dong chu, bam "Edit text line…"
         // (contentEditReplaceText) ⇒ dien "THAYDOI" vao hop thoai ⇒ ReplaceText. Chuoi GOC phai mat.
@@ -11795,6 +16069,32 @@ static int trMainImpl(int argc, char* argv[]) {
             }
         }
 
+        // T12_ORDER (DE 18/12 muc 5, dong thoi gian chung): sua chu xong, tao chu thich (MOI HON), roi Ctrl+Z (phim that)
+        // MOT lan ⇒ phai go CHU THICH truoc, chu SUA VAN CON. Sau luu: /Annots = 0 va chu THAYDOI.
+        if (orderMode && textReplaced && tb->view) {
+            if (!w.probeCreateTextUndoable(0, 60.0, 600.0, 200.0, 40.0, QStringLiteral("t1b")))
+                { out << "T12O FAIL: probeCreateTextUndoable\n"; out.flush(); return 1; }
+            pump(1200);
+            w.activateWindow(); w.raise(); tb->view->setFocus(Qt::OtherFocusReason);   // T12O: cua so phai active de shortcut chay
+            if (qEnvironmentVariableIntValue("T12_BUTTON") > 0) {   // T12O: bam nut Undo thay vi phim, tach loi phim/logic
+                if (QAction* undoBtn = w.probeUndoAction()) undoBtn->trigger();
+            } else {
+            // T12O diagnostic: widget co focus va trang thai nut Undo truoc khi gui phim.
+            QWidget* fw = QApplication::focusWidget();
+            QAction* undoAct = w.probeUndoAction();
+            out << "T12O focus=" << (fw ? QString::fromLatin1(fw->metaObject()->className()) : QStringLiteral("null"))
+                << " viewHasFocus=" << (tb->view->hasFocus() ? 1 : 0)
+                << " undoEnabled=" << (undoAct && undoAct->isEnabled() ? 1 : 0)
+                << " undoAct=" << (undoAct ? 1 : 0) << "\n"; out.flush();
+            QKeyEvent so(QEvent::ShortcutOverride, Qt::Key_Z, Qt::ControlModifier);
+            QApplication::sendEvent(tb->view, &so);
+            out << "T12O overrideAccepted=" << (so.isAccepted() ? 1 : 0) << "\n"; out.flush();
+            QKeyEvent zk(QEvent::KeyPress, Qt::Key_Z, Qt::ControlModifier);
+            QApplication::sendEvent(tb->view, &zk);
+            }
+            pump(1500);
+            out << "T12O ctrlZ sent after annot\n"; out.flush();
+        }
         // T12 chu thich (DE 19/12 muc 5): T12_ANNOT_UNDO=1 ⇒ Edit BAT, KHONG sua chu, Ctrl+Z (phim that)
         // hoan tac CHU THICH vua tao. Ky vong sau luu: /Annots = 0 (undo that su), khong phai 1.
         if (annotUndoMode && tb->view && qEnvironmentVariableIntValue("T12_SKIP_UNDO") <= 0) {
@@ -11983,9 +16283,14 @@ static int trMainImpl(int argc, char* argv[]) {
             out << "T1S annots=" << annots << " dirtyAfterSave=" << (dirtyAfterSaveStale ? 1 : 0) << "\n"; out.flush();
             return (annots == 0 && dirtyAfterSaveStale) ? 0 : 1;
         }
+        if (orderMode) {   // T12_ORDER: chu thich (moi hon) bi go, chu sua (cu hon) con nguyen
+            out << "T12O annots=" << annots << " chuMoiOk=" << (textOk ? 1 : 0) << "\n"; out.flush();
+            return (annots == 0 && textOk) ? 0 : 1;
+        }
         if (annotUndoMode) return (annots == 0) ? 0 : 1;   // T12 chu thich: undo phai go chu thich
         // T1_ANNOT_ONLY: khong sua chu ⇒ chi can chu thich con (annots>=1), khong xet chu.
         if (annotOnly) return (annots >= 1 && saved) ? 0 : 1;
+        out << "T1B VERDICT " << ((annots >= 1 && textOk) ? "PASS" : "FAIL") << " (annots>=1 va chu sua con)\n"; out.flush();
         return (annots >= 1 && textOk) ? 0 : 1;
     }
     // usage: --ftmulti-probe <in.pdf> <out.pdf>
@@ -13240,14 +17545,7 @@ static int trMainImpl(int argc, char* argv[]) {
     }
 
     if (UiAutomation::requested(QCoreApplication::arguments())) {
-        const QStringList args=QCoreApplication::arguments();
-        bool normalEditWorkflow=false;
-        for(int i=0;i<args.size();++i){
-            if(args.at(i)==QStringLiteral("--run") && i+1<args.size())normalEditWorkflow=args.at(i+1)==QStringLiteral("edit.workflow");
-            else if(args.at(i).startsWith(QStringLiteral("--run=")))normalEditWorkflow=args.at(i).mid(6)==QStringLiteral("edit.workflow");
-        }
         const int rc=UiAutomation::run(app);
-        if(normalEditWorkflow)g_trRealAppPath=true;
         return rc;
     }
     if (filesToOpen.isEmpty()) {
@@ -14195,13 +18493,15 @@ static int trMainImpl(int argc, char* argv[]) {
                 << (f.options.isEmpty() ? QString() : QStringLiteral(" options=%1").arg(f.options.join('|')))
                 << "\n";
         }
+        // DE 22/12 muc 5: dien theo CAC TRUONG CO THAT trong tep (khong ghi cung ten cua form khac).
+        // Text ⇒ gia tri moi; combo ⇒ tuy chon khac gia tri hien tai (neu co). Checkbox bo qua.
         QMap<QString, QString> values;
-        values.insert(QStringLiteral("site_name"), QStringLiteral("Riverside Residences"));
-        values.insert(QStringLiteral("inspector"), QStringLiteral("Nguyen Van A"));
-        values.insert(QStringLiteral("discipline"), QStringLiteral("Architecture"));
-        values.insert(QStringLiteral("notes"),
-                      QStringLiteral("Inspected on 2026-11-11. Slab level checked, no cracks found."));
-        values.insert(QStringLiteral("approved"), QStringLiteral("Yes"));
+        for (const pdfform::Field& f : fields) {
+            if (f.type == FPDF_FORMFIELD_TEXTFIELD) values.insert(f.name, QStringLiteral("TR-T2 ") + f.name);
+            else if (f.type == FPDF_FORMFIELD_COMBOBOX) {
+                for (const QString& o : f.options) if (o != f.value) { values.insert(f.name, o); break; }
+            }
+        }
         const QString outPdf = QDir(outDir).filePath(QStringLiteral("filled.pdf"));
         pdfform::FillResult res;
         const bool ok = pdfform::fill(src, values, outPdf, &res, &err);
@@ -15719,7 +20019,7 @@ static int trMainImpl(int argc, char* argv[]) {
     trstartup::mark("main-window-begin");
     MainWindow window;
     trstartup::mark("main-window-end");
-    window.setWindowTitle("TorReader PDF " TR_DISPLAY_VERSION);
+    window.setWindowTitle(QStringLiteral("TorReader PDF " TR_DISPLAY_VERSION) + trBuildStamp());
     window.resize(1280, 800);
     window.show();
     trstartup::mark("window-show-returned");
@@ -15755,7 +20055,7 @@ static int trMainImpl(int argc, char* argv[]) {
     }
 
     if (filesToOpen.isEmpty()) openInitialFiles();
-    instance->onOpen([&window](const QStringList& files) {
+    if (instance) instance->onOpen([&window](const QStringList& files) {
         for (const auto& file : files) window.openFile(file);
         if (window.isMinimized()) window.showNormal();
         window.raise(); window.activateWindow();
@@ -15804,6 +20104,25 @@ static int trMainImpl(int argc, char* argv[]) {
     // đóng và closeEvent đã chạy hết (nếu user bấm Cancel thì cửa sổ không đóng và
     // exec() không trả về) ⇒ mọi việc bắt buộc xong, an toàn để huỷ tiến trình.
     // `window` là biến cục bộ ⇒ lệnh này CỐ TÌNH chạy TRƯỚC hàm huỷ của nó.
+    // DE 26/12 10h34 (bai kiem 4): harness giu khoa PDFium o luong khac, CHI khi co bien moi truong.
+    //   TR_EDIT_TEST_HOLD_PDFIUM_MS=<ms>      giu s_pdfiumMutex trong bao lau (vi du 2500)
+    //   TR_EDIT_TEST_HOLD_PDFIUM_DELAY_MS=<ms> cho truoc khi giu (mac dinh 0)
+    // Khong co bien ⇒ khong lam gi (hanh vi san xuat khong doi).
+    if (const char* hold = std::getenv("TR_EDIT_TEST_HOLD_PDFIUM_MS")) {
+        const int holdMs = std::atoi(hold);
+        const char* dl = std::getenv("TR_EDIT_TEST_HOLD_PDFIUM_DELAY_MS");
+        const int delayMs = dl ? std::atoi(dl) : 0;
+        if (holdMs > 0) {
+            std::thread([holdMs, delayMs] {
+                if (delayMs > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+                s_pdfiumMutex.lock();
+                qWarning().noquote() << "[testhold] giu khoa PDFium ms=" << holdMs;
+                std::this_thread::sleep_for(std::chrono::milliseconds(holdMs));
+                s_pdfiumMutex.unlock();
+                qWarning().noquote() << "[testhold] tha khoa PDFium";
+            }).detach();
+        }
+    }
     g_trStallArm = true;
     trstartup::mark("event-loop-enter");
     const int rc = app.exec();
@@ -15814,6 +20133,78 @@ static int trMainImpl(int argc, char* argv[]) {
 // 🔴 LƯỢT 36 (mục 0) — wrapper: probe về tới đây là CÒN task nền sống ⇒ giết tiến
 // trình sau khi flush, không chạy hàm huỷ (xem g_trRealAppPath ở đầu file).
 int main(int argc, char* argv[]) {
+    // DE 20/12 (chan doan chi phi): TorReader --tile-time <pdf> <page> <dpi> <col> <row>
+    //   In "TILE ms=<1 o> PAGE ms=<ca trang>" (PDFium rieng, khong QApplication).
+    if (argc >= 7 && qstrcmp(argv[1], "--tile-time") == 0) {
+        QString err;
+        double tm = 0, pm = 0;
+        const bool ok = tr::core::timePyramidTileVsPage(QString::fromLocal8Bit(argv[2]), QString::fromLocal8Bit(argv[3]).toInt(),
+                                                        QString::fromLocal8Bit(argv[4]).toInt(), QString::fromLocal8Bit(argv[5]).toInt(),
+                                                        QString::fromLocal8Bit(argv[6]).toInt(), &tm, &pm, &err);
+        if (!ok) { fprintf(stdout, "ERR %s\n", qPrintable(err)); fflush(stdout); return 1; }
+        fprintf(stdout, "TILE ms=%.1f PAGE ms=%.1f\n", tm, pm); fflush(stdout);
+        return 0;
+    }
+    // DE 21/12 (YEU_CAU_ZOOM_COLDCACHE a): TorReader --tile-clip-time <pdf> <page> <dpi> <col> <row>
+    //   In "CLIP ms=.. FULL ms=.. MEANDIFF=..": matrix+clip so voi duong chuan renderOne.
+    if (argc >= 7 && qstrcmp(argv[1], "--tile-clip-time") == 0) {
+        QString err;
+        double cm = 0, fm = 0, md = -1;
+        const bool ok = tr::core::timePyramidTileClipVsFull(QString::fromLocal8Bit(argv[2]), QString::fromLocal8Bit(argv[3]).toInt(),
+                                                            QString::fromLocal8Bit(argv[4]).toInt(), QString::fromLocal8Bit(argv[5]).toInt(),
+                                                            QString::fromLocal8Bit(argv[6]).toInt(), &cm, &fm, &md, &err);
+        if (!ok) { fprintf(stdout, "ERR %s\n", qPrintable(err)); fflush(stdout); return 1; }
+        fprintf(stdout, "CLIP ms=%.1f FULL ms=%.1f MEANDIFF=%.2f\n", cm, fm, md); fflush(stdout);
+        return 0;
+    }
+    // DE 21/12 (YEU_CAU_ZOOM_COLDCACHE c): TorReader --tile-prog-time <pdf> <page> <dpi>
+    //   In "PROG pauses=.. first_ms=.. total_ms=.. status=..": render tien trinh co pause (ca trang).
+    if (argc >= 5 && qstrcmp(argv[1], "--tile-prog-time") == 0) {
+        QString err;
+        int np = 0, st = -1;
+        double fm = -1, tm = 0;
+        const bool ok = tr::core::timePyramidProgressive(QString::fromLocal8Bit(argv[2]), QString::fromLocal8Bit(argv[3]).toInt(),
+                                                         QString::fromLocal8Bit(argv[4]).toInt(), &np, &fm, &tm, &st, &err);
+        if (!ok) { fprintf(stdout, "ERR %s\n", qPrintable(err)); fflush(stdout); return 1; }
+        fprintf(stdout, "PROG pauses=%d first_ms=%.1f total_ms=%.1f status=%d\n", np, fm, tm, st); fflush(stdout);
+        return 0;
+    }
+    // DE 20/12 (muc 1d): tien trinh phu dung kim tu thap o cache (PDFium rieng, khong QApplication).
+    //   TorReader --tile-worker <pdf> <page> <dpi> <outDir|-> <md5>
+    //   outDir "-" = thu muc cache mac dinh (LOCALAPPDATA/TorReader/tilecache); sau khi ghi,
+    //   tia tep cu nhat den tran 2 GB. stdout: "OK <so o>" hoac "ERR <ly do>".
+    if (argc >= 7 && qstrcmp(argv[1], "--tile-worker") == 0) {
+        QString err;
+        const QString outDir = QString::fromLocal8Bit(argv[5]) == QLatin1String("-")
+                                   ? tr::core::pyramidCacheRoot()
+                                   : QString::fromLocal8Bit(argv[5]);
+        const int n = tr::core::renderPyramidPage(QString::fromLocal8Bit(argv[2]), QString::fromLocal8Bit(argv[3]).toInt(),
+                                                  QString::fromLocal8Bit(argv[4]).toInt(), outDir,
+                                                  QString::fromLocal8Bit(argv[6]), &err);
+        if (n >= 0) tr::core::pyramidTrimDir(outDir);
+        if (n < 0) { fprintf(stdout, "ERR %s\n", qPrintable(err)); fflush(stdout); return 1; }
+        fprintf(stdout, "OK %d\n", n); fflush(stdout);
+        return 0;
+    }
+    // DE 22/12 (15h45): --tile-server <pdf> <outDir|-> <md5> ⇒ tien trinh SONG dung o kim tu thap
+    // theo yeu cau tren stdin (PDFium rieng, khong QApplication). Xem PyramidTileClient.
+    if (argc >= 5 && qstrcmp(argv[1], "--tile-server") == 0) {
+        const QString outDir = QString::fromLocal8Bit(argv[3]) == QLatin1String("-")
+                                   ? tr::core::pyramidCacheRoot()
+                                   : QString::fromLocal8Bit(argv[3]);
+        return tr::core::runPyramidTileServer(QString::fromLocal8Bit(argv[2]), outDir,
+                                              QString::fromLocal8Bit(argv[4]));
+    }
+    // DE 21/12: --count-objects <pdf> <page> ⇒ stdout "OK <so object>" hoac "ERR <ly do>".
+    if (argc >= 4 && qstrcmp(argv[1], "--count-objects") == 0) {
+        QString err;
+        int n = 0;
+        if (!tr::core::countPageObjects(QString::fromLocal8Bit(argv[2]), QString::fromLocal8Bit(argv[3]).toInt(), &n, &err)) {
+            fprintf(stdout, "ERR %s\n", qPrintable(err)); fflush(stdout); return 1;
+        }
+        fprintf(stdout, "OK %d\n", n); fflush(stdout);
+        return 0;
+    }
     // CEO 06h55: tiến trình con vẽ trang nặng (PDFium riêng, không QApplication).
     if (argc >= 2 && (qstrcmp(argv[1], "--render-worker") == 0 || qstrcmp(argv[1], "--render-worker-serve") == 0))
         return trRenderWorkerMain(argc, argv);

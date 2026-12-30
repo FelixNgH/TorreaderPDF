@@ -3,6 +3,9 @@
 #include "MainWindow.h"
 #include "edit/EditRoutes.h"
 #include "ui/AnnotDeletePolicy.h"
+#include "core/PyramidTileRender.h"
+#include "core/PyramidTileClient.h"
+#include "core/TileCachePyramid.h"
 #include "core/AtomicFileReplace.h"
 #include "core/BonUiTiming.h"
 #include "core/StartupTiming.h"
@@ -185,6 +188,7 @@ extern QMutex s_pdfiumMutex;
 #include <QTimer>
 #include <QIcon>
 #include <QElapsedTimer>
+#include <QEventLoop>
 #include <cstdio>
 #include <QPixmap>
 #include <QColorDialog>
@@ -278,6 +282,53 @@ struct MarkupDebugWriter {
 // PDFium pha do dai free-list (L26: CPU/ranh-gioi object tang don dieu). Chi goi
 // tren luong UI, sau closeJob.finished — KHONG doi thu tu dong tab.
 // Do: TORREADER_HEAPCOMPACT=1. Neu so ung ⇒ mac dinh bat (TORREADER_NO_HEAPCOMPACT tat).
+// DE 26/12 10h34 (muc 3): Move undo/redo hien NGAY. Dich cac hinh cache cua uid theo delta
+// hien thi (dxU,dyU la delta PDF chua xoay; cong thuc nghich dao pdfToDisp, PdfCoords.h).
+// Tra true neu co hinh bi dich. Khong giu khoa PDFium.
+static bool shiftCachedVisualsForMove(QList<AnnotVisual>& list, const QString& uid,
+                                      double dxU, double dyU, int rot) {
+    double ddx = dxU, ddy = -dyU;   // rot 0: disp = (xu, Hd - yu)
+    switch (rot) {
+        case 1: ddx = dyU;  ddy = dxU;  break;   // disp = (yu, xu)
+        case 2: ddx = -dxU; ddy = dyU;  break;   // disp = (Wd - xu, yu)
+        case 3: ddx = -dyU; ddy = -dxU; break;   // disp = (Wd - yu, Hd - xu)
+        default: break;
+    }
+    bool changed = false;
+    for (auto& v : list) {
+        if (v.uid != uid) continue;
+        v.rect.translate(ddx, ddy);
+        for (auto& stroke : v.ink) for (auto& p : stroke) p += QPointF(ddx, ddy);
+        for (auto& q : v.quads) q.translate(ddx, ddy);
+        changed = true;
+    }
+    return changed;
+}
+
+// DE 26/12 10h34 (muc 3): Restyle undo/redo hien NGAY: doi mau net, do day,
+// nen theo cung quy tac setAnnotStyle (nen = mau net, alpha = fillAlpha). FreeText van ghi truoc.
+// FreeText: overlay ve tu av.text / av.fontSize / av.stroke (drawFreeTextOverlay), nen chi doi
+// mau va co chu; khong co vien/nen.
+static bool applyStyleToCachedVisuals(QList<AnnotVisual>& list, const QString& uid,
+                                      const QColor& color, float width, bool fill, int fillAlpha,
+                                      bool isFreeText, float fontSize) {
+    bool changed = false;
+    for (auto& v : list) {
+        if (v.uid != uid) continue;
+        v.stroke = color;
+        v.hasColor = true;
+        if (isFreeText) {
+            if (fontSize > 0) v.fontSize = fontSize;
+        } else {
+            v.border = width;
+            v.hasFill = fill;
+            if (fill) v.fill = QColor(color.red(), color.green(), color.blue(), qBound(0, fillAlpha, 255));
+        }
+        changed = true;
+    }
+    return changed;
+}
+
 static void compactAllHeaps() {
 #ifdef Q_OS_WIN
     const unsigned n = GetProcessHeaps(0, nullptr);
@@ -679,7 +730,15 @@ const int page = (m_fastMode && m_continuousView)
     // pan/zoom co ngay hinh mo de ve, net dan sau khi khung hinh on dinh.
     connect(m_thumbPanel, &ThumbnailPanel::lowResPageAvailable, this,
             [this](int pg, const QImage& img) {
-        if (m_continuousView) m_continuousView->setPageLowRes(pg, img);
+        // DE 24/12 13h25 (nét): thumbnail dung lam lowres lam mo trang dang co preview net ⇒ khong ghi de.
+        // DE 24/12 14h45 (WD_B): tho dang co con dung (khong het han) va rong >= thumbnail moi ⇒ giu;
+        // trang vua sua/Undo/Redo (het han) hoac chua co tho, hoac tho cu nho hon ⇒ thay.
+        if (m_continuousView && !m_continuousView->hasPagePreview(pg)) {
+            const int newW = qMin(320, img.width());
+            if (m_continuousView->pageLowResStale(pg) || !m_continuousView->hasPageLowRes(pg)
+                || m_continuousView->pageLowResWidth(pg) < newW)
+                m_continuousView->setPageLowRes(pg, img);
+        }
         offerPreview(pg, img);
     });
 
@@ -700,6 +759,70 @@ const int page = (m_fastMode && m_continuousView)
 
     m_continuousView = new ContinuousView;
     m_continuousView->installEventFilter(this);
+    // DE 26/12 04h42 muc 3: vach "dang tai" chi can cho o DANG THAY; du thi tat ngay (khong doi 40 s).
+    connect(m_continuousView, &ContinuousView::tilesVisibleReady, this, [this] {
+        if (m_openBusy && m_openBusy->isVisible()) setOpenBusy(false);
+    });
+    // DE 25/12 22h32 (TR_TILEVIEW=1): cot thu nho xin anh qua TileView (cung hang doi/cache voi o chinh).
+    connect(m_thumbPanel, &ThumbnailPanel::tileWishChanged, this,
+            [this](const QVector<int>& pages, int widthPx) {
+        if (m_continuousView) m_continuousView->setThumbWish(pages, widthPx);
+    });
+    connect(m_continuousView, &ContinuousView::thumbImageReady, this,
+            [this](int pg, const QImage& img) {
+        // DE 27/12 (muc 2): ảnh thumbnail của tài liệu CŨ (tab vừa đổi) không được vẽ lên tab mới.
+        DocTab* tab = currentTab();
+        const bool okDoc = tab && tab->doc && m_continuousView && m_continuousView->document() == tab->doc.get();
+        qDebug().noquote() << QString("[thumbdiag] tileThumb pg=%1 okDoc=%2 w=%3").arg(pg).arg(okDoc).arg(img.width());
+        if (!okDoc) return;
+        m_thumbPanel->setTileThumb(pg, img);
+    });
+    // DE 22/12: prefetch gap trang CHUA BIET so doi tuong ⇒ xin tile-server nap (1 lan moi trang), khong nap trong UI.
+    // Trang da co so doi tuong (nhe hoac nang) ⇒ tra false, duong cu. Khong giao lai cung trang (tranh xin lap).
+    PageCache::setOffloadHook([this](FPDF_DOCUMENT raw, int page) -> bool {
+        static QSet<QString> offloaded;   // "pdf|page" da giao tile-server
+        static QSet<QString> tiled;       // "pdf|page|t": da xin o 72 dpi ca trang cho thumbnail (DE 21/12)
+        DocTab* tab = currentTab();
+        if (!tab || !tab->doc || !tab->renderer || tab->doc->raw() != raw) return false;
+        const QString pdf = tab->doc->filePath();
+        const QString key = pdf + QLatin1Char('|') + QString::number(page);
+        if (pdf.isEmpty()) return false;
+        // DE 21/12 (chan doan [slotms] QTimer ~260 ms): md5 tep KHONG bam tren luong UI (46 MB ~0,3 s).
+        // Chi doc ban ghi nho; chua co ⇒ bam nen. Dang bam ⇒ giu trang (khong nap o UI), khong bam duoc ⇒ duong cu.
+        const QString md5 = tr::core::pyramidFileMd5Peek(pdf);
+        if (md5.isEmpty()) {
+            if (tr::core::pyramidMd5Kick(pdf)) QtConcurrent::run([pdf] { tr::core::pyramidFileMd5(pdf); });
+            return tr::core::pyramidMd5Busy(pdf);
+        }
+        if (tab->renderer->pageObjectCountKnown(page)) {
+            // DE 21/12 (muc 1): trang da biet NANG ⇒ thumbnail lay o 72 dpi tu tile-server (ca trang, 1 lan/trang).
+            if (!tr::core::isHeavyPage(tab->renderer->pageObjectCount(page))) return false;
+            const QString tkey = key + QStringLiteral("|t");
+            if (tiled.contains(tkey)) return true;
+            const QSizeF pg = tab->renderer->pageSizePts(page);
+            if (pg.isEmpty()) return false;   // chua co kich thuoc (tile-server chua bao): thumbnail thu lai sau
+            const tr::core::PyramidGrid g = tr::core::pyramidGrid(QSize(qRound(pg.width()), qRound(pg.height())));
+            if (g.cols <= 0 || g.rows <= 0) return false;
+            auto* cli = tileClientFor(tab, tab->serial, pdf, md5);
+            if (!cli || cli->isFailed()) return false;
+            tiled.insert(tkey);
+            cli->request(page, 72, 0, 0, g.cols - 1, g.rows - 1);
+            return true;
+        }
+        if (offloaded.contains(key)) return false;
+        auto* cli = tileClientFor(tab, tab->serial, pdf, md5);
+        if (!cli || cli->isFailed()) return false;
+        offloaded.insert(key);
+        cli->warmPage(page);
+        return true;
+    });
+    // DE 20/12 16h58: trang nang thieu o vung nhin ⇒ tile-server render dung vung (khong xin PDFium UI)
+    connect(m_continuousView, &ContinuousView::tileRegionNeeded, this,
+            [this](int page, int dpi, int c0, int r0, int c1, int r1, QString md5) {
+        DocTab* tab = currentTab();
+        if (!tab || !tab->doc) return;
+        tileClientFor(tab, tab->serial, tab->doc->filePath(), md5)->requestUrgent(page, dpi, c0, r0, c1, r1);
+    });
 
     // 🔴 SUA 2026-08-31: khoi connect nay TRUOC DAY nam o dong ~415, tuc TRUOC khi
     // m_continuousView duoc tao (dong 431) => Qt bao "connect(ContinuousView, MainWindow):
@@ -709,6 +832,8 @@ const int page = (m_fastMode && m_continuousView)
     // Pool tu dedup boi m_queuedPrio nen khong spam; uu tien 0 = cao nhat.
     connect(m_continuousView, &ContinuousView::needThumbnail, this, [this](int page) {
         auto* t = currentTab();
+        // DE 24/12 22h35 (B2): trang dang cho noi dung moi ⇒ khong chay thumbnail cua no (chen vao khoa PDFium).
+        if (m_continuousView && m_continuousView->contentAwaiting(page)) return;
         if (t && t->thumbPool && t->thumbPool->isOpen())
             t->thumbPool->requestThumbnail(page, 0);
     });
@@ -1457,9 +1582,9 @@ const int page = (m_fastMode && m_continuousView)
         refreshAnnotVisuals(t, page);
     });
 
-#if !defined(TORREADER_STORE_BUILD) && !defined(TR_EDIT_BETA)
-    // ── Gate: update check (fires once after window is shown) ─────────────────
     m_updateChecker = new UpdateChecker(this);
+#if !defined(TORREADER_STORE_BUILD)
+    // ── Gate: update check (fires once after window is shown) ─────────────────
     connect(m_updateChecker, &UpdateChecker::updateAvailable,
             this, [this](const QString& ver, const QString& title,
                          const QString& body, bool blocking) {
@@ -1488,11 +1613,8 @@ const int page = (m_fastMode && m_continuousView)
             QMessageBox::information(this, QStringLiteral("Check for Updates"), QStringLiteral("You are using the latest version of TorReader PDF."));
         }
     });
-    QTimer::singleShot(0, this, [this]() { m_updateChecker->checkForUpdates(); });
-#else
-    m_updateChecker = nullptr;
-    qDebug().noquote() << "[gate] offline/store build — update check disabled";
 #endif
+    QTimer::singleShot(0, this, [this]() { if (!qEnvironmentVariableIsSet("TR_TEST_INSTANCE")) m_updateChecker->checkForUpdates(); });
     // 🔴🔴 TR-AG4 (08/11/2026) — WARM-UP MÁY IN KHÔNG ĐƯỢC RƠI VÀO CỬA SỔ MỞ TÀI LIỆU.
     // Bản cũ: `singleShot(4000, …)` ⇒ đúng 4 s sau khi khởi động, tức đúng lúc người
     // dùng mở tệp đầu tiên. Đo `--perf-open-probe` (log_ab_after_5, 13:53): spooler
@@ -1588,6 +1710,9 @@ const int page = (m_fastMode && m_continuousView)
         trdoc::Task task(d, "markupWarm");
         w->setFuture(QtConcurrent::run([d, pg, task = std::move(task)] {
             // Nap trang hien tai vao PageCache (luong nen) — markup overlay duoc am.
+            // DE 30/12 (paste 3,4 s): dang sua ma trang chua co trong PageCache thi KHONG nap (FPDF_LoadPage
+            // trang 833 nghin vat giu khoa PDFium 3-5 s, lam job dan/chep cho). Lan sau co cache thi chay binh thuong.
+            if (backgroundLoadBlocked(pg) && !PageCache::tryAcquire(d, pg)) return;
             TimedPdfiumLock lk(__FILE__, __LINE__);
             if (d) {
                 PageCache::acquire(d, pg);
@@ -1609,7 +1734,7 @@ const int page = (m_fastMode && m_continuousView)
         if (t->currentPage != pg) return;   // da lat di noi khac
         FPDF_DOCUMENT d = t->doc->raw();
         const int total = t->doc->pageCount();
-        if (pg >= 0 && pg < total) PageCache::prefetch(d, pg);
+        if (pg >= 0 && pg < total) PageCache::prefetch(d, pg, "MainWindow:1622");
     });
 
     connect(qApp, &QApplication::applicationStateChanged, this,
@@ -1651,6 +1776,138 @@ const int page = (m_fastMode && m_continuousView)
     }
 #endif
 }
+// DE 20/12 16h58: MOT tien trinh tile-server cho tep dang mo, dung chung cho luoi 3 muc DPI va o vung nhin
+// (requestUrgent). Doi tep/tab ⇒ tien trinh moi. Het hang doi ⇒ tien trinh thoat (khong giu tep mo tren dia).
+tr::core::PyramidTileClient* MainWindow::tileClientFor(DocTab* tab, quint64 serial, const QString& pdf, const QString& md5)
+{
+    // DE 21/12 (muc 1): tile-server dang dung cho tep ⇒ renderer biet md5 (thumbnail trang nang ve tu o 72 dpi).
+    if (tab && tab->renderer && tab->renderer->pyramidMd5() != md5) tab->renderer->setPyramidMd5(md5);
+    if (m_tileCli && m_tileCliPdf == pdf && m_tileCliSerial == serial && !m_tileCli->isFailed())
+        return m_tileCli;
+    if (m_tileCli) m_tileCli->deleteLater();
+    const QString exe = QCoreApplication::applicationFilePath();
+    auto* cli = new tr::core::PyramidTileClient(exe, pdf, tr::core::pyramidCacheRoot(), md5, nullptr);
+    m_tileCli = cli;
+    m_tileCliPdf = pdf;
+    m_tileCliSerial = serial;
+    connect(cli, &tr::core::PyramidTileClient::objectCounted, cli, [this, tab, serial](int p, int n) {
+        if (tabAlive(tab, serial) && tab->renderer) tab->renderer->notePageObjectCount(p, n);
+    });
+    // DE 21/12 (muc 1): kich thuoc trang tu tien trinh tile-server ⇒ thumbnail trang nang dung luoi 72 dpi.
+    connect(cli, &tr::core::PyramidTileClient::pageSized, cli, [this, cli, tab, serial](int p, double w, double h) {
+        if (!tabAlive(tab, serial) || !tab->renderer) return;
+        tab->renderer->setPageSizePts(p, QSizeF(w, h));
+        // DE 21/12 (muc 1, nap am): trang DANG XEM dung luoi 72 dpi cua ca trang ngay khi biet kich thuoc,
+        // de lan zoom dau co anh tho tu tile-server thay vi cho o 288 dpi.
+        if (p == tab->currentPage && w > 0 && h > 0) {
+            const tr::core::PyramidGrid g = tr::core::pyramidGrid(QSize(qRound(w), qRound(h)));
+            if (g.cols > 0 && g.rows > 0) cli->request(p, 72, 0, 0, g.cols - 1, g.rows - 1);
+        }
+    });
+    connect(cli, &tr::core::PyramidTileClient::tilesReady, cli, [this, cli](int page, int, bool urgent) {
+        if (qEnvironmentVariableIsSet("TR_TILE_DIAG")) qDebug().noquote() << "[regiondiag] tilesReady page=" << page << "urgent=" << urgent << "pending=" << cli->pending();
+        // DE 20/12 16h58: o vung nhin vua co ⇒ hen lai duong net ngay. Dai luoi (khong uu tien) chi hen lai
+        // khi het hang doi, tranh vai chuc lan ve lai net trong luc zoom.
+        if (urgent || cli->pending() == 0)
+            if (m_continuousView) m_continuousView->onPyramidTilesReady(page);
+        // DE 21/12 04h45: hang doi TRONG giua hai o (3 tien trinh, moi o xong la tra ve) khong duoc huy tien
+        // trinh: moi lan huy lai nap trang nang (3–5 s moi lane). Chi huy khi van rong sau 3 s.
+        if (cli->pending() == 0) {
+            QTimer::singleShot(3000, cli, [this, cli]() {
+                if (cli->pending() != 0 || m_tileCli != cli) return;
+                m_tileCli = nullptr;
+                cli->deleteLater();
+            });
+        }
+    });
+    connect(cli, &tr::core::PyramidTileClient::failed, cli, [this, cli, tab, serial](const QString& why) {
+        qWarning().noquote() << "[tilesrv] tat xin o, ve duong cu:" << why;
+        if (m_tileCli == cli) m_tileCli = nullptr;
+        if (tabAlive(tab, serial) && tab->renderer) {
+            tab->renderer->setPyramidMd5(QString());   // DE 21/12: ve duong cu
+            tab->renderer->setPyramidPending(false);
+        }
+
+        if (m_continuousView) m_continuousView->setTileServerAvailable(false);   // tu ve lai duong cu
+        cli->deleteLater();
+    });
+    // DE 21/12 (muc 1): warm xong. Trang nhe (khong nang) khong co o nao xin ⇒ tien trinh thoat sau 3 s.
+    // Trang nang: heavyPageDetected xin o ngay, tilesReady se don tien trinh khi het hang doi.
+    connect(cli, &tr::core::PyramidTileClient::warmDone, cli, [this, cli, tab, serial](int page) {
+        if (tabAlive(tab, serial) && tab->renderer && tr::core::isHeavyPage(tab->renderer->pageObjectCount(page))) return;
+        QTimer::singleShot(3000, cli, [this, cli]() {
+            if (cli->pending() != 0 || m_tileCli != cli) return;
+            m_tileCli = nullptr;
+            cli->deleteLater();
+        });
+    });
+    return cli;
+}
+
+void MainWindow::warmPyramidAtOpen(DocTab* tab)
+{
+    if (!tab || !tab->doc || !tab->doc->isOpen()) return;
+    const QString pdf = tab->doc->filePath();
+    const int n = tab->doc->pageCount();
+    if (pdf.isEmpty() || n <= 0) {   // DE 21/12 (sua): khong co gi de nap ⇒ khong duoc de co pending treo
+        if (tab->renderer) tab->renderer->setPyramidPending(false);
+        return;
+    }
+    const int cur = qBound(0, tab->currentPage, n - 1);
+    QList<int> pages{cur};
+    if (cur + 1 < n) pages.append(cur + 1);
+    if (cur > 0) pages.append(cur - 1);
+    const quint64 s = tab->serial;
+    // DE 21/12 05h50 (muc 1): tu luc nay den khi md5 xong, thumbnail cho doi (o xam), khong mo trang trong UI.
+    if (tab->renderer) tab->renderer->setPyramidPending(true);
+    // md5 tep ⇒ luong nen; tien trinh tile-server nap trang (CNT) roi bao UI; UI khong cho.
+    // DE 29/12 E12 (audit): việc nền không được chạm `this` sau khi cửa sổ đã huỷ.
+    auto alive = m_uiAlive;
+    QtConcurrent::run([this, pdf, pages, tab, s, alive]() {
+        const QString md5 = tr::core::pyramidFileMd5(pdf);
+        if (!alive->load(std::memory_order_acquire)) return;
+        QMetaObject::invokeMethod(this, [this, pdf, pages, md5, tab, s]() {
+            if (!tabAlive(tab, s)) return;
+            if (md5.isEmpty()) {   // khong co md5 ⇒ khong co tile-server: thumbnail ve duong cu
+                if (tab->renderer) tab->renderer->setPyramidPending(false);
+                return;
+            }
+            auto* cli = tileClientFor(tab, s, pdf, md5);
+            if (tab->renderer) {   // DE 21/12: thumbnail trang nang dung o tile-server
+                tab->renderer->setPyramidMd5(md5);
+                tab->renderer->setPyramidPending(false);
+            }
+            // DE 21/12 (muc 1, cold zoom): warmPage chen LEN DAU hang doi ⇒ goi nguoc de trang dang xem
+            // (pages[0]) nam dau hang, truoc hai trang ke. Goi xuoi cu ⇒ trang dang xem nap sau 2 trang ke.
+            for (int i = pages.size() - 1; i >= 0; --i) cli->warmPage(pages.at(i));
+        }, Qt::QueuedConnection);
+    });
+
+}
+
+// DE 22/12 (textsel-probe): hop chu that (PDF pt, goc Y-up) cua trang, toi da maxCount hop, tu PageCache.
+QVector<QRectF> MainWindow::probeCharBoxesPdf(int page, int maxCount) const
+{
+    QVector<QRectF> out;
+    DocTab* t = const_cast<MainWindow*>(this)->currentTab();
+    if (!t || !t->doc || page < 0 || maxCount <= 0) return out;
+    FPDF_DOCUMENT d = t->doc->raw();
+    if (!d) return out;
+    // DE 22/12 (muc 2): luong UI khong cho s_pdfiumMutex — khong lay duoc ⇒ tra rong (probe, khong phai duong ve).
+    TryPdfiumLock lk(__FILE__, __LINE__, page);
+    if (!lk.held()) return out;
+    FPDF_TEXTPAGE tp = PageCache::textPage(d, page);
+    if (!tp) return out;
+    const int n = FPDFText_CountChars(tp);
+    for (int i = 0; i < n && out.size() < maxCount; ++i) {
+        double l = 0, r = 0, b = 0, tt = 0;
+        if (!FPDFText_GetCharBox(tp, i, &l, &r, &b, &tt)) continue;
+        if (r - l <= 0 || tt - b <= 0) continue;   // bo ky tu khong co hinh (khoang trang)
+        out.append(QRectF(l, b, r - l, tt - b));
+    }
+    return out;
+}
+
 void MainWindow::cleanupOrphanTorcache() {
     // Startup cleanup: remove leftover .torcache files from temp directory
     QDir tempDir = QDir::temp();
@@ -1764,7 +2021,12 @@ void MainWindow::shutdownTab(DocTab* t, const char* why, int renderWaitMs, bool 
         _swPrev = el;
     };
     t->vecGen->fetch_add(1, std::memory_order_acq_rel);
+    // DE 29/12 E12 (a): bật cờ "đang đóng" của TAB trước mọi việc chờ bên dưới.
+    t->closing->store(true, std::memory_order_release);
     if (t->doc) trdoc::cancelAll(t->doc->raw());
+    // TileView (L2): luong ve con giu raw cua tai lieu — huy TRUOC FPDF_CloseDocument.
+    // Chi co hieu luc khi view dang gan dung renderer cua tab nay; khong giu s_pdfiumMutex o day.
+    if (m_continuousView && t->doc) m_continuousView->releaseTileView(t->doc->raw());
     // Stop render submissions before waiting for thumbnail workers, which share
     // the PDFium lock with rendering. Otherwise queued renders delay shutdown.
     if (t->renderer) t->renderer->cancelPending();
@@ -1860,7 +2122,15 @@ void MainWindow::shutdownTab(DocTab* t, const char* why, int renderWaitMs, bool 
 }
 
 MainWindow::~MainWindow() {
+    // DE 29/12 E12 (c): hạ cờ TRƯỚC: mọi lời gọi về nền còn tới sau này bỏ qua, không chạm `this`.
+    if (m_uiAlive) m_uiAlive->store(false, std::memory_order_release);
+    PageCache::setOffloadHook(nullptr);   // DE 22/12: hook giu this — go truoc khi huy
     PrintDialog::waitForWarmUp();
+    // DE 29/12 E12 (b): chờ HẾT các closeJob nền của tab đã đóng (kể cả fgnCount còn đang
+    // đếm trong bgWaits của chúng) trước khi huỷ MainWindow. Cờ huỷ đã bật ở shutdownTab.
+    for (auto& f : m_closeJobFutures)
+        if (f.isValid()) f.waitForFinished();
+    m_closeJobFutures.clear();
     // Cancel Edit UI; its independent worker owns its PDFium library reference.
     delete findChild<QObject*>(QStringLiteral("contentEditController"), Qt::FindDirectChildrenOnly);
     // 0927 LƯỢT 8: thứ tự teardown DUY NHẤT — xem shutdownTab() để đọc lý do.
@@ -1906,29 +2176,89 @@ void MainWindow::probeSetZoom(double z) {
     if (m_continuousView) m_continuousView->setZoom(z);
 }
 
+void MainWindow::probeScrollToPdfPoint(int page0Based, double xPt, double yPt) {
+    if (m_continuousView) m_continuousView->scrollToPageRect(page0Based, QRectF(xPt - 1.0, yPt - 1.0, 2.0, 2.0));
+    QCoreApplication::processEvents();
+}
+
+// DE 29/12 (do v4): anh chup tra ve den (black=148282) khi framebuffer GL chua co noi dung.
+// Kiem tra mau mau tren luoi thua; neu den thi thu duong chup ke tiep thay vi tra anh den.
+static bool probeImageMostlyBlack(const QImage& im) {
+    if (im.isNull()) return true;
+    int dark = 0, total = 0;
+    for (int y = 0; y < im.height(); y += qMax(1, im.height() / 16))
+        for (int x = 0; x < im.width(); x += qMax(1, im.width() / 16)) {
+            const QRgb c = im.pixel(x, y);
+            if (qGray(c) < 8) ++dark;
+            ++total;
+        }
+    return total > 0 && dark * 10 >= total * 9;
+}
+
 QImage MainWindow::probeGrabView() {
+    // DE 29/12 (do v4 z200): sau lenh sua, cac o TileView cua revision moi chua duoc ve (drawn 0),
+    // nen ghep trang khong co gi. Cho toi da 4 s de o rev moi co anh (chi dung trong probe).
+    if (m_continuousView) {
+        QElapsedTimer tw; tw.start();
+        while (!m_continuousView->probeRevTilesReady() && tw.elapsed() < 4000)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 100);
+        qDebug().noquote() << "[probegrab] cho o rev moi ms=" << tw.elapsed()
+                           << "co=" << m_continuousView->probeRevTilesReady();
+    }
+    QImage first = probeGrabViewRaw();
+    // DE 29/12 (do v4 z200): framebuffer den khi chup ngay sau lenh sua/zoom, chua ve lai. Cho vong ve
+    // (toi da 3 lan, moi lan ~300 ms xu ly su kien) roi chup lai truoc khi chon duong du phong.
+    for (int tryN = 0; tryN < 3 && probeImageMostlyBlack(first); ++tryN) {
+        if (m_continuousView) m_continuousView->viewport()->update();
+        QElapsedTimer w; w.start();
+        while (w.elapsed() < 300) QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        first = probeGrabViewRaw();
+        qDebug().noquote() << "[probegrab] thu lai lan" << (tryN + 1) << "den=" << probeImageMostlyBlack(first);
+    }
+    // DE 29/12 chan doan: ghi kich thuoc, do sang trung binh, co GL context hay khong.
+    if (qEnvironmentVariableIsSet("TR_TILE_DIAG")) {
+        qint64 sum = 0; int n = 0;
+        for (int y = 0; y < first.height(); y += qMax(1, first.height() / 8))
+            for (int x = 0; x < first.width(); x += qMax(1, first.width() / 8)) { sum += qGray(first.pixel(x, y)); ++n; }
+        const auto* gl = m_continuousView ? qobject_cast<QOpenGLWidget*>(m_continuousView->viewport()) : nullptr;
+        qDebug().noquote() << "[probegrab-diag] size" << first.width() << "x" << first.height()
+                           << "meanGray" << (n ? sum / n : -1)
+                           << "fastMode" << m_fastMode << "glCtx" << (gl && gl->context() ? 1 : 0);
+    }
+    if (!probeImageMostlyBlack(first)) return first;
+    qDebug().noquote() << "[probegrab] anh den, thu duong khac (ContinuousView::grab)";
+    const QImage tiles = m_continuousView ? m_continuousView->grabPageFromTiles() : QImage();
+    if (!tiles.isNull()) return tiles;
+    if (m_continuousView) {
+        const QImage cv = m_continuousView->grab().toImage();
+        if (!probeImageMostlyBlack(cv)) return cv;
+    }
+    return first;
+}
+
+QImage MainWindow::probeGrabViewRaw() {
     if (m_fastMode && m_continuousView) {
         // Read the rendered framebuffer without repainting its empty paintGL path.
         auto* gl = qobject_cast<QOpenGLWidget*>(m_continuousView->viewport());
-        if (!gl || !gl->context()) return {};
-        gl->repaint();
-        gl->makeCurrent();
-        auto* functions = gl->context()->functions();
-        const QSize size = gl->size() * gl->devicePixelRatioF();
-        QImage image(size, QImage::Format_RGBA8888);
-        GLint previous = 0;
-        functions->glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previous);
-        functions->glBindFramebuffer(GL_FRAMEBUFFER, gl->defaultFramebufferObject());
-        functions->glReadPixels(0, 0, size.width(), size.height(), GL_RGBA, GL_UNSIGNED_BYTE,
-                                image.bits());
-        functions->glBindFramebuffer(GL_FRAMEBUFFER, previous);
-        gl->doneCurrent();
-        return image.mirrored();
+        // Khong co GL context (may ao/headless): roi xuong nhanh chup widget ben duoi thay vi tra anh rong.
+        if (gl && gl->context()) {
+            // grabFramebuffer() chay paintGL truoc khi doc, nen khong tra khung cu (repaint() roi doc
+            // default FBO co the doc lai khung truoc khi ve xong - nghi nguyen nhan md5 trung nhau).
+            const QImage fb = gl->grabFramebuffer();
+            if (!fb.isNull()) return fb;
+        }
     }
     if (auto* t = currentTab()) {
-        if (auto* gl = qobject_cast<QOpenGLWidget*>(t->view))
-            return gl->grabFramebuffer();
-        if (t->view) return t->view->grab().toImage();
+        if (auto* gl = qobject_cast<QOpenGLWidget*>(t->view)) {
+            const QImage fb = gl->context() ? gl->grabFramebuffer() : QImage();
+            if (!fb.isNull()) return fb;
+        }
+        if (t->view) { const QImage tv = t->view->grab().toImage(); if (!tv.isNull()) return tv; }
+    }
+    // Offscreen/headless: tab chua co view hien thi; chup truc tiep khung ContinuousView (chi doc).
+    if (m_continuousView) {
+        const QImage cv = m_continuousView->grab().toImage();
+        if (!cv.isNull()) return cv;
     }
     return QImage();
 }
@@ -2008,7 +2338,8 @@ bool MainWindow::probeContinuousVisible() const {
     return m_continuousView && m_continuousView->isVisible();
 }
 bool MainWindow::probePageHasImage(int p) const {
-    return m_continuousView && m_continuousView->hasPageImage(p);
+    // DE 26/12 05h08 (A): TileView bat ⇒ hasPageImage luon false; trang da ve bang o thi coi nhu co hinh (dong bo voi cac cho khac).
+    return m_continuousView && (m_continuousView->hasPageImage(p) || m_continuousView->pageShownByTiles(p));
 }
 // 🔴 LƯỢT 31b (probe zoomsharp): scale THAT cua anh trang p trong ContinuousView.
 double MainWindow::probePageImageScale(int p) const {
@@ -2272,7 +2603,7 @@ void MainWindow::applyToolbarIcons() {
         // "không ghi đè bản gốc" GIỮ khiên. Hai icon mới vẽ theo cùng lưới 24×24,
         // cùng nét 1.9 như bộ Lucide ⇒ đứng cạnh nhau không lệch nét.
         {"ext.protect","shield-check"}, {"ext.capture","badge-md"},
-        {"help.join","users"}, {"help.share","share-2"},
+        {"help.share","share-2"},
     };
     for (const auto& e : kMap) {
         const QString id = QString::fromLatin1(e.id);
@@ -2318,6 +2649,9 @@ void MainWindow::applyToolbarIcons() {
         for (QToolButton* b : findChildren<QToolButton*>(QStringLiteral("contentEditEntryButton"))) {
             b->setText(QStringLiteral("Edit PDF Pro"));
             b->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+            // DE 28/12 muc 2: giu du chieu rong chu — neu thanh cong cu het cho thi Qt day
+            // nut khac vao "»", khong cat chu "Edit PDF Pro" thanh "Edi…Pro".
+            b->setMinimumWidth(b->sizeHint().width());
         }
         for (QToolButton* b : findChildren<QToolButton*>(QStringLiteral("feedbackButton"))) {
             b->setIcon(BrandTheme::icon(QStringLiteral("message-square")));
@@ -2730,6 +3064,9 @@ void MainWindow::setupActionBar() {
         bool ok;
         double pct = txt.toDouble(&ok);
         if (ok && pct >= 10.0 && pct <= 1000.0) onZoomChanged(pct / 100.0);
+        // DE 28/12: sau khi go % xong, tra tieu diem ve vung ve. Neu o % giu tieu diem,
+        // QComboBox nuot phim Delete (sua text) va QAction scDelete khong chay.
+        if (QWidget* cv = probeCurrentView()) cv->setFocus(Qt::OtherFocusReason);
     });
     // Chọn mục đặt sẵn: Fit Page / Fit Width / 50…400% (B4) — activated = chỉ khi NGƯỜI chọn
     connect(m_zoomCombo, &QComboBox::activated, this, [this](int i) {
@@ -2969,12 +3306,13 @@ void MainWindow::setupActionBar() {
     tb->addSeparator();
     makeExtButton(tb, ExtProtectOriginal);   // #4 — không ghi đè bản gốc
     // Dark mode
-    auto* darkAct = tb->addAction("Dark Mode");
+    // DE 28/12 muc 2: Dark Mode va About KHONG nam tren thanh cong cu nua (o 1280/1366 chung
+    // lam "Edit PDF Pro" bi cat va roi vao "»"). Van la QAction dung chung qua TrCmd:
+    // View ▸ Theme ▸ Dark va Help ▸ About.
+    auto* darkAct = new QAction(QStringLiteral("Dark Mode"), this);
     darkAct->setCheckable(true);
     m_darkAct = darkAct;
     TrCmd::bindAction(darkAct, "view.theme.dark", "toolbar");
-    // DB-01: nut doi giao dien la cong tac trang thai, khong phai cong cu dang chon -> khong to nen nhan.
-    if (auto* b = qobject_cast<QToolButton*>(tb->widgetForAction(darkAct))) b->setProperty("plainToggle", true);
     connect(darkAct, &QAction::toggled, this, [this](bool on) {
         applyThemeModeAsync(on ? BrandTheme::Mode::Dark : BrandTheme::Mode::Light);
     });
@@ -2996,46 +3334,21 @@ void MainWindow::setupActionBar() {
         applyThemeModeAsync(on ? BrandTheme::Mode::HighContrast : BrandTheme::Mode::Light);
     });
 
-    // About
-    auto* aboutAct = tb->addAction("About", this, [this] {
+    // About (DE 28/12 muc 2: khong con tren thanh cong cu, xem Help ▸ About)
+    auto* aboutAct = new QAction(QStringLiteral("About"), this);
+    connect(aboutAct, &QAction::triggered, this, [this] {
         AboutDialog dlg(m_darkMode, this);
         dlg.exec();
     });
     TrCmd::bindAction(aboutAct, "help.about", "toolbar");
 
-    // ── TR-A1 — Feedback: bubble icon + TEXT, visible out on the toolbar ─────
-    m_feedbackAct = new QAction(QStringLiteral("Feedback"), this);
-    m_feedbackAct->setToolTip(QStringLiteral(
-        "Feedback — help us improve the experience, quality and features of TorReader"));
-    m_feedbackAct->setStatusTip(m_feedbackAct->toolTip());
-    TrCmd::bindAction(m_feedbackAct, "help.feedback", "toolbar");
-    connect(m_feedbackAct, &QAction::triggered, this, &MainWindow::openFeedbackDialog);
-    tb->addAction(m_feedbackAct);
-    if (auto* fbBtn = qobject_cast<QToolButton*>(tb->widgetForAction(m_feedbackAct))) {
-        fbBtn->setObjectName(QStringLiteral("feedbackButton"));
-        fbBtn->setIcon(BrandTheme::icon(QStringLiteral("message-square")));
-        fbBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    }
-
+    // Owner 28/12: bo nut Feedback khoi giao dien.
     tb->addSeparator();
 
     // Vong 18 (Z4 nhan viec Z2, loi 7/B4): Join + Share KHONG con nam tren thanh
     // cong cu — o 1280 chung roi vao "»" (k_overflow.png: 2 bieu tuong nguoi/chia se).
     // Tinh nang giu nguyen qua Help ▸ Join TorReader / Share TorReader (menu da co
     // san, dung chung QAction qua TrCmd) — khong mat tinh nang 2.4.3.
-    {
-        QAction* joinAct = new QAction("Join Discord", this);
-        connect(joinAct, &QAction::triggered, this, [] {
-            QDesktopServices::openUrl(QUrl(QStringLiteral("https://discord.gg/GMQYM59rAt")));
-        });
-        TrCmd::bindAction(joinAct, "help.join", "toolbar");
-        // ⚠️ Moi chu HIEN RA cho nguoi dung phai la TIENG ANH — app khong co tieng Viet
-        //    trong menu/tooltip (owner chot 2026-09-01).
-        joinAct->setToolTip(QStringLiteral(
-            "Join the TorReader Discord community"));
-        joinAct->setStatusTip(joinAct->toolTip());
-    }
-
     QAction* shareAct = new QAction("Share app", this);
     connect(shareAct, &QAction::triggered, this, [this] {
         const QString url = QStringLiteral("https://torreader.cloud/#download");
@@ -3928,7 +4241,7 @@ void MainWindow::setupMenuBar() {
         QMenu* m = mb->addMenu(QStringLiteral("&Help"));
         addShared(m, "help.about.f1");
         addShared(m, "help.about");
-#if !defined(TORREADER_STORE_BUILD) && !defined(TR_EDIT_BETA)
+#if !defined(TORREADER_STORE_BUILD)
         m->addSeparator();
         TrCmd::declare("help.update", "Check for Updates...", "menu");
         auto* updAct = new QAction(QStringLiteral("Check for Updates…"), this);
@@ -3941,7 +4254,6 @@ void MainWindow::setupMenuBar() {
         m->addAction(updAct);
 #endif
         m->addSeparator();
-        addShared(m, "help.join");
         addShared(m, "help.share");
     }
 }
@@ -3993,7 +4305,9 @@ void MainWindow::probeReleaseGlAll() {
 
 int MainWindow::probeEvictPageCacheAll() {
     int n = 0;
-    TimedPdfiumLock lock(__FILE__, __LINE__);
+    // DE 22/12 (muc 2): luong UI khong cho s_pdfiumMutex (probe-only) — khong lay duoc ⇒ 0.
+    TryPdfiumLock lock(__FILE__, __LINE__);
+    if (!lock.held()) return 0;
     const int before = PageCache::entryCount();
     for (DocTab* t : m_openDocs) {
         if (!t || !t->doc) continue;
@@ -4313,7 +4627,7 @@ void MainWindow::setViewMode(bool fastMode) {
             // keo DINH trang do len dau ⇒ tam lech, vi tri bi troi dan moi lan doi che do.
             m_continuousView->restoreScrollY(t->contPosSaved ? t->contScrollY : 0);
             // L4: dam bao ContinuousView co ngay ban mo cho trang hien tai tu cache muc thap
-            if (!m_continuousView->hasPageImage(t->currentPage)) {
+            if (!m_continuousView->hasPageImage(t->currentPage) && !m_continuousView->pageShownByTiles(t->currentPage)) {
                 QImage ph = t->renderer ? t->renderer->bestCachedForPage(t->currentPage) : QImage();
                 if (ph.isNull() && m_thumbPanel)
                     ph = m_thumbPanel->thumbnailForPage(t->currentPage);
@@ -4344,7 +4658,7 @@ void MainWindow::setViewMode(bool fastMode) {
             t->renderer->setSuppressFullQuality(t->currentPage, false);
             t->renderer->requestPage(t->currentPage, t->zoom);
             PageCache::pin(t->doc->raw(), t->currentPage);
-            PageCache::prefetch(t->doc->raw(), t->currentPage);
+            PageCache::prefetch(t->doc->raw(), t->currentPage, "MainWindow:4392");
             schedulePagePrefetch();
         }
     }
@@ -4434,7 +4748,7 @@ void MainWindow::saveFile(DocTab* t) {
     // cạnh tệp gốc; mọi bước còn lại (ghi tmp, thay tệp, mở lại, xoá bản nháp) dùng
     // CHUNG đường cũ nên không có đường ghi thứ hai. Tắt ⇒ đi tiếp y nguyên.
     QString original = t->originalPath;
-    if (t->bgSaveBusy) {   // T3: luu ghi nen truoc chua xong ⇒ khong chong lan (tep tam dung chung)
+    if (t->bgSaveBusy || t->saveInFlight) {   // T3: luu ghi nen truoc chua xong ⇒ khong chong lan (tep tam dung chung)
         showToast(QStringLiteral("Save already in progress…"), 1500);
         return;
     }
@@ -4444,6 +4758,7 @@ void MainWindow::saveFile(DocTab* t) {
         showToast(QStringLiteral("Save already in progress…"), 1500);
         return;
     }
+    t->saveInFlight = true;   // DE 24/12 20h22 (1): tu day den saveCommit/saveFileFail la "dang luu"
     if (extfeat::protectOriginal() && !t->pristinePath.isEmpty()) {
         const QString dest = nextCopyPath(t->pristinePath);
         if (!dest.isEmpty()) {
@@ -4566,8 +4881,12 @@ void MainWindow::saveStage(DocTab* t, const QString& original, const QString& pr
         next(2, 0, 0);
         return;
     case 2: {
+        // DE 21/12 (muc 2): luong UI khong cho s_pdfiumMutex. Khong lay duoc khoa ⇒ hen lai 10 ms;
+        // qua 2,5 s thi bo qua buoc don cache (chi tiet kiem tra, khong anh huong noi dung).
         int left = 0;
-        { BoundedPdfiumLock lock(__FILE__, __LINE__); left = PageCache::trimDocument(raw, 40); }
+        bool got = false;
+        { TryPdfiumLock lock(__FILE__, __LINE__); if (lock.held()) { got = true; left = PageCache::trimDocument(raw, 40); } }
+        if (!got && waitedMs < 2500) { next(2, 10, waitedMs + 10); return; }
         if (left > 0) { next(2, 0, 0); return; }
         break;
     }
@@ -4626,6 +4945,7 @@ QTimer::singleShot(0, this, [=]() {
 
 // T3 (DE 19/12, buoc tach saveFile): noi dung cu cua lambda saveFailed, khong doi hanh vi.
 void MainWindow::saveFileFail(DocTab* t, const QString& tmp) {
+    t->saveInFlight = false;   // DE 24/12 20h22 (1): het luu (that bai)
     // P1b (0921): bao RO ly do — nhat la khi /AP FreeText ngoai khong va duoc.
     // tmp la ban nhap, KHONG duoc thay the tep goc ⇒ don no di.
     QFile::remove(tmp);
@@ -4637,6 +4957,7 @@ void MainWindow::saveFileFail(DocTab* t, const QString& tmp) {
 
 void MainWindow::saveCommit(DocTab* t, const QString& original, const QString& prevFile,
                             const QString& tmp, const QSet<int>& dirtyPages) {
+    t->saveInFlight = false;   // DE 24/12 20h22 (1): het luu (thanh cong hoac loi, xem ben duoi)
     // 2. Release our own handles on the original so it can be overwritten
     //    (the open PDFium document + thumbnail pool lock the file on Windows).
     //    Huy ca request link dang bay truoc khi doc bi dong (SPEC_NO_SYNC_PAGELOAD).
@@ -4734,12 +5055,13 @@ bool MainWindow::probeSaveViaGuiAsync(QString* errOut) {
     t->dirty = true;
     updateTabDirty(t);
 
-    bool done = false;
-    auto* timer = new QTimer(this);
-    timer->setSingleShot(true);
-    QObject::connect(timer, &QTimer::timeout, this, [&done]() { done = true; });
-    QTimer::singleShot(0, this, [this]() { onSaveFile(); });
-    timer->start(1000);           // nhịp để ta có cửa sổ bơm event
+    // DE 24/12 20h22 (1): "xong" = onSaveFile da chay (started) VA het luu dang chay
+    // (saveInFlight tat). Khong dung hen gio 1 s nua: ghi dia co the tre sau do.
+    auto started = std::make_shared<bool>(false);
+    QTimer::singleShot(0, this, [this, started]() {
+        onSaveFile();
+        *started = true;
+    });
     QElapsedTimer el; el.start();
     // 🔴 0927 LƯỢT 3: đóng mọi hộp thoại MODAL phát sinh trong lúc chờ.
     // onSaveFile() (và onSaveAsFile khi trượt) báo lỗi bằng QMessageBox — hộp
@@ -4757,19 +5079,20 @@ bool MainWindow::probeSaveViaGuiAsync(QString* errOut) {
             QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
         }
     };
-    while (!done && el.elapsed() < 20000) {
+    auto finished = [&]() { return *started && !anySaveInFlight(); };
+    while (!finished() && el.elapsed() < 20000) {
         QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
         QCoreApplication::sendPostedEvents();
         closeModals();
-        if (done) break;
+        if (finished()) break;
         QThread::msleep(5);
     }
     // onSaveFile có thể báo lỗi rồi bật onSaveAsFile (QFileDialog) — đóng nốt
     // cho sạch để không treo ở hộp chọn tệp.
     closeModals();
-    const bool finished = done;
-    timer->stop();
-    if (!finished) {
+    // Cho them mot nhip de cac viec nen gan (cap nhat tab, ve lai) ket thuc truoc khi doc tep.
+    for (int i = 0; i < 4; ++i) { QCoreApplication::processEvents(QEventLoop::AllEvents, 25); QThread::msleep(5); }
+    if (!finished()) {
         if (errOut) *errOut = "onSaveFile chua xong sau 20s (treo) — xem log [probeSave]";
         return false;
     }
@@ -4783,6 +5106,13 @@ bool MainWindow::probeSaveViaGuiAsync(QString* errOut) {
 void MainWindow::onSaveAsFile() {
     auto* t = currentTab();
     if (!t) return;
+    // DE 25/12 10h37 m2: probe (TR_PROBE_NO_SAVEAS=1) khong bao gio mo hop chon tep that; chi ghi dau vet roi tra ve.
+    if (qEnvironmentVariableIsSet("TR_PROBE_NO_SAVEAS")) {
+        fprintf(stdout, "[probe] can hop Save As\n");
+        fflush(stdout);
+        qWarning() << "[probe] can hop Save As";
+        return;
+    }
     if(m_contentEditSaveHandler && m_contentEditSaveHandler(t->serial,true))return;
 #ifdef Q_OS_WIN
     // UX_THAT: hop thoai Save As cua he thong ton ~400 ms de tao tren luong UI (J7, 2/2 lan 384-402 ms) => chay o luong rieng nhu Open.
@@ -4874,8 +5204,11 @@ void MainWindow::saveAsReload(DocTab* t, const QString& dest, const QString& pre
         return;
     }
     if (stage == 2) {
+        // DE 21/12 (muc 2): cung cach saveStage — khong cho khoa PDFium tren luong UI.
         int left = 0;
-        { BoundedPdfiumLock lock(__FILE__, __LINE__); left = PageCache::trimDocument(raw, 40); }
+        bool got = false;
+        { TryPdfiumLock lock(__FILE__, __LINE__); if (lock.held()) { got = true; left = PageCache::trimDocument(raw, 40); } }
+        if (!got && waitedMs < 2500) { next(2, 10, waitedMs + 10); return; }
         if (left > 0) { next(2, 0, 0); return; }
     }
     loadTabFile(t, dest);
@@ -5095,7 +5428,15 @@ void MainWindow::ensureForeignAnnotLayer(DocTab* t, int pageIndex) {
     // So object lay tu PdfRenderer::pageObjectCount (da cache, KHONG lay khoa pdfium).
     if (t->renderer) {
         int objCount = t->renderer->pageObjectCount(pageIndex);
-        if (objCount == 0) {
+        if (!t->renderer->pageObjectCountKnown(pageIndex) && t->renderer->countByPool()) {
+            // DE 30/12 06h20: tien trinh phu dang dem ⇒ chua co so: HOAN (DEFER), KHONG mo trang o day
+            // (PageCache::acquire giu khoa PDFium ~4 s). Khong ep raster: trang dang nhin se trang cho
+            // raster ve xong. Khi pool gui so, objectCountReady goi lai ensureForeignAnnotLayer.
+            t->fgnDeferred.insert(pageIndex);
+            qDebug().noquote() << "[fgnlayer] DEFER - pool dang dem, cho so object page=" << pageIndex;
+            return;
+        }
+        if (!t->renderer->pageObjectCountKnown(pageIndex)) {
             // SAI THU TU khoi dong (do 02/09): so object den muon 2,7 gi (heavycap pre-count)
             // trong khi ensureForeignAnnotLayer can ngay => 2 trang hien tai bi DEFER.
             // Phep dem FPDFPage_CountObjects chi ton 0 ms, NHUNG PageCache::acquire PHAI
@@ -5104,25 +5445,92 @@ void MainWindow::ensureForeignAnnotLayer(DocTab* t, int pageIndex) {
             // LUONG GIAO DIEN khong duoc di cho khoa pdfium — TryPdfiumLock y het
             // AnnotationManager::loadPage: lay duoc thi dem; khong lay duoc thi HOAN va
             // de luong nen lam (luot ve nen xong phat objectCountReady -> goi lai, noi 4324).
-            TryPdfiumLock lk(__FILE__, __LINE__);
-            if (!lk.held()) {
-                // LỖI 2 0902: danh dau trang nay vao fgnDeferred (registry "da hoan, lan
-                // sau PHAI dung") de continuousPageReady ben duoi duoc no. Neu khong ghi,
-                // luot goi nay roi di va KHONG con su kien nao keo no quay lai (do: 7 DEFER,
-                // 0 dung lai).
-                t->fgnDeferred.insert(pageIndex);
-                qDebug().noquote() << "[fgnlayer] DEFER - khoa pdfium ban, cho luong nen dem object page=" << pageIndex;
-                return;
+            // DE 21/12 05h50 (cold_first_zoom, [zsblock] 4758 ms): luong UI KHONG nap trang de dem object nua.
+            // PageCache::acquire tren trang 840k object = ~4,7 s giu s_pdfiumMutex tren luong chinh.
+            // Hoan lai; dem o luong nen (token + addBgWait); xong moi goi lai tren luong chinh (noi objectCountReady).
+            t->fgnDeferred.insert(pageIndex);
+            qDebug().noquote() << "[fgnlayer] DEFER - chua biet so object, dem o luong nen page=" << pageIndex;
+            if (!t->fgnCountInFlight.contains(pageIndex)) {
+                t->fgnCountInFlight.insert(pageIndex);
+                PdfRenderer* rend = t->renderer.get();
+                FPDF_DOCUMENT raw = t->doc->raw();
+                const quint64 serial = t->serial;
+                trdoc::Task task(raw, "fgnCount");
+                // DE 29/12 E12 (c): lời gọi về KHÔNG giữ `this` trần — giữ cờ sống + context qApp.
+                auto alive = m_uiAlive;
+                auto closing = t->closing;
+                auto fut = QtConcurrent::run([this, t, serial, rend, raw, pageIndex, task = std::move(task), alive, closing] {
+                    int n = -1;
+                    // DE 25/12 muc 2: dem object (nen) cho vung dang nhin co hinh truoc.
+                    // DE 29/12 E12 (a): cho vung nhin co hinh CUNG thoat khi tab/app dang dong
+                    // (waitVisibleRegionFirst cu chan 30 s khong xem cờ dong ⇒ bgWait treo ⇒ closeJob pending).
+                    if (!m2Off()) {
+                        QElapsedTimer wv; wv.start();
+                        while (visibleRegionWaiting() && wv.elapsed() < 30000
+                               && !rend->isClosing() && !closing->load(std::memory_order_acquire)
+                               && alive->load(std::memory_order_acquire))
+                            QThread::msleep(20);
+                    }
+                    // DE 29/12 muc 1: dem object giu khoa PDFium 170 ms ⇒ UI cho khoa khi dang sua/chuot/phim.
+                    // Luong nen nhuong toi khi het cua so 2 s (co chan tren de khong treo vo han).
+                    {
+                        QElapsedTimer wq; wq.start();
+                        // DE 29/12 muc A: FPDF_LoadPage khong ngat duoc ⇒ KHONG bat dau nap khi con sua/chuot trong 2 s.
+                        // Tran 60 s chi de khong treo vo han khi nguoi dung thao tac lien tuc.
+                        // DE 29/12 E12 (a): tab/app dang dong (co closing do shutdownTab, alive=false khi ~MainWindow) ⇒ thoat ngay.
+                        while ((editRecentNow() || inputRecentNow()) && wq.elapsed() < 60000
+                               && !rend->isClosing() && !closing->load(std::memory_order_acquire)
+                               && alive->load(std::memory_order_acquire))
+                            QThread::msleep(50);
+                    }
+                    // DE 22/12 (muc 1b): dang huy/thoat ⇒ KHONG mo trang nang (khong lay khoa, khong FPDF_LoadPage).
+                    // DE 29/12 muc 1 (Do lockhold MainWindow:5447 ~175 ms): khong giu khoa suot viec dem.
+                    // Nap trang giu khoa ngan; dem object theo lat ~2000, nha khoa giua cac lat
+                    // (PageBorrow giu trang khong bi duoi; release() an toan khi khong giu khoa).
+                    // DE 30/12 03h40 luat 2 / 29/12 muc A: nguoi dung vua sua thi KHONG mo trang nua
+                    // (FPDF_LoadPage giu khoa, copy/paste phai doi). Bo luot dem, lan sau xep lai.
+                    // DE 30/12 06h20: pool dang bat (countByPool) thi KHONG mo trang o day (PageCache::acquire giu khoa);
+                    // duong nay chi con cho khi pool tat hoac chet.
+                    if (!rend->isClosing() && !closing->load(std::memory_order_acquire)
+                        && alive->load(std::memory_order_acquire) && !editRecentNow()
+                        && !rend->countByPool()) {
+                        FPDF_PAGE pg = nullptr;
+                        {
+                            TimedPdfiumLock lk(__FILE__, __LINE__, pageIndex);
+                            pg = PageCache::acquire(raw, pageIndex);
+                        }
+                        if (pg) {
+                            PageCache::PageBorrow b(raw, pageIndex);   // RAII — cap doi acquire
+                            int nObj = 0;
+                            {
+                                TimedPdfiumLock lk(__FILE__, __LINE__, pageIndex);
+                                nObj = FPDFPage_CountObjects(pg);
+                            }
+                            n = nObj;
+                            if (PdfRenderer::heavyRecursiveEnabled()) {
+                                constexpr int kSlice = 2000;
+                                for (int from = 0; from < nObj; from += kSlice) {
+                                    // Nguoi dung bat dau sua giua chung ⇒ bo dem, tra khoa ngay.
+                                    if (editRecentNow()) { n = -1; break; }
+                                    TimedPdfiumLock lk(__FILE__, __LINE__, pageIndex);
+                                    n += PdfRenderer::heavyObjectCountSlice(pg, from, std::min(from + kSlice, nObj));
+                                }
+                            }
+                        }
+                    }
+                    if (n >= 0) rend->setPageObjectCount(pageIndex, n);
+                    // DE 29/12 E12 (c): cửa sổ đã đóng ⇒ không gọi về UI (không đụng QObject::thread của `this`).
+                    if (!alive->load(std::memory_order_acquire)) return;
+                    QMetaObject::invokeMethod(this, [this, t, serial, pageIndex] {
+                        if (!m_openDocs.contains(t)) return;   // tab da dong: khong dong vao t nua
+                        t->fgnCountInFlight.remove(pageIndex);
+                        if (t->serial != serial) return;
+                        ensureForeignAnnotLayer(t, pageIndex);
+                    }, Qt::QueuedConnection);
+                });
+                t->addBgWait(fut);
             }
-            FPDF_PAGE pg = PageCache::acquire(t->doc->raw(), pageIndex);
-            if (!pg) {
-                // Chi hoan khi THAT SU khong muon duoc trang.
-                qDebug().noquote() << "[fgnlayer] DEFER - khong muon duoc trang page=" << pageIndex;
-                return;
-            }
-            PageCache::PageBorrow _b(t->doc->raw(), pageIndex);   // RAII — cap doi acquire
-            objCount = PdfRenderer::heavyObjectCount(pg);
-            t->renderer->setPageObjectCount(pageIndex, objCount);
+            return;
         }
         if (objCount > 400000) {
             qDebug().noquote() << "[fgnlayer] SKIP - trang nang objects=" << objCount << "page=" << pageIndex;
@@ -5310,6 +5718,10 @@ void MainWindow::stopThumbPool(DocTab* t) {
 
 bool MainWindow::deferForMarkup(DocTab* t, std::function<void()> action) {
     if (t->markupCommits.isEmpty()) return false;
+    // DE 28/12 04h50 (muc 4): Save/Close/Undo... cho hang doi markup (ghi PDFium) trong truoc khi chay.
+    static int deferLogCount = 0;
+    if (deferLogCount++ < 50)
+        qDebug().noquote() << "[defer] cho hang doi markup n=" << t->markupCommits.size();
     QTimer::singleShot(8, this, [this, t, serial = t->serial, action] {
         if (tabAlive(t, serial) && !deferForMarkup(t, action)) action();
     });
@@ -5344,7 +5756,11 @@ void MainWindow::queueMarkupAction(DocTab* t, int page, std::function<bool()> tr
     const bool wasEmpty = t->markupCommits.isEmpty();
     DocTab::MarkupCommit request{};
     request.page = page;
-    request.tryRun = std::move(tryRun);
+    request.enqueuedMs = QDateTime::currentMSecsSinceEpoch();
+    // DE 28/12: lenh sua cho trong hang giu EditPendingScope; go khoi hang (xong/huy) thi tu nha.
+    // Tile ve o thay co nay se nhuong khoa, de lenh markup chay duoc (xem TileRenderPdfium.cpp).
+    auto editHold = std::make_shared<EditPendingScope>();
+    request.tryRun = [editHold, f = std::move(tryRun)]() { return f(); };
     t->markupCommits.append(std::move(request));
     if (wasEmpty) t->markupUrgency = std::make_shared<UrgentPdfiumScope>(true);
     if (t->annotMgr) t->annotMgr->setUserBusy(true);
@@ -5407,10 +5823,22 @@ void MainWindow::processMarkupCommits(DocTab* t, quint64 serial) {
     if (!tabAlive(t, serial) || t->markupCommits.isEmpty()) return;
     const auto request = t->markupCommits.first();
     if (request.tryRun) {
-        if (!request.tryRun()) {
+        // DE 28/12 (YEU_CAU_ghi_nen): do pha tryRun tren luong giao dien; >100 ms in [mkrun].
+        QElapsedTimer runTimer; runTimer.start();
+        const bool ran = request.tryRun();
+        if (runTimer.elapsed() > 100)
+            qDebug().noquote() << "[mkrun] tryRun ms=" << runTimer.elapsed() << "ran=" << ran << "page=" << request.page;
+        if (!ran) {
+            t->markupCommits[0].busyTries++;
+            // DE 28/12 (YEU_CAU_ghi_nen): lenh ghi bi Busy lau ⇒ in nhan nguoi giu khoa (chi chan doan, moi 500 lan).
+            if (t->markupCommits[0].busyTries % 500 == 0)
+                qDebug().noquote() << "[mkbusy] tries=" << t->markupCommits[0].busyTries
+                                   << "holder=" << g_pdfiumHolderTag().load(std::memory_order_acquire) << "page=" << request.page;
             QTimer::singleShot(1, this, [this, t, serial] { processMarkupCommits(t, serial); });
             return;
         }
+        qDebug().noquote() << "[mkwait] queued->done ms=" << (QDateTime::currentMSecsSinceEpoch() - request.enqueuedMs)
+                           << "busyTries=" << request.busyTries << "page=" << request.page;
         t->markupCommits.removeFirst();
         if (t->markupCommits.isEmpty()) {
             t->markupUrgency.reset();
@@ -5429,12 +5857,21 @@ void MainWindow::processMarkupCommits(DocTab* t, quint64 serial) {
     if (!t->annotLayer->tryCommitAnnotation(page, request.tool, request.style,
                                            request.start, request.end, request.points)) {
         t->skipRasterPage = -1;
+        // DE 28/12 04h50 (buoc 2): khoa PDFium ban (tile Start giu 6,5 s) ⇒ markup HIEN NGAY bang overlay
+        // app cho lan dau; ghi PDFium van xep hang va thu lai o luong nen/vong ngan. Lan thu lai khong ve them.
+        if (t->markupCommits[0].busyTries == 0 && t->view) {
+            t->view->addPendingMarkup(request.tool, request.style, request.start, request.end, request.points);
+            t->view->update();
+            qDebug().noquote() << "[markup] overlay hien ngay (PDFium ban) page=" << page;
+        }
+        t->markupCommits[0].busyTries++;
         // Keep every stroke in order; a busy renderer must neither block the GUI nor drop edits.
         QTimer::singleShot(1, this, [this, t, serial] { processMarkupCommits(t, serial); });
         return;
     }
     clearSkipRasterAfterQueued(t);
     qDebug().noquote() << "[perf] markup commit ms=" << timer.elapsed();
+    if (request.busyTries > 0 && t->view) t->view->clearPendingMarkups();   // ghi PDFium xong: overlay tam nhuong ban that
     const QString uid = t->annotLayer->lastCreatedUid();
     if (uid.isEmpty()) {
         qWarning() << "[markup] annotation creation failed page=" << page;
@@ -5447,18 +5884,25 @@ void MainWindow::processMarkupCommits(DocTab* t, quint64 serial) {
         invalidateAnnotPage(t, page);
         refreshAnnotVisuals(t, page);
         if (qEnvironmentVariableIsSet("TORREADER_DUMP")) {
-            TimedPdfiumLock lock(__FILE__, __LINE__);
-            MarkupDebugWriter fw;
-            fw.base.version = 1;
-            fw.base.WriteBlock = MarkupDebugWriter::writeBlock;
-            fw.file.setFileName(QCoreApplication::applicationDirPath() + "/markup_debug.pdf");
-            const bool saveOk = fw.file.open(QIODevice::WriteOnly)
-                && FPDF_SaveAsCopy(t->doc->raw(), &fw.base, FPDF_NO_INCREMENTAL);
-            fw.file.close();
-            FPDF_PAGE fpage = FPDF_LoadPage(t->doc->raw(), page);
-            const int annotCount = fpage ? FPDFPage_GetAnnotCount(fpage) : -1;
-            if (fpage) FPDF_ClosePage(fpage);
-            qDebug().noquote() << "[dump] saved markup_debug.pdf ok=" << saveOk << "annots=" << annotCount;
+            // DE 22/12 (muc 2): chi debug, nhung chay tren luong UI giu s_pdfiumMutex ⇒ day sang luong nen
+            // (cung mau closeHeavyPriv). trdoc::Task giu doc song den khi xong.
+            FPDF_DOCUMENT d = t->doc->raw();
+            const QString outPath = QCoreApplication::applicationDirPath() + "/markup_debug.pdf";
+            trdoc::Task dumpTask(d, "markup/dump");
+            QtConcurrent::run([dumpTask = std::move(dumpTask), d, page, outPath]() mutable {
+                TimedPdfiumLock lock(__FILE__, __LINE__);
+                MarkupDebugWriter fw;
+                fw.base.version = 1;
+                fw.base.WriteBlock = MarkupDebugWriter::writeBlock;
+                fw.file.setFileName(outPath);
+                const bool saveOk = fw.file.open(QIODevice::WriteOnly)
+                    && FPDF_SaveAsCopy(d, &fw.base, FPDF_NO_INCREMENTAL);
+                fw.file.close();
+                FPDF_PAGE fpage = FPDF_LoadPage(d, page);
+                const int annotCount = fpage ? FPDFPage_GetAnnotCount(fpage) : -1;
+                if (fpage) FPDF_ClosePage(fpage);
+                qDebug().noquote() << "[dump] saved markup_debug.pdf ok=" << saveOk << "annots=" << annotCount;
+            });
         }
         t->pagesNeedGenerate.insert(page);
         QElapsedTimer refresh; refresh.start();
@@ -5646,15 +6090,20 @@ static QImage renderAnnotRegion(FPDF_PAGE priv, int n, int pageIndex, double sca
 // thread la chu duyet duy nhat cua heavyPrivPage.
 void MainWindow::closeHeavyPriv(DocTab* t) {
     if (!t || !t->heavyPrivPage) return;
-    TimedPdfiumLock lk(__FILE__, __LINE__);
-    // [closeorder] LƯỢT 7: đi qua sổ khai thác — heavyPrivPage là handle thứ HAI của
-    // cùng (doc,trang) ngoài PageCache, nên phải được tính vào sổ, nếu không thì
-    // "PAGE-OPEN == PAGE-CLOSE" của PageCache không phản ánh hết handle thật.
-    PdfCloseTrace::closePage(t->doc ? t->doc->raw() : nullptr, t->heavyPrivPage,
-                             "MainWindow::closeHeavyPriv");
+    // DE 21/12 05h50 (muc 2): luong UI KHONG cho s_pdfiumMutex. Handle duoc tach khoi tab ngay,
+    // viec FPDF_ClosePage chay o luong nen (giu token trdoc::Task de beginClose van cho no).
+    FPDF_PAGE page = t->heavyPrivPage;
+    FPDF_DOCUMENT d = t->doc ? t->doc->raw() : nullptr;
     t->heavyPrivPage  = nullptr;
     t->heavyPrivIndex = -1;
     t->heavyPrivStale = false;
+    trdoc::Task task(d, "heavyPriv/close");
+    QtConcurrent::run([task = std::move(task), d, page]() mutable {
+        TimedPdfiumLock lk(__FILE__, __LINE__);
+        // [closeorder] LƯỢT 7: đi qua sổ khai thác — heavyPrivPage là handle thứ HAI của
+        // cùng (doc,trang) ngoài PageCache, nên phải được tính vào sổ.
+        PdfCloseTrace::closePage(d, page, "MainWindow::closeHeavyPriv");
+    });
 }
 
 // LÁT C 09/02 — chu thich cho trang nang nen vector, ve theo VUNG NHIN.
@@ -5749,7 +6198,8 @@ void MainWindow::updateHeavyRegion(DocTab* t) {
     // toàn vì `delete t` (closeJob) chạy SAU shutdownTab, mà shutdownTab chờ bgSync
     // HẾT — không còn cảnh "chờ cái mới nhất, task cũ chạm t đã free".
     trdoc::Task task(d, "heavyRegion");
-    t->heavyRegionFuture = QtConcurrent::run([this, t, img, d, pg, zoom, build, cancel,
+    // DE 29/12 E12 (c): việc nền không giữ `this` (thân lambda không dùng cửa sổ).
+    t->heavyRegionFuture = QtConcurrent::run([t, img, d, pg, zoom, build, cancel,
                                               task = std::move(task)]{
         FPDF_PAGE priv = nullptr;
         int n = -1;
@@ -5870,7 +6320,8 @@ void MainWindow::stopOpenBusyAfterPaint(int idx) {
     auto conn = std::make_shared<QMetaObject::Connection>();
     auto finish = [this, done, conn] { if (*done) return; *done = true; QObject::disconnect(*conn); setOpenBusy(false); };
     *conn = connect(glw, &QOpenGLWidget::frameSwapped, this, [this, idx, finish] {
-        if (m_continuousView && m_continuousView->hasPageImage(idx)) finish();
+        // DE 26/12 05h08 (A): TileView bat ⇒ hasPageImage luon false; trang da ve bang o thi coi nhu co hinh.
+        if (m_continuousView && (m_continuousView->hasPageImage(idx) || m_continuousView->pageShownByTiles(idx))) finish();
     });
     glw->update();
     QTimer::singleShot(800, this, finish);
@@ -5965,8 +6416,19 @@ struct AnnotVisualsRes {
 };
 }
 
+// DE 26/12 10h34: bo cac uid dang cho xoa (Ctrl+Z AddShape) khoi danh sach ve.
+static QList<AnnotVisual> dropPendingRemoves(const DocTab* t, int page, const QList<AnnotVisual>& in) {
+    if (!t) return in;
+    const auto it = t->pendingRemoveUids.constFind(page);
+    if (it == t->pendingRemoveUids.constEnd() || it.value().isEmpty()) return in;
+    QList<AnnotVisual> out;
+    out.reserve(in.size());
+    for (const AnnotVisual& av : in) if (!it.value().contains(av.uid)) out.append(av);
+    return out;
+}
+
 void MainWindow::applyAnnotVisuals(DocTab* t, int page,
-                                   const QList<AnnotVisual>& visuals,
+                                   const QList<AnnotVisual>& visualsIn,
                                    bool overlayCapable, bool hasForeign) {
     struct _SlotMs {
         QElapsedTimer t; const char* name; int pg;
@@ -5975,6 +6437,7 @@ void MainWindow::applyAnnotVisuals(DocTab* t, int page,
     };
     _SlotMs _sm("applyAnnotVisuals", page);
     if (!t) return;
+    const QList<AnnotVisual> visuals = dropPendingRemoves(t, page, visualsIn);
     // 🔴 CHOT TAB (SPEC_CONT_MARKUP_TAB_SAFE muc 2): callback bat dong bo cua tab khong
     // hien hanh KHONG duoc dong vao view dung chung. `m_continuousView` la MOT instance
     // cho MỌI tab — onclickback cua tab 1 ve muon ghi trang cua tailieu 1 vao view dang
@@ -6017,6 +6480,8 @@ void MainWindow::applyAnnotVisuals(DocTab* t, int page,
             if (!av.paintByOverlay) { overlayVeHetTrang = false; break; }
         t->renderer->setPageAnnotRender(page, hasForeign || !overlayVeHetTrang);
         t->renderer->setPageAnnotOverlay(page, ownByOverlay);
+        // DE 26/12 13h32 (3): cung co cho duong o (TileView) de khong giau markup khi overlay tat.
+        if (m_continuousView && t == currentTab()) m_continuousView->setPageOverlayDrawn(page, true);   // CEO: luon giau loai lop phu ve duoc; truoc day trang 0 markup => co tat/bat, o phai ve lai
         // 🔴 GO BO 2026-09-01 (owner bac bo, dung): ban truoc ep CA TRANG ve raster khi co chu
         // thich ngoai ⇒ vut mat ban ve vector ⇒ "Continuous mo cam". Single van net VA van hien
         // comment, chung to KHONG can hy sinh nen vector. Comment chi la LOP MONG DE LEN.
@@ -6104,6 +6569,7 @@ bool MainWindow::mergeAnnotVisuals(DocTab* t, int page, QList<AnnotVisual>* out)
         else if (i >= 0) list[i] = d.av;
         else list.append(d.av);
     }
+    list = dropPendingRemoves(t, page, list);   // markup dang cho xoa that: khong de no hien lai
     t->visualsCache.insert(page, list);
     if (complete) t->visualsRev[page] = t->annotMgr->pageRevision(page);
     // co veHet/overlayCapable tinh lai TREN DANH SACH (dung dinh nghia cu o 2189/2308);
@@ -6137,9 +6603,10 @@ void MainWindow::refreshAnnotVisuals(DocTab* t, int page) {
             return;
         }
         // Draw accepted edits now; only a full scan may certify the page cache as complete.
-        if (t->view && t->currentPage == page) t->view->setAnnotVisuals(merged);
+        const QList<AnnotVisual> shown = dropPendingRemoves(t, page, merged);
+        if (t->view && t->currentPage == page) t->view->setAnnotVisuals(shown);
         if (m_fastMode && m_continuousView && t == currentTab())
-            m_continuousView->setAnnotVisualsForPage(page, merged);
+            m_continuousView->setAnnotVisualsForPage(page, shown);
     }
     const quint32 rev = t->annotMgr->pageRevision(page);
     if (t->visualsCache.contains(page) && t->visualsRev.value(page, 0xFFFFFFFFu) == rev) {
@@ -6175,7 +6642,9 @@ void MainWindow::refreshAnnotVisuals(DocTab* t, int page) {
     // khung hinh trong 4 s). Anh cua trang nang do tien trinh con ve; chu thich quet khi trang thanh trang hien tai.
     // DE 09h00+: TRONG LUC ZOOM khong nap chu thich cua trang nang ngay ca khi la trang dang xem (prefetch
     // FPDF_LoadPage ~3,4 s giu khoa PDFium o tien trinh chinh); xong zoom thi quet lai khi refresh.
-    if (heavyWorkerOn && t->renderer && t->renderer->pageIsHeavy(page)
+    // DE 25/12 (B1.1): trang CHUA DEM object (chua biet so net) coi la NANG toi khi dem xong.
+    if (heavyWorkerOn && t->renderer
+        && (t->renderer->pageIsHeavy(page) || !t->renderer->pageObjectCountKnown(page))
         && (page != t->currentPage || contZoomPendingNow())) {
         qDebug().noquote() << "[zoomms] visuals SKIP heavy page=" << page << "zoom=" << contZoomPendingNow();
         return;
@@ -6184,7 +6653,8 @@ void MainWindow::refreshAnnotVisuals(DocTab* t, int page) {
     const bool isMonster = t->renderer && t->renderer->pageObjectCount(page) >= 100000;
     const bool pageIsCurrentAndVecReady = (page == t->currentPage && t->vecLayers.contains(page));
     const bool rasterCached = t->renderer && !t->renderer->bestCachedForPage(page).isNull();
-    const bool continuousImage = m_fastMode && m_continuousView && m_continuousView->hasPageImage(page);
+    const bool continuousImage = m_fastMode && m_continuousView
+        && (m_continuousView->hasPageImage(page) || m_continuousView->pageShownByTiles(page));
 
     // Regular pages (< 100k): rebuild ngay khi displayed (vector/raster/Continuous)
     // Monster pages (≥100k): chỉ defer để tránh khoá lâu khi đang render
@@ -6222,6 +6692,13 @@ void MainWindow::refreshAnnotVisuals(DocTab* t, int page) {
             else
                 t->visualsHeavyDue.remove(page);
         });
+        return;
+    }
+    // DE 29/12 muc 2 (4): dang sua ma trang nay ngoai khung nhin va chua co trong PageCache
+    // thi KHONG nap (FPDF_LoadPage trang nang ~8 s, khong ngat duoc). Hoan toi khi thoat sua.
+    if (backgroundLoadBlocked(page)
+        && !PageCache::tryAcquire(t->doc->raw(), page)) {
+        qDebug().noquote() << "[perf] visuals HOAN edit-busy page=" << page;
         return;
     }
     // Trang dang co rescan chay roi thi khong bam them lan nua.
@@ -6291,8 +6768,9 @@ void MainWindow::refreshAnnotVisuals(DocTab* t, int page) {
         const qint64 rescanMs = _rescanTimer.elapsed();
         qDebug().noquote() << "[perf] visuals RESCAN page=" << page << "ms=" << rescanMs;
         // Ket qua nao cung ghi vao dem (du trang da doi).
-        t->visualsCache.insert(page, r.visuals);
+        t->visualsCache.insert(page, dropPendingRemoves(t, page, r.visuals));
         t->visualsRev[page] = rev;
+        tlMark("visuals-rescan-applied", QStringLiteral("page=%1").arg(page));
         // 🔴 GO BO 2026-09-01: ban truoc ha `overlayCapablePage` xuong false khi co visual
         // paintByOverlay=false. Y dinh la de lop bu duoc dung, NHUNG co nay con duoc dung o
         // cho khac (dong ~2132) nen ha no xuong lam SINGLE MAT MARKUP. Owner bao ngay.
@@ -6426,6 +6904,13 @@ void MainWindow::pushUndo(DocTab* t, const MarkupUndoEntry& e) {
 
 // TR-AA1: hoàn tác MỘT mục (tách từ doUndo cũ) — doUndo mới bọc lại để hỗ trợ
 // TurnBoundary (một lượt của Bon Agent = MỘT nhóm undo).
+// DE 26/12: markup lop phu (ve duoc tren overlay) khi undo/redo KHONG duoc bo anh nen cua trang.
+// Cung tap voi nhanh commit (byOverlay): Rectangle/Ellipse/Line/Arrow/Cloud/Freehand.
+static bool undoIsOverlayKindSubtype(int sub) {
+    return sub == FPDF_ANNOT_INK || sub == FPDF_ANNOT_SQUARE || sub == FPDF_ANNOT_CIRCLE
+        || sub == FPDF_ANNOT_LINE || sub == FPDF_ANNOT_POLYGON;
+}
+
 bool MainWindow::undoOneEntry() {
     auto* t = currentTab();
     qDebug().noquote() << "[undo] undoOneEntry goi: undoStack=" << (t ? t->undoStack.size() : -1)
@@ -6438,10 +6923,12 @@ bool MainWindow::undoOneEntry() {
     if (t->undoStack.isEmpty()) { qDebug().noquote() << "[undo] undoOneEntry BO QUA: undoStack rong"; return false; }
     MarkupUndoEntry e = t->undoStack.takeLast();
     qDebug().noquote() << "[undo] apply kind=" << static_cast<int>(e.kind)
-                       << "page=" << e.page << "uid=" << e.uid;
+                       << "page=" << e.page << "uid=" << e.uid
+                       << "ms=" << QDateTime::currentMSecsSinceEpoch();   // DE 26/12: do khoang Z -> apply -> repaint
     bool touchedPO = false;
     bool foreignMove = false;
     bool asyncReorder = false;   // TR-TH1: stacks are owned by the completion callback
+    bool queuedWrite = false;    // DE 26/12 10h34: ghi PDFium di qua markupCommits; refresh nam trong tryRun
     bool opOk = true;   // 🔴 P0 (0921): chỉ đẩy sang redoStack khi thao tác THẬT SỰ xong
     switch (e.kind) {
     // TR-TH1: undo a page drag by restoring the FULL stable order that was in
@@ -6462,30 +6949,105 @@ bool MainWindow::undoOneEntry() {
         break;
     }
     case MarkupUndoEntry::AddShape: {
-        int ai = t->annotMgr->findAnnotIndexByAnyUid(e.page, e.uid);
-        if (ai >= 0) t->annotMgr->removeAnnot(e.page, ai);
+        // DE 26/12 10h34 (VIEC 1): HIEN NGAY, GHI SAU. Go uid khoi visuals lop overlay ngay
+        // (khong lay khoa PDFium); viec xoa that vao PDFium di theo markupCommits.tryRun.
+        t->pendingRemoveUids[e.page].insert(e.uid);
+        queuedWrite = true;
+        // CEO 26/12 14h05: hai view VE tu kho visualsCache (khong tu danh sach truyen vao) => phai go khoi KHO,
+        // neu khong net con tren man hinh toi khi PDFium xoa xong (~2 s tren Site Plan).
+        t->visualsCache[e.page] = dropPendingRemoves(t, e.page, t->visualsCache.value(e.page));
+        applyAnnotVisuals(t, e.page, t->visualsCache.value(e.page),
+                          t->overlayCapablePage.value(e.page, false),
+                          t->visualsHasForeign.value(e.page, false));
+        if (t->view) t->view->update();
+        const bool undoOv = undoIsOverlayKindSubtype(e.snap.subtype);
+        queueMarkupAction(t, e.page, [this, t, s = t->serial, page = e.page, uid = e.uid, undoOv]() -> bool {
+            if (!tabAlive(t, s)) return true;
+            {
+                // Chi thu khoa KHONG cho: khoa dang bi giu thi tra false de xep hang lai, GUI khong bi chan.
+                TryPdfiumLock probe(__FILE__, __LINE__, page);
+                if (!probe.held()) return false;
+            }
+            if (!t->annotMgr) return true;
+            const int ai = t->annotMgr->findAnnotIndexByAnyUid(page, uid);
+            if (ai >= 0) {
+                // removeAnnot phat pageContentChanged (queued); xoa co chan sau khi su kien do da xu ly.
+                if (undoOv) t->skipRasterPage = page;
+                t->annotMgr->removeAnnot(page, ai);
+                if (undoOv) clearSkipRasterAfterQueued(t);
+            }
+            auto it = t->pendingRemoveUids.find(page);
+            if (it != t->pendingRemoveUids.end()) {
+                it->remove(uid);
+                if (it->isEmpty()) t->pendingRemoveUids.erase(it);
+            }
+            applyMarkupRefresh(t, page, true);
+            return true;
+        });
         break;
     }
     case MarkupUndoEntry::DeleteShape: {
-        bool snapOk = t->annotMgr->addSnapshot(e.page, e.snap);
-        // 🔴 P2 (0921): addSnapshot co the that bai (subtype PDFium khong tao lai duoc…).
-        // Neu van setAnnotUid(nc-1) thi uid gan len annot CUOI TRANG — co the la annot
-        // NGOAI ⇒ annot doi tac bong thanh "cua ta" va qua mat chot P0. Giong nhanh Note.
-        if (snapOk) {
-            int nc = t->annotMgr->annotCount(e.page);
-            if (nc > 0) t->annotMgr->setAnnotUid(e.page, nc - 1, e.uid);
-        } else {
-            qWarning().noquote() << "[undo] addSnapshot that bai — KHONG gan uid page=" << e.page;
-        }
+        // DE 26/12 14h08: hoan tac xoa hinh di qua markupCommits (FIFO) nhu AddShape. Neu goi
+        // addSnapshot dong bo o day thi hinh co the duoc them TRUOC khi lenh xoa (redo) dang cho
+        // trong hang doi chay, va lenh do se xoa nham chinh hinh vua khoi phuc.
+        const quint64 s = t->serial;
+        const MarkupUndoEntry saved = e;
+        const bool undoOv = undoIsOverlayKindSubtype(e.snap.subtype);
+        queueMarkupAction(t, e.page, [this, t, s, saved, undoOv]() -> bool {
+            if (!tabAlive(t, s)) return true;
+            {
+                TryPdfiumLock probe(__FILE__, __LINE__, saved.page);
+                if (!probe.held()) return false;
+            }
+            if (!t->annotMgr) return true;
+            if (undoOv) t->skipRasterPage = saved.page;
+            bool snapOk = t->annotMgr->addSnapshot(saved.page, saved.snap);
+            // 🔴 P2 (0921): addSnapshot co the that bai (subtype PDFium khong tao lai duoc…).
+            // Neu van setAnnotUid(nc-1) thi uid gan len annot CUOI TRANG — co the la annot
+            // NGOAI ⇒ annot doi tac bong thanh "cua ta" va qua mat chot P0. Giong nhanh Note.
+            if (snapOk) {
+                int nc = t->annotMgr->annotCount(saved.page);
+                if (nc > 0) t->annotMgr->setAnnotUid(saved.page, nc - 1, saved.uid);
+            } else {
+                qWarning().noquote() << "[undo] addSnapshot that bai — KHONG gan uid page=" << saved.page;
+            }
+            if (undoOv) clearSkipRasterAfterQueued(t);
+            applyMarkupRefresh(t, saved.page, true);
+            return true;
+        });
+        queuedWrite = true;
         break;
     }
     case MarkupUndoEntry::MoveAnnot: {
-        int ai = t->annotMgr->findAnnotIndexByAnyUid(e.page, e.uid);
-        if (ai >= 0) {
-            t->annotMgr->moveAnnot(e.page, ai, -e.dxU, -e.dyU);
-            if (!t->annotMgr->isOwnAnnot(e.page, ai)) foreignMove = true;
+        // DE 26/12 10h34 (muc 3): Move di qua markupCommits.tryRun (khong giu khoa o GUI).
+        // Hinh dich NGAY theo cache (undo = -delta), ghi PDFium sau trong tryRun.
+        if (t->doc && t->annotMgr) {
+            const int rot = t->doc->pageRotationCached(e.page);
+            QList<AnnotVisual> list = t->visualsCache.value(e.page);
+            if (rot >= 0 && shiftCachedVisualsForMove(list, e.uid, -e.dxU, -e.dyU, rot)) {
+                t->visualsCache[e.page] = list;
+                applyAnnotVisuals(t, e.page, list,
+                                  t->overlayCapablePage.value(e.page, false),
+                                  t->visualsHasForeign.value(e.page, false));
+                if (t->view) t->view->update();
+            }
         }
-        touchedPO = true;
+        const quint64 s = t->serial;
+        const MarkupUndoEntry saved = e;
+        queueMarkupAction(t, e.page, [this, t, s, saved]() -> bool {
+            if (!tabAlive(t, s)) return true;
+            { TryPdfiumLock probe(__FILE__, __LINE__, saved.page); if (!probe.held()) return false; }
+            int ai = t->annotMgr->findAnnotIndexByAnyUid(saved.page, saved.uid);
+            bool fm = false;
+            if (ai >= 0) {
+                t->annotMgr->moveAnnot(saved.page, ai, -saved.dxU, -saved.dyU);
+                fm = !t->annotMgr->isOwnAnnot(saved.page, ai);
+            }
+            applyMarkupRefresh(t, saved.page, true);
+            if (fm && t->renderer) { t->renderer->invalidatePage(saved.page); if (!m_fastMode) t->renderer->requestPage(saved.page, t->zoom); }
+            return true;
+        });
+        queuedWrite = true;
         break;
     }
     case MarkupUndoEntry::RetextAnnot: {
@@ -6495,11 +7057,32 @@ bool MainWindow::undoOneEntry() {
         break;
     }
     case MarkupUndoEntry::RestyleAnnot: {
-        int ai = t->annotMgr->findAnnotIndexByAnyUid(e.page, e.uid);
-        if (ai < 0) break;
-        if (e.isFreeText) t->annotMgr->rebuildTextNote(e.page, ai, e.oldColor, e.oldFontSize);
-        else              t->annotMgr->setAnnotStyle(e.page, ai, e.oldColor, e.oldWidth, e.oldFill, e.oldFillAlpha);
-        touchedPO = e.isFreeText;
+        // DE 26/12 10h34 (muc 3): Restyle di qua markupCommits.tryRun.
+        // Hien NGAY (undo = gia tri cu), ca FreeText (mau + co chu).
+        if (t->doc && t->annotMgr) {
+            QList<AnnotVisual> list = t->visualsCache.value(e.page);
+            if (applyStyleToCachedVisuals(list, e.uid, e.oldColor, e.oldWidth, e.oldFill, e.oldFillAlpha, e.isFreeText, e.oldFontSize)) {
+                t->visualsCache[e.page] = list;
+                applyAnnotVisuals(t, e.page, list,
+                                  t->overlayCapablePage.value(e.page, false),
+                                  t->visualsHasForeign.value(e.page, false));
+                if (t->view) t->view->update();
+            }
+        }
+        const quint64 s = t->serial;
+        const MarkupUndoEntry saved = e;
+        queueMarkupAction(t, e.page, [this, t, s, saved]() -> bool {
+            if (!tabAlive(t, s)) return true;
+            { TryPdfiumLock probe(__FILE__, __LINE__, saved.page); if (!probe.held()) return false; }
+            int ai = t->annotMgr->findAnnotIndexByAnyUid(saved.page, saved.uid);
+            if (ai >= 0) {
+                if (saved.isFreeText) t->annotMgr->rebuildTextNote(saved.page, ai, saved.oldColor, saved.oldFontSize);
+                else                  t->annotMgr->setAnnotStyle(saved.page, ai, saved.oldColor, saved.oldWidth, saved.oldFill, saved.oldFillAlpha);
+            }
+            applyMarkupRefresh(t, saved.page, saved.isFreeText);
+            return true;
+        });
+        queuedWrite = true;
         break;
     }
     case MarkupUndoEntry::AddNote: {
@@ -6552,6 +7135,15 @@ bool MainWindow::undoOneEntry() {
     // has (or will have) moved `e` between undoStack/redoStack. Do NOT run the
     // generic markup refresh or the synchronous stack bookkeeping below.
     if (asyncReorder) { updateUndoActions(); return true; }
+    if (queuedWrite && opOk) {
+        // DE 26/12 10h34: AddShape da hien tren overlay; ghi PDFium + refresh nam trong tryRun.
+        t->redoStack.append(e);
+        m_selPage = -1; m_selIdx = -1;
+        if (t->view) t->view->clearSelectedAnnot();
+        if (m_continuousView) m_continuousView->clearSelectedAnnot();
+        updateUndoActions();
+        return true;
+    }
     if (!opOk) {
         t->undoStack.append(e);
         updateUndoActions();
@@ -6587,10 +7179,16 @@ void MainWindow::doUndo() {
         const bool contentIsNext=tr::edit::decideUndoTimeline(true,true,contentSeq,markupSeq)==tr::edit::UndoRoute::Content;
         if(tr::edit::contentBusyBlocks(edit->isChecked(),undo && undo->isEnabled(),contentIsNext,contentSeq>0)) return;
     }
+    // DE 28/12 04h50 (muc 2): Ctrl+Z go overlay markup NGAY, khong doi hang doi PDFium.
+    if (t && t->view && t->view->pendingMarkupCount() > 0) {
+        t->view->clearPendingMarkups();
+        qDebug().noquote() << "[undo] overlay go ngay";
+    }
     if (t && deferForMarkup(t, [this, t] { if (currentTab() == t) doUndo(); })) return;
     qDebug().noquote() << "[undo] doUndo goi: hasTab=" << (t != nullptr)
                        << "undoStack=" << (t ? t->undoStack.size() : -1)
-                       << "redoStack=" << (t ? t->redoStack.size() : -1);
+                       << "redoStack=" << (t ? t->redoStack.size() : -1)
+                       << "ms=" << QDateTime::currentMSecsSinceEpoch();
     if (!t || t->pageReorderBusy || !t->annotMgr) return;
     int n = 1;
     if (!t->undoStack.isEmpty()
@@ -6680,6 +7278,7 @@ bool MainWindow::redoOneEntry() {
     bool touchedPO = false;
     bool foreignMove = false;
     bool asyncReorder = false;   // TR-TH1: stacks are owned by the completion callback
+    bool queuedWrite = false;    // DE 26/12 10h34: ghi PDFium di qua markupCommits; refresh nam trong tryRun
     bool opOk = true;   // 🔴 P0 (0921): chỉ đẩy sang undoStack khi thao tác THẬT SỰ xong
     switch (e.kind) {
     // TR-TH1: redo re-applies the order that was in effect AFTER the drag.
@@ -6697,32 +7296,148 @@ bool MainWindow::redoOneEntry() {
         break;
     }
     case MarkupUndoEntry::DeleteShape: {
-        int ai = t->annotMgr->findAnnotIndexByAnyUid(e.page, e.uid);
-        if (ai >= 0) t->annotMgr->removeAnnot(e.page, ai);
+        // DE 26/12 14h08: giong chieu AddShape: go hinh NGAY khoi kho ve (khong doi PDFium),
+        // ghi xoa that trong tryRun cua markupCommits; FIFO giu thu tu voi cac lenh khac.
+        const quint64 s = t->serial;
+        t->pendingRemoveUids[e.page].insert(e.uid);
+        t->visualsCache[e.page] = dropPendingRemoves(t, e.page, t->visualsCache.value(e.page));
+        applyAnnotVisuals(t, e.page, t->visualsCache.value(e.page),
+                          t->overlayCapablePage.value(e.page, false),
+                          t->visualsHasForeign.value(e.page, false));
+        if (t->view) t->view->update();
+        const bool redoOv = undoIsOverlayKindSubtype(e.snap.subtype);
+        queueMarkupAction(t, e.page, [this, t, s, page = e.page, uid = e.uid, redoOv]() -> bool {
+            if (!tabAlive(t, s)) return true;
+            {
+                TryPdfiumLock probe(__FILE__, __LINE__, page);
+                if (!probe.held()) return false;
+            }
+            if (!t->annotMgr) return true;
+            const int ai = t->annotMgr->findAnnotIndexByAnyUid(page, uid);
+            if (ai >= 0) {
+                if (redoOv) t->skipRasterPage = page;
+                t->annotMgr->removeAnnot(page, ai);
+                if (redoOv) clearSkipRasterAfterQueued(t);
+            }
+            auto it = t->pendingRemoveUids.find(page);
+            if (it != t->pendingRemoveUids.end()) {
+                it->remove(uid);
+                if (it->isEmpty()) t->pendingRemoveUids.erase(it);
+            }
+            applyMarkupRefresh(t, page, true);
+            return true;
+        });
+        queuedWrite = true;
         break;
     }
     case MarkupUndoEntry::AddShape: {
-        bool snapOk = t->annotMgr->addSnapshot(e.page, e.snap);
-        // 🔴 P2 (0921): addSnapshot co the that bai (subtype PDFium khong tao lai duoc…).
-        // Neu van setAnnotUid(nc-1) thi uid gan len annot CUOI TRANG — co the la annot
-        // NGOAI ⇒ annot doi tac bong thanh "cua ta" va qua mat chot P0. Giong nhanh Note.
-        if (snapOk) {
-            int nc = t->annotMgr->annotCount(e.page);
-            if (nc > 0) t->annotMgr->setAnnotUid(e.page, nc - 1, e.uid);
-        } else {
-            qWarning().noquote() << "[undo] addSnapshot that bai — KHONG gan uid page=" << e.page;
+        // DE 26/12 10h34 (muc 3): redo AddShape di cung duong markupCommits.tryRun.
+        // Khong giu khoa PDFium o luong GUI; FIFO giu thu tu Ctrl+Z / Ctrl+Y.
+        // Hinh hien NGAY tu snapshot (cache trang, khong giu khoa); ghi PDFium sau trong tryRun.
+        const quint64 s = t->serial;
+        const MarkupUndoEntry saved = e;
+        if (t->doc) {
+            const QSizeF ps = t->doc->pageSize(e.page);
+            const int rot = t->doc->pageRotationCached(e.page);
+            const QPointF bo = t->doc->pageBoxOriginCached(e.page);
+            if (ps.width() > 0 && ps.height() > 0 && rot >= 0) {
+                const AnnotSnapshot& sn = e.snap;
+                AnnotVisual av;
+                av.page = e.page; av.uid = e.uid; av.subtype = sn.subtype;
+                av.rect = pdfSnapRectToDisp(sn.rl, sn.rt, sn.rr, sn.rb, ps.width(), ps.height(), rot, bo.x(), bo.y());
+                if (sn.hasColor) av.stroke = QColor(int(sn.r), int(sn.g), int(sn.b));
+                av.hasColor = sn.hasColor;
+                av.hasFill = sn.hasFill;
+                if (sn.hasFill) av.fill = QColor(int(sn.fr), int(sn.fg), int(sn.fb), int(sn.fa));
+                av.border = sn.border;
+                av.text = sn.contents;
+                av.hasAP = false;
+                // Ink/Quad: snapshot luu toa do PDF goc; doi tung diem sang hien thi (cung cong thuc buildVisual).
+                for (const auto& stroke : sn.ink) {
+                    QVector<QPointF> d;
+                    d.reserve(stroke.size());
+                    for (const QPointF& p : stroke)
+                        d.append(pdfToDisp(p.x(), p.y(), ps.width(), ps.height(), rot, bo.x(), bo.y()));
+                    av.ink.append(d);
+                }
+                for (int q = 0; q + 3 < sn.quadPoints.size(); q += 4) {
+                    QPointF pts[4];
+                    for (int k = 0; k < 4; ++k)
+                        pts[k] = pdfToDisp(sn.quadPoints[q + k].x(), sn.quadPoints[q + k].y(),
+                                           ps.width(), ps.height(), rot, bo.x(), bo.y());
+                    double l = pts[0].x(), r = pts[0].x(), tp = pts[0].y(), b = pts[0].y();
+                    for (int k = 1; k < 4; ++k) {
+                        l = qMin(l, pts[k].x()); r = qMax(r, pts[k].x());
+                        tp = qMin(tp, pts[k].y()); b = qMax(b, pts[k].y());
+                    }
+                    av.quads.append(QRectF(l, tp, r - l, b - tp));
+                }
+                {
+                    QList<AnnotVisual> list = t->visualsCache.value(e.page);
+                    list.append(av);
+                    t->visualsCache[e.page] = list;
+                    applyAnnotVisuals(t, e.page, list,
+                                      t->overlayCapablePage.value(e.page, false),
+                                      t->visualsHasForeign.value(e.page, false));
+                    if (t->view) t->view->update();
+                }
+            }
         }
+        const bool redoOv = undoIsOverlayKindSubtype(saved.snap.subtype);
+        queueMarkupAction(t, e.page, [this, t, s, saved, redoOv]() -> bool {
+            if (!tabAlive(t, s)) return true;
+            {
+                TryPdfiumLock probe(__FILE__, __LINE__, saved.page);
+                if (!probe.held()) return false;
+            }
+            if (redoOv) t->skipRasterPage = saved.page;   // addSnapshot/setAnnotUid phat pageContentChanged (queued)
+            bool snapOk = t->annotMgr->addSnapshot(saved.page, saved.snap);
+            if (snapOk) {
+                int nc = t->annotMgr->annotCount(saved.page);
+                if (nc > 0) t->annotMgr->setAnnotUid(saved.page, nc - 1, saved.uid);
+            } else {
+                qWarning().noquote() << "[undo] addSnapshot that bai — KHONG gan uid page=" << saved.page;
+            }
+            if (redoOv) clearSkipRasterAfterQueued(t);
+            applyMarkupRefresh(t, saved.page, true);
+            return true;
+        });
+        queuedWrite = true;
         break;
     }
     case MarkupUndoEntry::MoveAnnot: {
-        int ai = t->annotMgr->findAnnotIndexByAnyUid(e.page, e.uid);
-        if (ai >= 0) {
-            t->annotMgr->moveAnnot(e.page, ai, e.dxU, e.dyU);
-            if (!t->annotMgr->isOwnAnnot(e.page, ai)) foreignMove = true;
+        // DE 26/12 10h34 (muc 3): redo Move di qua markupCommits.tryRun.
+        // Hinh dich NGAY theo cache (redo = +delta), ghi PDFium sau trong tryRun.
+        if (t->doc && t->annotMgr) {
+            const int rot = t->doc->pageRotationCached(e.page);
+            QList<AnnotVisual> list = t->visualsCache.value(e.page);
+            if (rot >= 0 && shiftCachedVisualsForMove(list, e.uid, e.dxU, e.dyU, rot)) {
+                t->visualsCache[e.page] = list;
+                applyAnnotVisuals(t, e.page, list,
+                                  t->overlayCapablePage.value(e.page, false),
+                                  t->visualsHasForeign.value(e.page, false));
+                if (t->view) t->view->update();
+            }
         }
-        touchedPO = true;
+        const quint64 s = t->serial;
+        const MarkupUndoEntry saved = e;
+        queueMarkupAction(t, e.page, [this, t, s, saved]() -> bool {
+            if (!tabAlive(t, s)) return true;
+            { TryPdfiumLock probe(__FILE__, __LINE__, saved.page); if (!probe.held()) return false; }
+            int ai = t->annotMgr->findAnnotIndexByAnyUid(saved.page, saved.uid);
+            bool fm = false;
+            if (ai >= 0) {
+                t->annotMgr->moveAnnot(saved.page, ai, saved.dxU, saved.dyU);
+                fm = !t->annotMgr->isOwnAnnot(saved.page, ai);
+            }
+            applyMarkupRefresh(t, saved.page, true);
+            if (fm && t->renderer) { t->renderer->invalidatePage(saved.page); if (!m_fastMode) t->renderer->requestPage(saved.page, t->zoom); }
+            return true;
+        });
+        queuedWrite = true;
         break;
     }
+
     case MarkupUndoEntry::RetextAnnot: {
         int ai = t->annotMgr->findAnnotIndexByAnyUid(e.page, e.uid);
         if (ai >= 0) t->annotMgr->retextNote(e.page, ai, e.newText);
@@ -6730,11 +7445,32 @@ bool MainWindow::redoOneEntry() {
         break;
     }
     case MarkupUndoEntry::RestyleAnnot: {
-        int ai = t->annotMgr->findAnnotIndexByAnyUid(e.page, e.uid);
-        if (ai < 0) break;
-        if (e.isFreeText) t->annotMgr->rebuildTextNote(e.page, ai, e.newColor, e.newFontSize);
-        else              t->annotMgr->setAnnotStyle(e.page, ai, e.newColor, e.newWidth, e.newFill, e.newFillAlpha);
-        touchedPO = e.isFreeText;
+        // DE 26/12 10h34 (muc 3): redo Restyle di qua markupCommits.tryRun.
+        // Hien NGAY (redo = gia tri moi), ca FreeText (mau + co chu).
+        if (t->doc && t->annotMgr) {
+            QList<AnnotVisual> list = t->visualsCache.value(e.page);
+            if (applyStyleToCachedVisuals(list, e.uid, e.newColor, e.newWidth, e.newFill, e.newFillAlpha, e.isFreeText, e.newFontSize)) {
+                t->visualsCache[e.page] = list;
+                applyAnnotVisuals(t, e.page, list,
+                                  t->overlayCapablePage.value(e.page, false),
+                                  t->visualsHasForeign.value(e.page, false));
+                if (t->view) t->view->update();
+            }
+        }
+        const quint64 s = t->serial;
+        const MarkupUndoEntry saved = e;
+        queueMarkupAction(t, e.page, [this, t, s, saved]() -> bool {
+            if (!tabAlive(t, s)) return true;
+            { TryPdfiumLock probe(__FILE__, __LINE__, saved.page); if (!probe.held()) return false; }
+            int ai = t->annotMgr->findAnnotIndexByAnyUid(saved.page, saved.uid);
+            if (ai >= 0) {
+                if (saved.isFreeText) t->annotMgr->rebuildTextNote(saved.page, ai, saved.newColor, saved.newFontSize);
+                else                  t->annotMgr->setAnnotStyle(saved.page, ai, saved.newColor, saved.newWidth, saved.newFill, saved.newFillAlpha);
+            }
+            applyMarkupRefresh(t, saved.page, saved.isFreeText);
+            return true;
+        });
+        queuedWrite = true;
         break;
     }
     case MarkupUndoEntry::AddNote: {
@@ -6791,6 +7527,15 @@ bool MainWindow::redoOneEntry() {
     }
     // TR-TH1: PageReorder is asynchronous — see doUndo.
     if (asyncReorder) { updateUndoActions(); return true; }
+    if (queuedWrite && opOk) {
+        // DE 26/12 10h34: AddShape redo — ghi PDFium + refresh nam trong tryRun.
+        t->undoStack.append(e);
+        m_selPage = -1; m_selIdx = -1;
+        if (t->view) t->view->clearSelectedAnnot();
+        if (m_continuousView) m_continuousView->clearSelectedAnnot();
+        updateUndoActions();
+        return true;
+    }
     if (!opOk) {
         // Thao tác chưa thành công: giữ nguyên mục để làm lại, TUYỆT ĐỐI không đẩy sang
         // undoStack (nếu đẩy, Ctrl+Z sẽ "hoàn tác" một việc chưa từng xảy ra ⇒ nhân bản).
@@ -7498,7 +8243,17 @@ void MainWindow::onAnnotMove(DocTab* t, int page, double dx, double dy) {
     double dxU = dx, dyU = dy;
     {
         _stepT.restart();
-        TimedPdfiumLock lock(__FILE__, __LINE__);
+        // DE 21/12 muc 2: luong UI KHONG cho s_pdfiumMutex (TimedPdfiumLock chan toi 469+ ms tren trang nang).
+        // Khong giu duoc ngay ⇒ hen lai 10 ms roi goi lai chinh ham nay. Delta dich chuyen la phep cong
+        // (giao hoan), nen tre vai ms khong doi ket qua; doi chon annot thi kiem tra lai o dau ham.
+        TryPdfiumLock lock(__FILE__, __LINE__, page);
+        if (!lock.held()) {
+            qDebug().noquote() << "[markup] move hen lai: s_pdfiumMutex dang ban page=" << page;
+            QTimer::singleShot(10, this, [this, t, serial = t->serial, page, dx, dy] {
+                if (tabAlive(t, serial)) onAnnotMove(t, page, dx, dy);
+            });
+            return;
+        }
         qDebug().noquote() << "[perf] MOVE step pdfiumMutex lock ms=" << _stepT.elapsed();
         _stepT.restart();
         FPDF_PAGE mp = PageCache::acquire(t->doc->raw(), page);
@@ -7705,6 +8460,20 @@ QWidget* MainWindow::selftestCommentsList() const {
     return m_thumbPanel ? m_thumbPanel->findChild<QWidget*>(QStringLiteral("commentsList")) : nullptr;
 }
 
+QPointF MainWindow::selftestCmtCenterInViewport(int page, int idx) const {
+    auto* t = const_cast<MainWindow*>(this)->currentTab();
+    if (!t || !t->doc) return QPointF(1e9, 1e9);
+    bool ok = false;
+    const auto& list = const_cast<MainWindow*>(this)->annotsForPage(t, page, &ok);
+    if (!ok || idx < 0 || idx >= list.size()) return QPointF(1e9, 1e9);
+    if (m_fastMode && m_continuousView)
+        return m_continuousView->probeRectCenterInViewport(page, list[idx].rect);
+    // Single: PdfGpuView chi co 1 trang hien thi; tam khung doi ra toa do viewport.
+    if (!t->view || page != t->currentPage) return QPointF(1e9, 1e9);
+    // Toa do widget cua PdfGpuView (trung voi selftestViewport()->rect()).
+    return t->view->pdfToWidget(list[idx].rect.normalized().center());
+}
+
 QWidget* MainWindow::selftestViewport() {
     if (m_fastMode && m_continuousView) return m_continuousView->viewport();
     auto* t = currentTab();
@@ -7722,6 +8491,12 @@ int MainWindow::selftestSidebarToolId() const {
 bool MainWindow::selftestPageReady(int page) const {
     if (m_fastMode && m_continuousView) return m_continuousView->probeHasPageContent(page);
     return true;
+}
+// Zoom that (doc tu view dang hien, khong doc o zoom combo/yeu cau).
+double MainWindow::selftestZoomPct() const {
+    if (m_fastMode && m_continuousView) return m_continuousView->zoom() * 100.0;
+    auto* t = const_cast<MainWindow*>(this)->currentTab();
+    return (t && t->view) ? t->view->zoom() * 100.0 : -1.0;
 }
 // Trang nao nhan diem chuot (viewport) — chan doan: -1 neu khong trung trang.
 int MainWindow::selftestPageAt(const QPoint& p) const {
@@ -7742,10 +8517,31 @@ int MainWindow::selftestAnnotCount(int page) {
     return ok ? static_cast<int>(list.size()) : -1;
 }
 
+quint64 MainWindow::selftestPaintSerial() {
+    auto* t = currentTab();
+    return (t && t->view) ? t->view->paintSerial() : 0;
+}
+
+int MainWindow::selftestPendingOverlay() {
+    auto* t = currentTab();
+    return (t && t->view) ? t->view->pendingMarkupCount() : -1;
+}
+
 bool MainWindow::selftestAddComment(int page, QPointF pdfPoint) {
     auto* t = currentTab();
     if (!t || !t->annotLayer) return false;
+    // DE 26/12 10h: cuon view toi trang truoc khi dat ghi chu (neu khong, ghi chu o trang khong hien thi).
+    if (m_continuousView) m_continuousView->scrollToPage(page, "selftest-comment");
     queueMarkup(t, page, AnnotTool::TextComment, pdfPoint, pdfPoint, {});
+    return true;
+}
+
+bool MainWindow::selftestAddRect(int page, QPointF a, QPointF b) {
+    auto* t = currentTab();
+    if (!t || !t->annotLayer) return false;
+    // DE 27/12 (do muc 8): cuon toi trang truoc, giong nguoi dung dang o trang do.
+    if (m_continuousView) m_continuousView->scrollToPage(page, "selftest-rect");
+    queueMarkup(t, page, AnnotTool::Rectangle, a, b, {});
     return true;
 }
 
@@ -7755,6 +8551,14 @@ QString MainWindow::selftestAnnotUid(int page, int idx) {
     bool ok = false;
     const auto& list = annotsForPage(t, page, &ok);
     return (ok && idx >= 0 && idx < list.size()) ? list[idx].uid : QString();
+}
+
+QString MainWindow::selftestAnnotType(int page, int idx) {
+    auto* t = currentTab();
+    if (!t || !t->annotMgr) return {};
+    bool ok = false;
+    const auto& list = annotsForPage(t, page, &ok);
+    return (ok && idx >= 0 && idx < list.size()) ? list[idx].type : QString();
 }
 
 bool MainWindow::selftestPick(int page, QPointF pdfPoint) {
@@ -8219,61 +9023,14 @@ void MainWindow::onExtractAll() {
         return s;
     };
 
-    // Map page index → first bookmark title that targets it (PDFium outline walk).
+    // DE 22/12 (muc 2): luong UI KHONG cho s_pdfiumMutex. Duyet cay muc luc (TimedPdfiumLock tung nut),
+    // dat ten file va tao thu muc chay HOAN TOAN o luong nen; UI chi dat con tro cho va nhan ket qua.
     FPDF_DOCUMENT doc = t->doc->raw();
-    QHash<int, QString> pageTitle;
-    // T14/T17 (GOP 18/12): moi lenh FPDF_* duyet cay muc luc giu s_pdfiumMutex (QMutex KHONG de quy ⇒ khong long khoa
-    // qua de quy: moi nut khoa rieng, ha de quy NGOAI khoa).
-    std::function<void(FPDF_BOOKMARK)> walk = [&](FPDF_BOOKMARK bm) {
-        while (bm) {
-            FPDF_BOOKMARK child = nullptr;
-            FPDF_BOOKMARK next = nullptr;
-            {
-                TimedPdfiumLock lock(__FILE__, __LINE__);
-                unsigned long len = FPDFBookmark_GetTitle(bm, nullptr, 0);
-                std::vector<char> buf(len + 2, 0);
-                FPDFBookmark_GetTitle(bm, buf.data(), len);
-                QString title = QString::fromUtf16(
-                    reinterpret_cast<const char16_t*>(buf.data())).trimmed();
-                FPDF_DEST dest = FPDFBookmark_GetDest(doc, bm);
-                if (!dest) {
-                    FPDF_ACTION a = FPDFBookmark_GetAction(bm);
-                    if (a && FPDFAction_GetType(a) == PDFACTION_GOTO)
-                        dest = FPDFAction_GetDest(doc, a);
-                }
-                int page = dest ? FPDFDest_GetDestPageIndex(doc, dest) : -1;
-                if (page >= 0 && !title.isEmpty() && !pageTitle.contains(page))
-                    pageTitle.insert(page, title);
-                child = FPDFBookmark_GetFirstChild(doc, bm);
-                next = FPDFBookmark_GetNextSibling(doc, bm);
-            }
-            if (child) walk(child);
-            bm = next;
-        }
-    };
-    {
-        TimedPdfiumLock lock(__FILE__, __LINE__);
-        const FPDF_BOOKMARK first = FPDFBookmark_GetFirstChild(doc, nullptr);
-        lock.unlock();
-        walk(first);
-    }
-
-    const QString base  = sanitize(fi.completeBaseName());
-    const int     width = QString::number(total).size();
-    QStringList names;
-    for (int i = 0; i < total; ++i) {
-        QString num   = QString("%1").arg(i + 1, width, 10, QChar('0'));
-        QString title = sanitize(pageTitle.value(i));
-        // Số thứ tự ở ĐẦU tên file (zero-pad theo tổng số trang: >100 → 001, >1000 → 0001).
-        names << (title.isEmpty() ? QString("%1 - %2").arg(num, base)
-                                  : QString("%1 - %2 - %3").arg(num, base, title));
-    }
-
+    const QString base = sanitize(fi.completeBaseName());
     const QString outDir = fi.absolutePath() + "/" + base + " - pages";
-    QDir().mkpath(outDir);
-
     QApplication::setOverrideCursor(Qt::WaitCursor);
     PdfEditor* editor = m_editor.get();
+    trdoc::Task task(doc, "extractAll/bookmarks");   // token: doc khong dong khi task nen con chay
     auto* watcher = new QFutureWatcher<int>(this);
     connect(watcher, &QFutureWatcher<int>::finished, this,
             [this, watcher, outDir]() {
@@ -8289,7 +9046,62 @@ void MainWindow::onExtractAll() {
             QMessageBox::warning(this, "Extract All", m_editor->lastError());
         }
     });
-    watcher->setFuture(QtConcurrent::run([editor, srcPath, names, outDir]() -> int {
+    watcher->setFuture(QtConcurrent::run([editor, srcPath, doc, total, base, outDir,
+                                          task = std::move(task)]() -> int {
+        auto sanitize = [](QString s) -> QString {
+        s.replace(QRegularExpression("[\\\\/:*?\"<>|\\r\\n\\t]"), " ");
+            s = s.simplified();
+            if (s.size() > 80) s = s.left(80).trimmed();
+            return s;
+        };
+        // Map page index -> tieu de muc luc dau tien tro toi trang do (PDFium outline walk).
+        QHash<int, QString> pageTitle;
+        // T14/T17 (GOP 18/12): moi lenh FPDF_* duyet cay muc luc giu s_pdfiumMutex (QMutex KHONG de quy).
+        std::function<void(FPDF_BOOKMARK)> walk = [&](FPDF_BOOKMARK bm) {
+            while (bm) {
+                FPDF_BOOKMARK child = nullptr;
+                FPDF_BOOKMARK next = nullptr;
+                {
+                    TimedPdfiumLock lock(__FILE__, __LINE__);
+                    unsigned long len = FPDFBookmark_GetTitle(bm, nullptr, 0);
+                    std::vector<char> buf(len + 2, 0);
+                    FPDFBookmark_GetTitle(bm, buf.data(), len);
+                    QString title = QString::fromUtf16(
+                        reinterpret_cast<const char16_t*>(buf.data())).trimmed();
+                    FPDF_DEST dest = FPDFBookmark_GetDest(doc, bm);
+                    if (!dest) {
+                        FPDF_ACTION a = FPDFBookmark_GetAction(bm);
+                        if (a && FPDFAction_GetType(a) == PDFACTION_GOTO)
+                            dest = FPDFAction_GetDest(doc, a);
+                    }
+                    int page = dest ? FPDFDest_GetDestPageIndex(doc, dest) : -1;
+                    if (page >= 0 && !title.isEmpty() && !pageTitle.contains(page))
+                        pageTitle.insert(page, title);
+                    child = FPDFBookmark_GetFirstChild(doc, bm);
+                    next = FPDFBookmark_GetNextSibling(doc, bm);
+                }
+                if (child) walk(child);
+                bm = next;
+            }
+        };
+        {
+            TimedPdfiumLock lock(__FILE__, __LINE__);
+            const FPDF_BOOKMARK first = FPDFBookmark_GetFirstChild(doc, nullptr);
+            lock.unlock();
+            walk(first);
+        }
+
+        const int     width = QString::number(total).size();
+        QStringList names;
+        for (int i = 0; i < total; ++i) {
+            QString num   = QString("%1").arg(i + 1, width, 10, QChar('0'));
+            QString title = sanitize(pageTitle.value(i));
+            // So thu tu o DAU ten file (zero-pad theo tong so trang: >100 -> 001, >1000 -> 0001).
+            names << (title.isEmpty() ? QString("%1 - %2").arg(num, base)
+                                      : QString("%1 - %2 - %3").arg(num, base, title));
+        }
+
+        QDir().mkpath(outDir);
         return editor->extractAllPages(srcPath, names, outDir);
     }));
 }
@@ -8482,8 +9294,8 @@ void MainWindow::connectTabPageReady(DocTab* tab) {
             }
             // 🔴 2026-08-31: anh trang DAY DU vua xong — dung luon lam thumbnail,
             // khoi bat PDFium doc lai noi dung trang mot lan nua.
-            if (m_thumbPanel && tab == currentTab())
-                m_thumbPanel->acceptFromFullRender(idx, img);
+            // DE 26/12 05h35 (B2): KHONG thu anh lon xuong thumbnail nua (nét mảnh, nhạt); thumbnail chi
+            // lay tu duong render thang o co nho (onPageReady). Chi giu MOT duong.
             qDebug() << "[Main] pageReady idx=" << idx
                      << "imgSize=" << img.size()
                      << "hasImage=" << tab->view->hasImage();
@@ -8530,6 +9342,7 @@ void MainWindow::loadTabFile(DocTab* t, const QString& path, bool structureChang
             trdoc::Task task(d->raw(), "o8/prewarm0");
             if (!task.cancelled()) {
                 QMutexLocker lk(&PdfDocument::pdfiumGlobalMutex());
+                TR_HOLDER_TAG();
                 FPDF_PAGE pg = PageCache::acquire(d->raw(), 0);
                 if (pg) PageCache::release(d->raw(), 0, pg);
             }
@@ -8635,6 +9448,9 @@ void MainWindow::loadTabFileNow(DocTab* t, const QString& path, bool structureCh
         t->annotLayer->setDocument(t->doc->raw());
         t->annotLayer->setAnnotationManager(t->annotMgr.get());
     }
+
+    // DE 21/12 (muc 1): tep vua mo ⇒ nap am trang dang xem + ke (chay nen, tien trinh rieng).
+    warmPyramidAtOpen(t);
 
     // 0927 M2: cache .torcache phai co TRUOC pool thumbnail (pool muon CHUNG doi
     // tuong cua tab) va truoc khi doi hash sang tai lieu moi.
@@ -8832,7 +9648,7 @@ void MainWindow::updateTabDirty(DocTab* t) {
         ? QStringLiteral("Editing a copy — the original file is untouched")
         : t->originalPath);
     if (t == currentTab())
-        setWindowTitle("TorReader PDF " TR_DISPLAY_VERSION " — " + label);
+        setWindowTitle(QStringLiteral("TorReader PDF " TR_DISPLAY_VERSION) + trBuildStamp() + " — " + label);
 }
 
 // Apply an edit result (`tmpPath`) as the tab's in-memory WORKING COPY.
@@ -9325,6 +10141,9 @@ void MainWindow::openFile(const QString& path, bool interactiveErrors) {
     connect(tab->annotMgr.get(), &AnnotationManager::pageContentChanged, this,
             [this, tab, s = tab->serial](int page) {
         if (!tabAlive(tab, s)) return;
+        // B2 (N5/N6): MOI lan AnnotationManager doi chu thich cua trang (bumpPageRevision) deu tang phien ban
+        // chu thich o renderer, ke ca nhanh skipRaster ben duoi (markup do overlay ve).
+        if (tab->renderer) tab->renderer->bumpAnnotRevision(page);
         // 1027 (6.3): lambda commit (shape/freehand do overlay ve) da quet visuals + dung lai Comments cho trang nay
         // NGAY TRUOC do (skipRasterPage chua bi xoa vi lenh xoa xep SAU handler nay). Lam lai o day = setComments
         // lan hai (88–158 ms Windows) => dung hinh ~235 ms moi lan ve markup.
@@ -9566,7 +10385,9 @@ void MainWindow::openFile(const QString& path, bool interactiveErrors) {
         // 1.6 (C): chi luu anh xem truoc khi tep KHONG mat khau / ma hoa.
         // T17 (GOP 18/12): FPDF_* phai giu s_pdfiumMutex.
         bool previewOk = false;
-        if (tab->doc) { TimedPdfiumLock lock(__FILE__, __LINE__); previewOk = FPDF_GetSecurityHandlerRevision(tab->doc->raw()) < 0; }
+        // DE 21/12 05h50 (muc 2): luong UI khong cho khoa PDFium. Khong lay duoc khoa ⇒ previewOk=false
+        // (khong luu anh xem truoc lan nay — thieu anh cache chi cham, khong mat du lieu).
+        if (tab->doc) { TryPdfiumLock lock(__FILE__, __LINE__); if (lock.held()) previewOk = FPDF_GetSecurityHandlerRevision(tab->doc->raw()) < 0; }
         tab->previewStore = tab->doc->password() == nullptr && previewOk;
         // Anh cache lech ti le so voi trang 0 that (hiem: khoa khop ma noi dung la) ⇒ bo, dung ve de len sai ti le.
         if (!tab->previewImgs.isEmpty() && tab->doc->pageCount() > 0) {
@@ -9617,7 +10438,9 @@ void MainWindow::openFile(const QString& path, bool interactiveErrors) {
                     tab->renderer->setTileCache(tab->tileCache);
                 // R1: pool dung CHUNG doc voi renderer — tao tren MAIN thread de doc chac
                 // chan con song (khong race dong tab nhu khi tao trong QtConcurrent).
-                auto* pool = new ThumbnailRenderPool();
+                static const bool tileThumbOn = qEnvironmentVariable("TR_TILEVIEW") != QStringLiteral("0");
+                auto* pool = tileThumbOn ? nullptr : new ThumbnailRenderPool();
+                if (pool) {
                 // 🔴 0928 LƯỢT 16b — pool sinh trên đường mở tab async PHẢI nhận
                 // đúng trạng thái băng TRƯỚC prefetchRange: `open()` chỉ thừa kế
                 // `m_frozen` (mặc định false ⇒ worker mới bao giờ cũng unfrozen),
@@ -9658,6 +10481,8 @@ void MainWindow::openFile(const QString& path, bool interactiveErrors) {
                             tab->doc ? (uintptr_t)tab->doc->raw() : 0, std::memory_order_release);
                     }
                 }
+                }
+                // DE 25/12 22h32: TR_TILEVIEW=1 ⇒ KHONG khoi dong ThumbnailRenderPool (cot thu nho di qua TileView).
                 if (tab == currentTab()) {
                     m_thumbPanel->setDocument(tab->doc.get(), tab->renderer.get(),
                                               tab->thumbPool.get(), false);
@@ -9725,6 +10550,71 @@ void MainWindow::openFile(const QString& path, bool interactiveErrors) {
         ensureForeignAnnotLayer(tab, page);
     });
 
+    // DE 21/12 05h50 (muc 1): thumbnail xin nap trang qua tile-server (thay vi FPDF_LoadPage trong UI).
+    // Khu trung theo (tep,trang); md5 chua co thi thoi (warmPyramidAtOpen se nap cac trang dang xem).
+    connect(tab->renderer.get(), &PdfRenderer::tileWarmNeeded, this,
+            [this, tab, s = tab->serial](int page) {
+        if (!tabAlive(tab, s) || !tab->doc || !tab->renderer) return;
+        const QString pdf = tab->doc->filePath();
+        const QString md5 = tab->renderer->pyramidMd5();
+        if (pdf.isEmpty() || md5.isEmpty()) return;
+        static QSet<QString> warmed;
+        const QString key = pdf + QLatin1Char('|') + QString::number(page);
+        // DE 21/12 (muc 1, sua 21/12): thumbnail trang chua du o 72 dpi ⇒ xin ca luoi 72 dpi cua trang
+        // (warm chi nap trang, khong tao o). Chi dat dau khi da xin duoc o (co kich thuoc trang).
+        static QSet<QString> tiled72;
+        if (!tiled72.contains(key)) {
+            const QSizeF pg = tab->renderer->pageSizePts(page);
+            if (!pg.isEmpty()) {
+                if (auto* cli = tileClientFor(tab, s, pdf, md5)) {
+                    const auto g = tr::core::pyramidGrid(QSize(qRound(pg.width()), qRound(pg.height())));
+                    if (g.cols > 0 && g.rows > 0) {
+                        tiled72.insert(key);
+                        cli->request(page, 72, 0, 0, g.cols - 1, g.rows - 1);
+                    }
+                }
+            }
+        }
+        if (warmed.contains(key)) return;
+        warmed.insert(key);
+        if (auto* cli = tileClientFor(tab, s, pdf, md5)) cli->warmPage(page);
+    });
+
+    // DE 20/12 (muc 3b): trang nang (>200k doi tuong) ⇒ dung kim tu thap o nen trong tien trinh
+    // rieng (--tile-worker). Moi (tep,trang) chi khoi dong mot lan trong phien; khong chan UI.
+    connect(tab->renderer.get(), &PdfRenderer::heavyPageDetected, this,
+            [this, tab, s = tab->serial](int page, int count) {
+        if (!tabAlive(tab, s) || !tab->doc) return;
+        const QString pdf = tab->doc->filePath();
+        static QSet<QString> started;
+        const QString key = pdf + QLatin1Char('|') + QString::number(page);
+        if (pdf.isEmpty() || started.contains(key)) return;
+        started.insert(key);
+        qDebug().noquote() << "[tilewk] start page=" << page << "objects=" << count;
+        const QSizeF pts = tab->doc->pageSize(page);
+        if (pts.isEmpty()) return;
+        // DE 20/12 (YEU_CAU_ZOOM_TILESERVER): MOT tien trinh song --tile-server cho ca ba muc DPI
+        // (72/144/288) va cac o vung nhin (tileClientFor). Xong het thi tien trinh thoat.
+        // DE 29/12 E12 (audit): việc nền không được chạm `this` sau khi cửa sổ đã huỷ.
+        auto alive = m_uiAlive;
+        QtConcurrent::run([this, pdf, page, pts, tab, s = tab->serial, alive]() {
+            const QString md5 = tr::core::pyramidFileMd5(pdf);
+            if (md5.isEmpty() || !alive->load(std::memory_order_acquire)) return;
+            QMetaObject::invokeMethod(this, [this, pdf, page, pts, md5, tab, s]() {
+                if (!tabAlive(tab, s)) return;
+                auto* cli = tileClientFor(tab, s, pdf, md5);
+                for (int dpi : tr::core::kPyramidDpi) {
+                    const double k = dpi / 72.0;
+                    const auto g = tr::core::pyramidGrid(QSize(qRound(pts.width() * k), qRound(pts.height() * k)));
+                    // Chia luoi thanh dai 2 hang: moi yeu cau tu tien trinh chi ve vai o, de o vung nhin
+                    // (requestUrgent, chen dau hang) khong phai doi ca luoi 288 DPI (~20 s).
+                    for (int r0 = 0; r0 < g.rows; r0 += 2)
+                        cli->request(page, dpi, 0, r0, g.cols - 1, qMin(r0 + 1, g.rows - 1));
+                }
+            }, Qt::QueuedConnection);
+        });
+    });
+
     connect(tab->renderer.get(), &PdfRenderer::pagePartial,
                 this, [this, tab, s = tab->serial](int idx, double sc, QImage img) {
             // 🔴 0928 LƯỢT 20 — CRASH ĐÓNG TAB (dump 32120): event queued từ worker
@@ -9738,7 +10628,7 @@ void MainWindow::openFile(const QString& path, bool interactiveErrors) {
             if (m_fastMode && m_continuousView && tab == currentTab()) {
                 m_continuousView->setPagePartialPreview(idx, img);
                 // thumbnail NHAP cho den khi anh that ve (trang nang: 10–30 s); chi khi trang van con "Loading..."
-                if (m_thumbPanel && tab->renderer && tab->renderer->pageObjectCount(idx) >= 500000 && !m_continuousView->hasPageImage(idx))
+                if (m_thumbPanel && tab->renderer && tab->renderer->pageObjectCount(idx) >= 500000 && !m_continuousView->hasPageImage(idx) && !m_continuousView->pageShownByTiles(idx))
                     m_thumbPanel->acceptPartialPreview(idx, img);
                 return;
             }
@@ -9760,8 +10650,7 @@ void MainWindow::openFile(const QString& path, bool interactiveErrors) {
             if (!tabAlive(tab, s)) return;
             if (img.isNull()) return;
             if (tab == currentTab()) stopOpenBusyAfterPaint(idx);   // Luna U1/U2: tat sau khi khung co anh da swap (che do Continuous)
-            if (m_thumbPanel && tab == currentTab())
-                m_thumbPanel->acceptFromFullRender(idx, img);
+            // DE 26/12 05h35 (B2): khong thu anh lon xuong thumbnail (xem pageReady o tren).
             // LỖI 2 0902 — duong quay lai cho DEFER vi khoa pdfium ban.
             // `continuousPageReady` = MOT LUOT VE THAT SU XONG, tuc background VUA
             // PHONG khoa pdfium va so object cua trang vua xong da duoc biet. Do la
@@ -9783,7 +10672,7 @@ void MainWindow::openFile(const QString& path, bool interactiveErrors) {
 
         name = name.normalized(QString::NormalizationForm_C);
         m_docTabs->setTabText(m_docTabs->indexOf(tab->view), name);
-        setWindowTitle("TorReader PDF " TR_DISPLAY_VERSION " — " + name);
+        setWindowTitle(QStringLiteral("TorReader PDF " TR_DISPLAY_VERSION) + trBuildStamp() + " — " + name);
         showToast(
             QString("Opened: %1  (%2 pages)").arg(name).arg(tab->doc->pageCount()), 5000);
 
@@ -9949,21 +10838,34 @@ void MainWindow::probeSetView(bool continuous, double zoomPercent, int page1Base
     // trang — che do lien tuc khong co loai giu duoc vi tri nhu vay (khong dong
     // vao ContinuousView.cpp).
     if (!std::isnan(centerXpt) && !std::isnan(centerYpt) && (continuous || t->view)) {
-        TimedPdfiumLock lock(__FILE__, __LINE__);
-        FPDF_PAGE p = FPDF_LoadPage(t->doc->raw(), t->currentPage);
-        if (p) {
-            double wd = FPDF_GetPageWidth(p);
-            double hd = FPDF_GetPageHeight(p);
-            int rot = FPDFPage_GetRotation(p);
-            const QPointF box = pdfBoxOrigin(p);
-            const QPointF disp = pdfToDisp(centerXpt, centerYpt, wd, hd, rot, box.x(), box.y());
-            FPDF_ClosePage(p);
-            if(continuous && m_continuousView)
-                m_continuousView->centerContentEditPoint(t->currentPage,disp);
-            else if(t->view)
-                t->view->centerOnPageRect(QRectF(disp.x() - 1.0, disp.y() - 1.0, 2.0, 2.0));
-            QCoreApplication::processEvents();
-        }
+        // DE 21/12 (muc 2): luong UI KHONG cho khoa PDFium. TryPdfiumLock (0 ms); khong duoc khoa thi
+        // hen lai 20 ms (toi da 100 lan ~2 s) roi moi can tam. weak_ptr tranh vong tham chieu.
+        auto centerStep = std::make_shared<std::function<void(int)>>();
+        std::weak_ptr<std::function<void(int)>> weakStep = centerStep;
+        *centerStep = [this, t, continuous, centerXpt, centerYpt, weakStep](int tries) {
+            TryPdfiumLock lock(__FILE__, __LINE__);
+            if (!lock.held()) {
+                if (tries < 100)
+                    if (auto s = weakStep.lock())
+                        QTimer::singleShot(20, this, [s, tries] { (*s)(tries + 1); });
+                return;
+            }
+            FPDF_PAGE p = FPDF_LoadPage(t->doc->raw(), t->currentPage);
+            if (p) {
+                double wd = FPDF_GetPageWidth(p);
+                double hd = FPDF_GetPageHeight(p);
+                int rot = FPDFPage_GetRotation(p);
+                const QPointF box = pdfBoxOrigin(p);
+                const QPointF disp = pdfToDisp(centerXpt, centerYpt, wd, hd, rot, box.x(), box.y());
+                FPDF_ClosePage(p);
+                if(continuous && m_continuousView)
+                    m_continuousView->centerContentEditPoint(t->currentPage,disp);
+                else if(t->view)
+                    t->view->centerOnPageRect(QRectF(disp.x() - 1.0, disp.y() - 1.0, 2.0, 2.0));
+                QCoreApplication::processEvents();
+            }
+        };
+        (*centerStep)(0);
     }
 }
 
@@ -10635,7 +11537,7 @@ void MainWindow::onTabChanged(int) {
             QString nm = QFileInfo(t->originalPath.isEmpty()
                                    ? t->doc->filePath() : t->originalPath).fileName()
                                   .normalized(QString::NormalizationForm_C);
-            setWindowTitle("TorReader PDF " TR_DISPLAY_VERSION " — " + QString(t->dirty ? "● " : "") + nm);
+            setWindowTitle(QStringLiteral("TorReader PDF " TR_DISPLAY_VERSION) + trBuildStamp() + " — " + QString(t->dirty ? "● " : "") + nm);
         }
         updateStatusPaper();
         if (m_zoomCombo) {
@@ -10715,7 +11617,7 @@ void MainWindow::onTabChanged(int) {
          //    khong chip "Open a PDF" (tai lieu van mo, quay lai tab tep la xong).
          if (m_openDocs.isEmpty()) {
              syncSidebarToTab(-1);
-             setWindowTitle("TorReader PDF " TR_DISPLAY_VERSION);
+             setWindowTitle(QStringLiteral("TorReader PDF " TR_DISPLAY_VERSION) + trBuildStamp());
              showToast("Open a PDF to get started");
              if (m_fastMode && m_continuousView) {
                  m_continuousView->clearDocument();
@@ -10757,7 +11659,12 @@ void MainWindow::onCommentsRequested() {
     // 0927 LƯỢT 10 (--no-annotscan): KHONG quet TOAN TAI LIEU (loadAllStreaming).
     if (trNoAnnotScan()) return;
     auto* t = currentTab();
-    if (!t || !t->annotMgr || !t->doc || !t->doc->isOpen()) return;
+    if (!t || !t->annotMgr || !t->doc || !t->doc->isOpen()) {
+        // DE 26/12 15h09 (muc 3): chuyen sang tab khong co du lieu quet khi scan tab cu con "Loading"
+        // ⇒ khong duoc de dong "Loading comments…" con sot tren bang Comments. Xoa ve danh sach rong.
+        if (m_thumbPanel) m_thumbPanel->setComments({});
+        return;
+    }
     if (t->annotCacheValid) {
         m_thumbPanel->setComments(t->annotCache);
         return;
@@ -11013,13 +11920,15 @@ void MainWindow::onTabClose(int idx) {
             if (m_homePage) { m_docTabs->setCurrentWidget(m_homePage); updateWelcomeChrome(); }
             else addWelcomeTab();
             m_thumbPanel->clearThumbnails();
-            setWindowTitle("TorReader PDF " TR_DISPLAY_VERSION);
+            setWindowTitle(QStringLiteral("TorReader PDF " TR_DISPLAY_VERSION) + trBuildStamp());
         }
         // 🔴🔴 0929 LƯỢT 33h (thay "delete t chạy nền" — chính là gốc crash r33g):
         // nền CHỈ làm phần nặng KHÔNG-QObject (shutdownHeavy + doc->close); `delete t`
         // (phần QObject, affinity UI) quay về UI ở finished handler. PDFium đã xong
         // một phần trong shutdownTab() ở trên.
         auto* closeJob = new QFutureWatcher<void>(qApp);
+        // DE 29/12 E12 (b): ~MainWindow phải chờ future này (xem ~MainWindow).
+        m_closeJobFutures.removeIf([](const QFuture<void>& f) { return f.isFinished(); });
         // 🔴 0928 LƯỢT 16: `delete t` xong mới mở băng thumbnail cho tab hiện hành —
         // tránh đúng cảnh log r8: main vừa đổi tab xong là MEP thumbnail giành lại
         // khoá, trong lúc luồng nền còn FPDF_CloseDocument 12 handle của tab vừa đóng.
@@ -11106,6 +12015,7 @@ void MainWindow::onTabClose(int idx) {
             if (t->doc) t->doc->close();
             if (!workingTmp.isEmpty()) removeWorkingCopy(workingTmp);
         }));
+        m_closeJobFutures.append(closeJob->future());
         return;
     }
 }
@@ -11114,6 +12024,8 @@ void MainWindow::onTabClose(int idx) {
 
 void MainWindow::onPageChanged(int pageIndex) {
     const qint64 flipAtMs = QDateTime::currentMSecsSinceEpoch();
+    tlStart();   // DE 25/12 14h18 muc 1: moc thoi gian tu luc lat trang
+    tlMark("flip", QStringLiteral("to=%1").arg(pageIndex));
     m_lastNavMs = flipAtMs;
     hideNotePopup();
     m_selPage = -1;
@@ -11271,10 +12183,19 @@ void MainWindow::onPageChanged(int pageIndex) {
     // If page is already cached (memory or disk), serve immediately — no settle.
     // Only defer new renders (cache miss) via settle timer.
     bool cacheHit = t->renderer->requestFromCacheOnly(pageIndex, t->zoom);
+    // DE 25/12 18h28 (B): trang dung yen >= 400 ms truoc lan doi nay ⇒ ve ngay, khong cho settle 400 ms.
+    const qint64 nowPage = QDateTime::currentMSecsSinceEpoch();
+    const bool idlePage = nowPage - m_lastPageReqMs >= 400;
+    m_lastPageReqMs = nowPage;
     if (cacheHit) {
         qDebug() << "[Main] cache hit page=" << pageIndex << "— immediate, no settle";
     } else {
         qint64 now = QDateTime::currentMSecsSinceEpoch();
+        // DE 25/12 18h40 (B):  ca che do Continuous (m_fastMode mac dinh true) cung bo settle 400 ms khi dung yen.
+        if (idlePage && m_settleStartMs == 0) {
+            qDebug() << "[Main] cache miss page=" << pageIndex << "— dung yen, ve ngay (B)";
+            if (!m_fastMode) t->renderer->requestPage(pageIndex, t->zoom);
+        } else {
         if (m_settleStartMs == 0)
             m_settleStartMs = now;
         qint64 totalPending = now - m_settleStartMs;
@@ -11288,6 +12209,7 @@ void MainWindow::onPageChanged(int pageIndex) {
         } else {
             qDebug() << "[Main] cache miss page=" << pageIndex << "— waiting 400ms settle (totalPending=" << totalPending << "ms)";
             m_settleTimer->start();
+        }
         }
     }
     // Sync sidebar thumbnail immediately (same event-loop pass)
@@ -11348,8 +12270,10 @@ void MainWindow::onNavDeferred() {
     }
     const qint64 deferredStartMs = QDateTime::currentMSecsSinceEpoch() - flipAt;
     QElapsedTimer _sync; _sync.start();
+    tlMark("defer-start", QStringLiteral("page=%1").arg(page));
     refreshAnnotVisuals(t, page);
     ensureForeignAnnotLayer(t, page);
+    tlMark("defer-visuals-sync-done", QStringLiteral("page=%1 scanning=%2").arg(page).arg(t->visualsScanning.contains(page) ? 1 : 0));
     if (t->visualsScanning.contains(page)) {
         // Rescan NANG chay ngoai UI thread — arm log; apply-back se in [nav] line
         // voi visualsMs = thoi gian that (chay nền, khong tinh vao cam nhan).
@@ -11373,20 +12297,55 @@ void MainWindow::onCommentActivated(int pageIndex, int annotIndex) {
     if (!t || !t->doc->isOpen()) return;
     pageIndex = qBound(0, pageIndex, t->doc->pageCount() - 1);
 
-    const auto& list = annotsForPage(t, pageIndex);
-    if (annotIndex < 0 || annotIndex >= list.size()) return;
-    QRectF r = list[annotIndex].rect.normalized();  // copy local — dangling guard
-    const QString aUid = list[annotIndex].uid;       // copy truoc khi onPageChanged co the
-    const QString aType = list[annotIndex].type;     // invalidate cache lam list danh
+    bool annotOk = true;
+    const auto& list = annotsForPage(t, pageIndex, &annotOk);
+    // DE 27/12 muc 7: trang chua nap xong (luong nen giu khoa ban) => truoc day return im lang,
+    // khung comment khong nhay. Doi nap xong roi chay lai (cung mau onAnnotPick).
+    // DE 27/12 muc 7 (comment cham): annotPageCache chua co trang thi lay ban sao tu annotCache
+    // (cung nguon voi danh sach ben trai, khop theo indexInPage) — KHONG cho luong nen/khoa PDFium.
+    AnnotInfo src;
+    bool haveSrc = false;
+    if (annotOk) {
+        if (annotIndex < 0 || annotIndex >= list.size()) return;
+        src = list[annotIndex];
+        haveSrc = true;
+    } else {
+        for (const auto& a : t->annotCache) {
+            if (a.pageIndex == pageIndex && a.indexInPage == annotIndex) { src = a; haveSrc = true; break; }
+        }
+    }
+    if (!haveSrc) {
+        qDebug().noquote() << "[comments] trang chua nap, doi luong nen page=" << pageIndex << "idx=" << annotIndex;
+        t->annotWaiters[pageIndex] = [this, t, pageIndex, annotIndex] {
+            if (currentTab() == t) onCommentActivated(pageIndex, annotIndex);
+        };
+        if (t->annotMgr) {
+            t->annotMgr->prioritizePage(pageIndex);   // quet trang nay ke tiep, khong cho userBusy
+            t->annotMgr->setUserBusy(true);
+        }
+        return;
+    }
+    QRectF r = src.rect.normalized();   // ban sao local — khong dangling
+    const QString aUid = src.uid;
+    const QString aType = src.type;
 
     double oldZoom = t->zoom;
     onPageChanged(pageIndex);
 
-if (m_fastMode && m_continuousView) {
-         m_continuousView->scrollToPage(pageIndex, "onNavDeferred");
-         // ponytail: no zoom/center/select in continuous mode — would fight its layout
-         return;
-     }
+    // DE 27/12 muc 7: Continuous giu nguyen zoom, cuon de khung comment nam giua
+    // man hinh (nhu Bluebeam). Khong doi zoom o nhanh nay.
+    if (m_fastMode && m_continuousView) {
+        m_selPage = pageIndex;
+        m_selIdx  = annotIndex;
+        m_continuousView->scrollToPageRect(pageIndex, r);
+        m_continuousView->setSelectedAnnot(pageIndex, r);
+        m_continuousView->flashPageRect(pageIndex, r);
+        qDebug().noquote() << QString("[comments] continuous jump page=%1 idx=%2 rect=(%3,%4,%5,%6)")
+            .arg(pageIndex).arg(annotIndex)
+            .arg(r.x(), 0, 'f', 1).arg(r.y(), 0, 'f', 1)
+            .arg(r.width(), 0, 'f', 1).arg(r.height(), 0, 'f', 1);
+        return;
+    }
 
     double viewportW = t->view->width();
     double want = viewportW * 0.5 / qMax(r.width(), 1.0);
@@ -11529,6 +12488,24 @@ void MainWindow::dropEvent(QDropEvent* e) {
     }
 }
 
+// DE 24/12 20h22 (1): có tab nào đang lưu (bất đồng bộ) hay không.
+bool MainWindow::anySaveInFlight() const {
+    for (auto* t : m_openDocs) if (t && t->saveInFlight) return true;
+    // Luu noi dung (Edit) chay nen: phien Edit con ban viec ⇒ coi nhu dang luu.
+    return m_contentEditBusyQuery && m_contentEditBusyQuery();
+}
+
+// Thử đóng lại sau khi lưu nền xong. Không gọi close() khi còn lưu: bộ lọc sự kiện
+// của luồng lưu nuốt QEvent::Close và cửa sổ sẽ không đóng.
+void MainWindow::scheduleCloseAfterSave() {
+    QPointer<MainWindow> self(this);
+    QTimer::singleShot(30, this, [self]() {
+        if (!self) return;
+        if (self->anySaveInFlight()) { self->scheduleCloseAfterSave(); return; }
+        self->close();
+    });
+}
+
 void MainWindow::closeEvent(QCloseEvent* e) {
     tr::editphase::Scope phase("window-close");
     if (m_contentEditCloseGuard) for (auto* tab : m_openDocs) {
@@ -11548,6 +12525,20 @@ void MainWindow::closeEvent(QCloseEvent* e) {
     }
     int dirtyCount = 0;
     for (auto* t : m_openDocs) if (t->dirty) ++dirtyCount;
+    if (m_exitSaveWait) {
+        // DE 24/12 20h22 (1): lần trước đã hỏi "Có" và lưu đang chạy nền. Chờ nó xong,
+        // KHÔNG hỏi lại; tab còn dirty (lưu lỗi) ⇒ không thoát như T1.
+        if (anySaveInFlight()) { e->ignore(); scheduleCloseAfterSave(); return; }
+        m_exitSaveWait = false;
+        dirtyCount = 0;   // đã có kết quả lưu, không hỏi lại
+        int stillDirty = 0;
+        for (auto* t : m_openDocs) if (t->dirty) ++stillDirty;
+        if (stillDirty > 0 && tr::edit::exitBlockedAfterSave(stillDirty)) {
+            showToast(QStringLiteral("Chưa thoát: còn %1 tài liệu chưa lưu được (xem thông báo lưu)").arg(stillDirty), 5000);
+            e->ignore();
+            return;
+        }
+    }
     if (dirtyCount > 0) {
         auto r = QMessageBox::question(this, "Unsaved Changes",
             QString("Do you want to save changes to %1 document(s)?")
@@ -11564,6 +12555,13 @@ void MainWindow::closeEvent(QCloseEvent* e) {
                 if (!t->dirty) continue;
                 m_docTabs->setCurrentWidget(t->view);
                 onSaveFile();
+            }
+            // DE 24/12 20h22 (1): luu nen chua xong ⇒ cho no xong (khong ghi dở khi thoat).
+            if (anySaveInFlight()) {
+                m_exitSaveWait = true;
+                e->ignore();
+                scheduleCloseAfterSave();
+                return;
             }
             // T1 (DE 18/12): luu that bai (vd. chu thich bi tu choi sau khi noi dung da ghi) ⇒ KHONG thoat,
             // nếu không ban chu thích trong bộ nhớ bị bỏ.
@@ -12770,8 +13768,12 @@ QString MainWindow::probeAddMarkup(int page, const QString& kind, const QRectF& 
     style.strokeColor = color;
     const auto info = PdfLinks::pageInfo(tab->doc->raw(), page);
     const QRectF display = pdfRectToDisp(rect, info.dispW, info.dispH, info.rot, info.boxX, info.boxY);
-    tab->annotLayer->commitAnnotation(page, tools.value(kind), style, display.topLeft(), display.bottomRight(), {});
-    return tab->annotLayer->lastCreatedUid().isEmpty() ? QStringLiteral("ERR") : QStringLiteral("ok");
+    // DE 28/12 muc 3: di qua hang doi markup nhu nguoi dung (queueMarkup), de cache trang duoc lam moi.
+    const AnnotStyle saved = m_annotStyle;
+    m_annotStyle = style;
+    queueMarkup(tab, page, tools.value(kind), display.topLeft(), display.bottomRight(), {});
+    m_annotStyle = saved;
+    return QStringLiteral("ok");
 }
 
 void MainWindow::probeExtSetFlag(int which, bool on) {
@@ -12885,9 +13887,36 @@ bool MainWindow::pageHasTextSync(FPDF_DOCUMENT doc, int pageIndex) {
         reinterpret_cast<OcrTextCache::DocHandle>(doc), pageIndex);
     if (cached != -1) return cached == 1;
 
+    // DE 28/12 06h00 (muc 2): tren luong giao dien KHONG parse trang (PageCache::acquire co the 1 s+).
+    // Cache lanh ⇒ tra "co chu" (khong hoi OCR, khong bat muc menu) va tinh nen; lan sau cache da co.
+    if (QThread::currentThread() == QCoreApplication::instance()->thread()) {
+        static QMutex s_pending;
+        static QSet<QPair<quintptr, int>> s_inFlight;
+        const QPair<quintptr, int> key(reinterpret_cast<quintptr>(doc), pageIndex);
+        bool launch = false;
+        {
+            QMutexLocker lk(&s_pending);
+            if (!s_inFlight.contains(key)) { s_inFlight.insert(key); launch = true; }
+        }
+        if (launch) {
+            QtConcurrent::run([doc, pageIndex, key]() {
+                const bool h = MainWindow::pageHasTextSync(doc, pageIndex);   // nen: khong con la luong giao dien
+                OcrTextCache::setHasText(reinterpret_cast<OcrTextCache::DocHandle>(doc), pageIndex, h);
+                QMutexLocker lk(&s_pending);
+                s_inFlight.remove(key);
+            });
+        }
+        return true;
+    }
+
     bool has = false;
+    // DE 29/12 muc A: dang sua/chuot trong 2 s ⇒ KHONG nap trang tren luong UI (PageCache::acquire 105 ms giu khoa).
+    // Coi nhu "khong biet" (cung nhanh khong lay duoc khoa ben duoi).
+    if (editRecentNow() || inputRecentNow()) return true;
     {
-        TimedPdfiumLock lock(__FILE__, __LINE__);
+        // DE 21/12 05h50 (muc 2): TryPdfiumLock — luong UI (menu chuot phai) khong cho khoa; luong nen van cho.
+        TryPdfiumLock lock(__FILE__, __LINE__);
+        if (!lock.held()) return true;   // khong biet ⇒ coi nhu co chu: khong hoi OCR, khong ghi cache gia
         FPDF_PAGE page = PageCache::acquire(doc, pageIndex);
         if (page) {
             PageCache::PageBorrow _b(doc, pageIndex);   // RAII — di cap voi acquire
@@ -12922,7 +13951,10 @@ bool MainWindow::docHasAnyText(FPDF_DOCUMENT doc, int currentPage) {
     // tren luong giao dien — file nhieu trang (CAD) se treo khi Ctrl+F.
     // Mau du de quyet dinh co hoi OCR hay khong: tai lieu tu khoa co chu o
     // dau do thi it nhat roi vao cac trang dau hoac trang dang xem.
-    TimedPdfiumLock lock(__FILE__, __LINE__);
+    // DE 21/12 05h50 (muc 2): luong UI khong cho khoa PDFium. Khong lay duoc khoa ⇒ coi nhu CO CHU:
+    // tim binh thuong, khong hoi OCR lan nay (khong treo Ctrl+F, khong hop thoai sai).
+    TryPdfiumLock lock(__FILE__, __LINE__);
+    if (!lock.held()) return true;
     const int n = FPDF_GetPageCount(doc);
     QVector<int> sample;
     for (int p = 0; p < n && p < 3; ++p) sample.append(p);
@@ -13206,6 +14238,17 @@ void MainWindow::onOcrNotifyTimeout() {
     // xong post lai cache + UI. QPointer phong tab/doc bi dong giua chung.
     FPDF_DOCUMENT doc = m_ocrNotifyDoc;
     const int page = m_ocrNotifyPage;
+    // DE 22/12 muc 2: dang thao tac (chuot/phim trong 400 ms qua) ⇒ hoan dò OCR nen, khong tranh khoa PDFium voi thao tac.
+#ifdef _WIN32
+    {
+        LASTINPUTINFO li{};
+        li.cbSize = sizeof(li);
+        if (GetLastInputInfo(&li)) {
+            const DWORD idle = GetTickCount() - li.dwTime;
+            if (idle < 400) { m_ocrNotifyTimer->start(int(400 - idle) + 20); return; }
+        }
+    }
+#endif
     QPointer<MainWindow> self(this);
     // 🔴 LƯỢT 22: token lúc SPAWN + RAII move (probe mồ côi, future bị bỏ).
     trdoc::Task task(doc, "ocrProbeThanhbar");
@@ -13244,7 +14287,7 @@ void MainWindow::pushToolToViews(PdfGpuView::ViewTool tool, int sidebarId) {
         if (auto* ct = currentTab()) {
             if (ct->doc && ct->doc->isOpen()) {
                 PageCache::pin(ct->doc->raw(), ct->currentPage);
-                PageCache::prefetch(ct->doc->raw(), ct->currentPage);
+                PageCache::prefetch(ct->doc->raw(), ct->currentPage, "MainWindow:13325");
             }
         }
     }

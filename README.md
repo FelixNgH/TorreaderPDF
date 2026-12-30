@@ -17,27 +17,42 @@ No installer, no account, no upload, no internet required. A **300-page A1 CAD s
 one to two seconds and scrolls without freezing: pages render in short interruptible slices
 backed by a memory + disk cache, and off-screen pages are evicted so RAM stays flat.
 
-![TorReader PDF 2.5 — drawing set with the Tools panel](docs/screenshots/2.5/viewer.png)
+![TorReader PDF 2.6 — a drawing set with page thumbnails](docs/screenshots/2.6/viewer.png)
 
-### ✨ What's new in 2.5
+### ✨ What's new in 2.6
 
-TorReader PDF stays light and smooth on large drawing sets — and 2.5 adds a full set of everyday
-PDF tools, all free, portable and offline:
+<details open>
+<summary><b>Viewer and markup</b></summary>
 
-- **Compare two documents** — see what changed between two revisions of a drawing or report.
-- **OCR for scanned documents** — make scanned pages searchable and selectable (10 languages, offline).
-- **Digital signatures** — sign with your own certificate (`.pfx` / `.p12`) and verify existing signatures.
-- **Compress & repair** — shrink large PDFs and fix damaged files.
-- **Convert** — export pages to images, Excel and SVG; convert to and from TIFF.
-- **True redaction** — permanently remove sensitive content, not just cover it.
-- **TorReader PDF virtual printer** — print from any app straight into a PDF.
-- **Safe Mode launcher** (`Run_TorReader_SafeMode.bat`) for older graphics drivers that show a blank window.
+- Smoother markup on heavy drawing pages: placing, moving and undo respond without stalling.
+- A tidier **Help** menu.
 
-Full notes: [Release 2.5.0](https://github.com/FelixNgH/TorreaderPDF/releases/tag/v2.5.0)
+![Markup on a drawing](docs/screenshots/2.6/markup.png)
 
-![Markup and comments in TorReader PDF 2.5](docs/screenshots/2.5/markup.png)
+</details>
+
+<details>
+<summary><b>Edit PDF Pro — edit text and objects (optional module)</b></summary>
+
+- Edit text lines and graphic objects directly on the page, with undo/redo, then save.
+- Free for 7 days at a time by publishing one public post; viewing, comments and printing are always free.
+- Edit PDF Pro is a separate module shipped in the packages. **Its source is not part of this repository.**
+
+</details>
+
+<details>
+<summary><b>Everyday tools (since 2.5)</b></summary>
+
+- **Compare two documents**, **OCR** for scans (offline), **digital signatures**, **compress & repair**.
+- **Convert** pages to images, Excel and SVG; to and from TIFF. **True redaction**.
+- **TorReader PDF virtual printer** and a **Safe Mode launcher** for older graphics drivers.
+
+</details>
 
 ### ⬇ Download
+
+Packages are on the [Releases](https://github.com/FelixNgH/TorreaderPDF/releases) page. The latest published
+release is **2.5.0**; 2.6.0 packages are not published yet.
 
 | Platform | Install |
 |----------|---------|
@@ -131,8 +146,8 @@ Source data: [`docs/compare_matrix.csv`](docs/compare_matrix.csv).</sub>
 
 ## FAQ
 
-**Is it free?** Yes — free to use, no ads, no account, no watermark. The application shell is
-open source (MIT); some 2.5 components are closed (see [License](#license)).
+**Is it free?** Yes — free to use, no ads, no account, no watermark. The application source is in this
+repository (MIT); the Edit PDF Pro module is closed (see [License](#license)).
 
 **Do I need to install it?** No. Unzip and run on Windows; `chmod +x` the AppImage on Linux.
 
@@ -151,11 +166,9 @@ extracting, inserting, signing and translating — yes, in one lightweight porta
 
 ## Building from source
 
-> **2.5 source layout.** Starting with 2.5, this repository publishes the application shell —
-> UI, editing tools, packaging and resources. Some 2.5 components (rendering engine and caches,
-> compare, OCR pipeline, translation, Google sign-in) are closed, so `main` does not build on its own.
-> The last fully buildable open-source release is tag [`v2.4.3`](https://github.com/FelixNgH/TorreaderPDF/tree/v2.4.3);
-> the instructions below apply to it. Free 2.5 binaries are on the [Releases](https://github.com/FelixNgH/TorreaderPDF/releases) page.
+> **2.6 source.** This repository holds the whole application — viewer, rendering engine and caches,
+> markup, compare, OCR, translation — except the **Edit PDF Pro** module, so it builds on its own.
+> Built from this source, redaction uses the 2.5 implementation.
 
 **Requirements:** CMake ≥ 3.25 · Qt 6 (Core, Widgets, Gui, Concurrent, PrintSupport, OpenGL,
 OpenGLWidgets, Network) · QPDF ≥ 11 · **PDFium** prebuilt from
@@ -166,6 +179,7 @@ Optional dependencies are skipped cleanly when absent.
 ```powershell
 # Windows — Visual Studio Build Tools 2022 + vcpkg
 vcpkg install qpdf openssl
+# PDFium: extract a bblanchon/pdfium-binaries build into third_party/pdfium first
 cmake -B build -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake
 cmake --build build --config Release      # -> build/bin/Release/TorReader.exe
 ```
@@ -192,9 +206,8 @@ See `THIRD_PARTY_NOTICES.md` for the full dependency list and licences.
 
 ## License
 
-MIT for the TorReader PDF source published in this repository ([LICENSE](LICENSE)); third-party
-dependencies keep theirs. The 2.5 release binaries are free to use; some 2.5 components (rendering
-engine, compare, OCR pipeline, translation) are not part of the public source.
+MIT for the source published in this repository ([LICENSE](LICENSE)); third-party dependencies keep
+theirs. The release binaries are free to use; the Edit PDF Pro module inside them is not open source.
 
 ## Author
 

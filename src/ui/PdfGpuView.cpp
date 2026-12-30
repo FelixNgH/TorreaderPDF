@@ -536,6 +536,7 @@ QMatrix4x4 PdfGpuView::vectorTransform(int vpW, int vpH, double zoom, QPointF or
 // ── Paint ─────────────────────────────────────────────────────────────────────
 
 void PdfGpuView::paintGL() {
+    ++m_paintSerial;   // selftest markup-lat: moc paint thuc
     // shouldUseVectorOverlay() da bao gom: layer san sang + dung trang + du noi dung (isComplete).
     // Chi co HAI trang thai: lop vector BAT (raster bi bo hoan toan) hoac TAT (chi co raster).
     const bool pureVector = shouldUseVectorOverlay();
@@ -1264,7 +1265,11 @@ void PdfGpuView::requestTiles() {
     const double baseLongPx = qMax(m_lastImage.width(), m_lastImage.height());
     const double longSidePx = qMax(m_pageSizePt.width(), m_pageSizePt.height()) * m_zoom;
     if (baseLongPx > 0 && longSidePx <= baseLongPx * 1.02) {
-        m_sharpPage = -1; m_sharpImage = {};
+        // DE 23/12: anh nen du net ⇒ khong can lop net, NHUNG lop net cung zoom da dan (patch sau Delete) la moi
+        // hon anh nen (anh nen con ban truoc khi xoa). Chi bo lop net khac zoom; cung zoom thi giu.
+        if (!(m_sharpPage == m_pageIndex && !m_sharpImage.isNull() && qAbs(m_sharpScale - m_zoom) < 1e-6)) {
+            m_sharpPage = -1; m_sharpImage = {};
+        }
         update();
         return;
     }
@@ -1345,6 +1350,14 @@ void PdfGpuView::invalidateSharp() {
     m_pendingPatch = QRect();   // BETA-91: yeu cau dan cu khong duoc khop voi lan render sau
     update();
     scheduleTiles();
+}
+
+void PdfGpuView::refreshKeepingSharp() {
+    // Khung net cu van duoc ve (drawSharpRegion chi kiem page/scale), chi yeu cau khung moi ngay.
+    // Khac invalidateSharp: khong xoa anh net, nen trang khong bi nhoe/vo o trong luc cho render.
+    m_pendingPatch = QRect();
+    requestTiles();
+    update();
 }
 
 bool PdfGpuView::renderPending() const {
@@ -2430,6 +2443,13 @@ void PdfGpuView::drawVectorOverlay() {
     }
     const bool viewportOnly = ss < 2 || fboSz.isEmpty();
     const QPointF renderOrigin = viewportOnly ? pageOrigin() : QPointF();
+    // DE 24/12 06h45 muc 2 (chan doan): TORREADER_STROKE_TRACE=1 ghi duong ve net cua lop vector moi khung,
+    // de doi chieu voi anh PDFium khi do do dam. Chi ghi so, khong doi hanh vi.
+    static const bool kStrokeTrace = !qEnvironmentVariableIsEmpty("TORREADER_STROKE_TRACE");
+    if (kStrokeTrace)
+        qInfo().noquote() << "[stroke-trace] path=" << (viewportOnly ? "direct" : "ss") << "ss=" << ss
+                          << "zoom=" << m_zoom << "covFloor=" << m_vecCovFloor << "page=" << m_pageIndex
+                          << "segs=" << m_vecLayer->widths().size() << "tileProg=" << (m_tileProg != nullptr);
     if (!m_tileProg || !m_tileVao || !context()) {
         drawVectorContent(width(), height(), m_zoom, pageOrigin(), dpr);
         return;

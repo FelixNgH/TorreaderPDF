@@ -1,4 +1,5 @@
 #include "ContinuousView.h"
+#include "core/WorkerPriority.h"
 #include "edit/EditRoutes.h"
 #include "ViewCursorPolicy.h"
 #include "ui/ViewPatchRect.h"
@@ -7,6 +8,15 @@
 #include <QDynamicPropertyChangeEvent>
 #include <QDateTime>
 #include <QTime>
+
+// TileView L2: chi bat khi TR_TILEVIEW=1. Khong co co thi ham nay khong lam gi.
+static bool tileViewFlagOn()
+{
+    static const bool on = qEnvironmentVariable("TR_TILEVIEW") != QStringLiteral("0");
+    return on;
+}
+
+bool ContinuousView::tileViewOn() const { return tileViewFlagOn() && m_tv != nullptr; }
 
 // [zoomms] do thoi gian zoom: moc cuon Ctrl gan nhat va co dang cho ve net hay khong.
 static qint64 s_zoomWheelT0 = 0;
@@ -31,18 +41,31 @@ static bool zoomDeferVecEnabled() {
 #include "SharpRenderRegion.h"
 #include "SharpDirtyRegion.h"
 #include "core/EarlyOpen.h"
+#include "core/ThinDownscale.h"
 #include "PageSizeBadge.h"
 #include "LoadingBadge.h"
 #include "ThemeTokens.h"
 #include "BrandTheme.h"
 #include "../core/PdfDocument.h"
 #include "../core/PdfRenderer.h"
+#include "../core/ProcessPools.h"
+#include "../core/PyramidTileRender.h"   // DE 20/12 3e
+#include "../core/TileCachePyramid.h"
 #include "../core/PdfiumLock.h"
+#include "../core/TileBusy.h"
+#include "../core/PageCache.h"
+#include "../core/ThumbnailRenderPool.h"
+#include <QTimer>
+#include <QRunnable>
+#include <QCoreApplication>
+#include <QPointer>
+#include <functional>
 #include "../core/StartupTiming.h"
 #include "../core/DocTaskGate.h"
 #include "../core/PdfCoords.h"
 #include "../core/VectorCacheFile.h"
 #include "../core/TileCacheFile.h"
+#include "../core/TileRenderPdfium.h"
 #include <QFile>
 #include <fpdfview.h>
 #include <fpdf_edit.h>
@@ -58,6 +81,7 @@ static bool zoomDeferVecEnabled() {
 #include <QApplication>
 #include <QDebug>
 #include <QFont>
+#include <QFontDatabase>
 #include <QFontMetrics>
 #include <QOpenGLWidget>
 #include <QOpenGLContext>
@@ -79,23 +103,118 @@ static bool zoomDeferVecEnabled() {
 #endif
 
 extern QMutex s_pdfiumMutex;
+// DE 25/12 20h55: nguong 300 nghin object (cung LOI GIUA). Trang duoi nguong ve thang vung nhin, khong qua tile-server.
+// DE 22/12 (muc 3): trang TU kMinObjects object tro len di tile-server khi zoom (truoc: >200k). Trang 34k object
+// giu s_pdfiumMutex 0,3–28 s trong FPDF_RenderPageBitmap_Start (YEU_CAU_ZOOM_START_LOCK).
+// CEO 26/12 14h38: mot nguon, mot phep thu nho cho ca trang. Vung 30-70 % dung pixel TOI (net manh khong loang
+// thanh xam), dung chung cho moi duong thu nho anh (vung lat, patch, tap). Ngoai khoang hoac sai dinh dang ⇒ Smooth cu.
+static QImage scaleThinAware(const QImage& in, const QSize& to) {
+    return tr::core::thinAwareScale(in, to);   // DE 26/12 15h09: cung nguon voi TileView
+}
+
+static constexpr int kTileZoomMinObjects = 300000;
 
 namespace {
+// DE 20/12 16h58: cong chan doan TR_TILE_DIAG, doc mot lan (khong getenv tren duong zoom nong).
+bool tileDiagOn() { static const bool on = qEnvironmentVariableIsSet("TR_TILE_DIAG"); return on; }
+
 class ContinuousConversionPool final : public QThreadPool {
 public:
     ContinuousConversionPool() {
-        setMaxThreadCount(1);
+        // DE 25/12 19h42 (muc 2, zoom 57->111): 1 luong xep hang lam thu nho trang (4000 px -> 2646 px) doi
+        // 361-1000 ms sau viec khac (log s4.err: queueMs=361). Thu nho chi dung QImage, khong goi PDFium
+        // ⇒ 2 luong an toan; 0,4 s sau doi zoom moi kip ve anh lot.
+        setMaxThreadCount(2);
         setExpiryTimeout(-1);
-        setThreadPriority(QThread::LowPriority);
+        setThreadPriority(tr::core::workerPriority());
     }
 };
 
 QThreadPool* continuousConversionPool() {
     // Keep admission, conversion and future completion above Idle. Jobs own
-    // their QImages and this pool joins before its process-lifetime teardown.
-    static ContinuousConversionPool pool;
-    return &pool;
+    // their QImages. DE 22/12: pool song suot tien trinh (core/ProcessPools.h), khong static-destroy.
+    static QThreadPool* const pool = [] {
+        auto* p = new ContinuousConversionPool;
+        tr::core::registerProcessPool(p);
+        return static_cast<QThreadPool*>(p);
+    }();
+    return pool;
 }
+
+// DE 20/12 17h15: pool RIENG cho ghep o cache (khong xep sau cac viec nen khac cua global pool).
+QThreadPool* tileComposePool() {
+    static QThreadPool* const pool = [] {
+        auto* p = new QThreadPool;
+        p->setMaxThreadCount(2);
+        p->setExpiryTimeout(-1);
+        tr::core::registerProcessPool(p);
+        return p;
+    }();
+    return pool;
+}
+}
+
+// DE 20/12 17h30: trang nang (primary) da co cache du ca trang o muc zoom newZoom.
+// CEO 22/12: stat ~266 tep o moi muc chay o luong nen; ket qua ghi vao m_wholeCachedOk tren UI.
+void ContinuousView::prewarmWholeCached(int page)
+{
+    if (tileViewFlagOn()) return;   // TileView: khong kho anh trang cu
+    if (!m_doc || !m_renderer || page < 0 || page >= m_pageCount) return;
+    const QString pdf = m_doc->filePath();
+    if (pdf.isEmpty() || m_pyramidMd5Path != pdf || m_pyramidMd5.isEmpty()) return;
+    const int n = m_renderer->pageObjectCount(page);
+    if (n != 0 && !tr::core::isHeavyPage(n)) return;
+    const QString md5 = m_pyramidMd5;
+    const QString probed = md5 + QLatin1Char('|') + QString::number(page);
+    if (m_wholeCachedProbed.contains(probed)) return;
+    m_wholeCachedProbed.insert(probed);
+    const QSizeF pts = m_doc->pageSize(page);
+    QPointer<ContinuousView> guard(this);
+    QtConcurrent::run(tileComposePool(), [guard, md5, page, pts, probed] {
+        const QDir dir(tr::core::pyramidCacheRoot());
+        QStringList ok;
+        bool all = true;
+        for (const int dpi : tr::core::kPyramidDpi) {
+            const double z = dpi / 72.0;
+            const tr::core::PyramidCover cov = tr::core::pyramidCoverFor(pts, z, QRect(0, 0, qRound(pts.width() * z), qRound(pts.height() * z)));
+            bool du = cov.dpi == dpi && !cov.tiles.isEmpty();
+            for (const auto& rc : cov.tiles) {
+                if (!du) break;
+                du = QFileInfo::exists(dir.filePath(tr::core::pyramidTileFileName(md5, page, dpi, rc.first, rc.second)));
+            }
+            if (du) ok << md5 + QLatin1Char('|') + QString::number(page) + QLatin1Char('|') + QString::number(dpi);
+            else all = false;
+        }
+        if (!guard) return;
+        QMetaObject::invokeMethod(guard.data(), [guard, ok, all, probed] {
+            if (!guard) return;
+            for (const QString& k : ok) guard->m_wholeCachedOk.insert(k);
+            if (!all) guard->m_wholeCachedProbed.remove(probed);   // o con dang dung: lan dung yen sau kiem lai
+        }, Qt::QueuedConnection);
+    });
+}
+
+bool ContinuousView::wholePageCachedAt(int page, double newZoom, bool allowDisk) const
+{
+    if (!m_doc || !m_renderer || page < 0 || newZoom <= 0.0) return false;
+    { const int n = m_renderer->pageObjectCount(page); if (n != 0 && !tr::core::isHeavyPage(n)) return false; }   // 0 = chua biet (giong requestRegionOrCache)
+    if (m_renderer->pageAnnotDirty(page)) return false;
+    const QString pdf = m_doc->filePath();
+    if (pdf.isEmpty() || m_pyramidMd5Path != pdf || m_pyramidMd5.isEmpty()) return false;   // md5 chua tinh: khong doan
+    const QSizeF pts = m_doc->pageSize(page);
+    const int w = qRound(pts.width() * newZoom), h = qRound(pts.height() * newZoom);
+    if (w <= 0 || h <= 0) return false;
+    const tr::core::PyramidCover cov = tr::core::pyramidCoverFor(pts, newZoom, QRect(0, 0, w, h));
+    if (cov.dpi <= 0 || cov.tiles.isEmpty()) return false;
+    const QString key = m_pyramidMd5 + QLatin1Char('|') + QString::number(page) + QLatin1Char('|') + QString::number(cov.dpi);
+    if (m_wholeCachedOk.contains(key)) return true;   // da kiem tra dia truoc do: khong stat lai ~266 tep tren UI
+    if (!allowDisk) return false;                      // DE 21/12 muc 2: duong wheel khong stat tep (~28 ms/266 tep)
+    const QDir dir(tr::core::pyramidCacheRoot());
+    for (const auto& rc : cov.tiles)
+        if (!QFileInfo::exists(dir.filePath(tr::core::pyramidTileFileName(m_pyramidMd5, page, cov.dpi, rc.first, rc.second))))
+            return false;
+    m_wholeCachedOk.insert(key);
+    return true;
 }
 
 // ── Constructor / Destructor ──────────────────────────────────────────────────
@@ -128,7 +247,12 @@ ContinuousView::ContinuousView(QWidget* parent)
     // 350 ms thay vi 150: moi nac zoom lam huy va render lai CA TRANG (ban ve A1 ~43 MB),
     // 150 ms qua ngan nen zoom lien tiep la render chong nhau => giat. Cho cu chi zoom
     // dung han roi moi render mot lan duy nhat.
-    m_zoomTimer->setInterval(350);
+    // DE 20/12 muc 2: TR_ZOOM_DEBOUNCE_MS de do thu nghiem (mac dinh 350 = hanh vi cu, khong doi).
+    {
+        const int dbMs = qEnvironmentVariableIntValue("TR_ZOOM_DEBOUNCE_MS");
+        m_zoomDebounceMs = dbMs >= 50 && dbMs <= 2000 ? dbMs : 350;
+        m_zoomTimer->setInterval(m_zoomDebounceMs);
+    }
     connect(m_zoomTimer, &QTimer::timeout, this, [this] {
         emit zoomChanged(m_zoom);
         // Re-request all visible pages at the new zoom level now that the
@@ -148,6 +272,8 @@ ContinuousView::ContinuousView(QWidget* parent)
                                   if (p != m_lastEmittedPage) {
                                       m_lastEmittedPage = p;
                                       emit pageChanged(p);
+                                      // DE 26/12 (muc 2): trang thanh trang dang xem ⇒ nap truoc trong tien trinh phu.
+                                      if (m_thumbPool && !m_thumbPoolOff) m_thumbPool->setFocusPage(p);
                                   }
                                   ensureVectorLayers();
                                   if (m_vecBuildTimer) m_vecBuildTimer->start();
@@ -163,7 +289,7 @@ ContinuousView::ContinuousView(QWidget* parent)
     m_vecBuildTimer = new QTimer(this);
     m_vecBuildTimer->setSingleShot(true);
     m_vecBuildTimer->setInterval(700);
-    connect(m_vecBuildTimer, &QTimer::timeout, this, [this] { buildPrimaryVectorLayer(); });
+    connect(m_vecBuildTimer, &QTimer::timeout, this, [this] { if (tileViewOn()) return; buildPrimaryVectorLayer(); });
 
     // Sharp-region overlay is no longer needed (full-page renders at zoom resolution)
 
@@ -172,7 +298,16 @@ ContinuousView::ContinuousView(QWidget* parent)
     m_contSettleTimer = new QTimer(this);
     m_contSettleTimer->setSingleShot(true);
     m_contSettleTimer->setInterval(400);
+    m_prewarmTimer = new QTimer(this);
+    m_prewarmTimer->setSingleShot(true);
+    m_prewarmTimer->setInterval(200);
+    connect(m_prewarmTimer, &QTimer::timeout, this, [this] { if (tileViewOn()) return; prewarmNeighborRegions(); });
     connect(m_contSettleTimer, &QTimer::timeout, this, &ContinuousView::settlePrimaryPage);
+    // DE 24/12 19h40: nhip xin lai anh lon con no (chi chay khi m_imgDebt con phan tu).
+    m_imgDebtTimer = new QTimer(this);
+    m_imgDebtTimer->setSingleShot(true);
+    m_imgDebtTimer->setInterval(800);
+    connect(m_imgDebtTimer, &QTimer::timeout, this, [this]() { if (tileViewOn()) return; serviceImgDebt(); });
 
 // Sharp-region timer: debounced 180ms, requests crisp overlay for the primary
      // page when zoom is high enough that the base page image is being upscaled.
@@ -185,12 +320,15 @@ ContinuousView::ContinuousView(QWidget* parent)
      m_fullRegionTimer = new QTimer(this);
      m_fullRegionTimer->setSingleShot(true);
      m_fullRegionTimer->setInterval(2500);   // chot an toan: loi giua mat tich (khong ve ve, khong tra rong) ⇒ van xin ca vung. KHONG ngan hon: ca vung moi huy loi dang ve ⇒ may tai nang lam net cham gap doi
-     connect(m_fullRegionTimer, &QTimer::timeout, this, [this] { requestFullRegionNow(); });
+     connect(m_fullRegionTimer, &QTimer::timeout, this, [this] { if (tileViewOn()) return; requestFullRegionNow(); });
      connect(m_sharpTimer, &QTimer::timeout, this, [this]() {
-           if (!m_renderer || m_pageCount == 0) {
-               qDebug() << "[perf] cont sharp request SKIP reason=chuaCoTaiLieu";
-               return;
-           }
+            if (tileViewFlagOn()) return;   // TileView: khong xin vung net cu
+            if (!m_renderer || m_pageCount == 0) {
+                qDebug() << "[perf] cont sharp request SKIP reason=chuaCoTaiLieu";
+                return;
+            }
+            // DE 25/12 B1 (N3): moi trang dang thay (khong chi trang giua) xin vung net cua minh.
+            requestSideSharpRegions();
            // 🔴🔴 SUA 2026-09-01 — GOC CUA "Continuous mo cam sau khi zoom".
            // `setZoom` dat m_primaryPage = -1 (chua biet trang nao o giua). Bo hen gio lam net
            // ban 180 ms sau do, thay -1 thi BO LUON — ma no la hen gio MOT LAN, khong thu lai.
@@ -260,12 +398,31 @@ ContinuousView::ContinuousView(QWidget* parent)
            // chỉ có vector / vẽ lỗi vẫn có vùng nét, không đói.
             // [zoomms] Tran 40 nhip ap cho CA dieu kien (truoc day nhanh activeGen/downscale
             // khong co tran ⇒ trang chinh bi giu sau khoa PDFium (7-8 s) lam hoan vung net vo han).
-            // [zoomms] Tran nhip hoan vung net: mac dinh 40 (hanh vi cu). TR_ZOOM_SHARP_DEFER_MAX=<n> de thu nghiem.
+            // [zoomms] Tran nhip hoan vung net. DE 20/12 muc 2 (do --zoomscroll-probe, SITE PLAN 46 MB, 30 buoc):
+            // 40 nhip: sharp ket thuc p95 4397 ms, net p95 8000 (2 buoc khong on dinh);
+            // 10 nhip: sharp p95 1257 ms, net p95 3864 ms, khung p95 22.3 ms; 1 nhip: net p95 3354 nhung khung p95 34.9.
+            // Chon 10 (can bang). TR_ZOOM_SHARP_DEFER_MAX=<n> de thu nghiem.
             static const int sharpDeferMax = [] {
                 const int v = qEnvironmentVariableIntValue("TR_ZOOM_SHARP_DEFER_MAX");
-                return v > 0 ? v : 40;
+                return v > 0 ? v : 10;
             }();
-            if (nenCoPx <= 0.0 && m_sharpDefer < sharpDeferMax
+            // DE 20/12 muc 2 phan 2 (thu nghiem TR_ZOOM_CACHE_NOWAIT=1, mac dinh TAT): trang nang
+            // (>200k doi tuong) KHONG cho anh nen cua trang chinh; sharp di thang qua requestRegionOrCache
+            // (ghep o kim tu thap neu co). Tranh hoan 10 nhip (~1 s) doi PDFium ve ca trang.
+            // DE 21/12: MAC DINH BAT (do: cache day, median nét 1,4 s -> 0,4 s; cache trong median 3,6 s -> ~2,6 s,
+            // khung max 46 ms). TR_ZOOM_CACHE_NOWAIT=0 de tat.
+            static const bool cacheNoWait = [] {
+                if (qEnvironmentVariableIsEmpty("TR_ZOOM_CACHE_NOWAIT")) return true;
+                return qEnvironmentVariableIntValue("TR_ZOOM_CACHE_NOWAIT") > 0;
+            }();
+            // DE 20/12 (probe 16h58+): trang chua dem object (count=0) ma ca trang da du o tren dia ⇒ cung khong hoan
+            // (truoc day chi xet isHeavyPage(count) ⇒ 10 nhip hoan ~1 s moi buoc dau, net p95 1283 ms).
+            // DE 25/12 (B1.1): trang chua dem object (chua biet so net) coi la NANG toi khi dem xong.
+            const bool heavyNoWait = cacheNoWait
+                && (tr::core::isHeavyPage(m_renderer->pageObjectCount(pgPrimary))
+                    || !m_renderer->pageObjectCountKnown(pgPrimary)
+                    || (m_renderer->pageObjectCount(pgPrimary) == 0 && wholePageCachedAt(pgPrimary, m_zoom)));
+            if (nenCoPx <= 0.0 && !heavyNoWait && m_sharpDefer < sharpDeferMax
                 && (m_renderer->isContinuousPageActive(pgPrimary)
                     // PDFium can finish before the background conversion has
                     // installed its page bitmap. Wait for that bitmap too:
@@ -287,24 +444,43 @@ ContinuousView::ContinuousView(QWidget* parent)
                return;
            }
            m_sharpDefer = 0;
+           // DE 20/12 muc 2 (phan 2, thu nghiem): VUNG NHIN TRUOC. Khi anh nen trang chinh chua du net
+           // va luot ve CA TRANG dang bay, huy luot ca trang de vung nhin ở DPI dich duoc PDFium ranh khoa.
+           // Trang con lai se duoc xin lai khi cuon/zoom tiep. Mac dinh TAT; bat bang TR_ZOOM_REGION_FIRST=1.
+           static const bool regionFirst = qEnvironmentVariableIntValue("TR_ZOOM_REGION_FIRST") > 0;
+           if (regionFirst && nenCoPx < canCoPx * 1.02 && m_renderer->isContinuousPageActive(pgPrimary)) {
+               m_renderer->cancelContinuousPage(pgPrimary);
+               m_pendingRenderScale.remove(pgPrimary);
+               m_continuousRequested.remove(pgPrimary);
+               qDebug().noquote() << "[zoomms] region-first: huy luot ca trang page=" << pgPrimary;
+           }
            if (s_zoomPending)   // [zoomms] moc chan doan: sharp request thuc su chay (sau hoan)
                qDebug().noquote() << "[zoomms] sharp request ms=" << (QDateTime::currentMSecsSinceEpoch() - s_zoomWheelT0);
            // VUNG SAC NET CHU THICH NGOAI: lam TRUOC nhanh lam net anh NEN duoi day, vi
            // nhanh do tu bo qua khi anh nen "da du" (dung ca khi nen la VECTOR — lop vector
            // khong chua annotation nen no khong biet lop bu dang nhoe). Xem requestForeignAnnotRegion.
-           requestForeignAnnotRegion();
-           if (nenCoPx >= canCoPx * 1.02) {
-    m_sharpPage = -1;
-    m_sharpPixmap = {};
-               qDebug() << "[perf] cont sharp request SKIP reason=anhNenDaDu"
-                        << "nenCo=" << nenCoPx << "canCo=" << canCoPx << "longSidePx=" << longSidePx;
-             return;
-         }
+           // DE 25/12 19h28 (4): chay SAU vung net (queue sau luot dispatch hien tai), khong chen truoc.
+           QTimer::singleShot(0, this, [this] { requestForeignAnnotRegion(); });
+            // DE 25/12 16h27: chi SKIP khi lop net DA VE DUNG m_zoom (cung trang). Anh nen to hon can
+            // KHONG phai "du net": anh co nen co nét thanh xam sau khi co lai. Luon xin vung nhin dung ti le.
+            const bool sharpDungZoom = sharpCurrentFor(pgPrimary);
+            if (nenCoPx >= canCoPx * 1.02 && sharpDungZoom) {
+                qDebug() << "[perf] cont sharp request SKIP reason=anhNenDaDu"
+                         << "nenCo=" << nenCoPx << "canCo=" << canCoPx << "longSidePx=" << longSidePx;
+                return;
+            }
          int scrollX = horizontalScrollBar()->value();
          int scrollY = verticalScrollBar()->value();
     int vpW = viewport()->width();
     int vpH = viewport()->height();
          int pg = m_primaryPage;
+         // DE 24/12 09h55 (b): trang co anh trang da va (hoac dang va) va anh du diem ⇒ khong xin lop net 0,39x.
+         // DE 25/12 16h27: chi khi lop net da dung zoom hien tai.
+         if (pg >= 0 && sharpDungZoom && m_sharpPage == pg
+             && (m_pendingImgPatchPage == pg || pageImageDpiOk(pg))) {
+             qDebug() << "[perf] cont sharp request SKIP reason=anhTrangDaVa page=" << pg;
+             return;
+         }
          int pL = pageLeftX(pg);
          int pT = pageTopY(pg);
          int visL = qMax(scrollX, pL);
@@ -315,27 +491,77 @@ ContinuousView::ContinuousView(QWidget* parent)
              qDebug() << "[perf] cont sharp request SKIP reason=emptyRegion";
              return;
          }
-          QRect regionPx=tr::ui::sharpRenderRegion(QRect(visL-pL,visT-pT,visR-visL,visB-visT),
-                                                 QSize(pageW(pg),pageH(pg)));
+         // DE 25/12 20h44 TANG 1: xin DUNG vung nhin +64 px moi canh (kep theo trang). Ban 19h28 xin ca trang
+         // khi chua co lop net dung zoom (commit 0fcaa0be1); ban nay bo nhanh do de khong xin vung 1,3x vung nhin.
+         const QRect visPage(visL-pL, visT-pT, visR-visL, visB-visT);
+         const QRect regionPx = tr::ui::sharpRenderRegion(visPage.adjusted(-64, -64, 64, 64),
+                                                          QSize(pageW(pg), pageH(pg)));
          // Da co vung net cung trang/ti le bao tron vung nhin ⇒ khong lam lai.
-         if (m_sharpPage == pg && qAbs(m_sharpScale - m_zoom) < 1e-9 && !m_sharpPixmap.isNull()
-             && m_sharpRegion.contains(regionPx)) {
+          // DE 25/12 17h40 (3): so NOI DUNG (sharpCurrentFor), khong chi ti le; lop net cu khong duoc coi la du.
+          if (sharpCurrentFor(pg) && m_sharpRegion.contains(regionPx)) {
              qDebug() << "[perf] cont sharp request SKIP reason=vungNetDaBaoTrum";
              return;
          }
-         qDebug() << "[perf] cont sharp request page=" << pg << "scale=" << m_zoom << "region=" << regionPx;
+         // DE 24/12 14h45 (muc b): yeu cau anh trang o ti le LON (sau phong lai) dang bay ⇒ dung xin vung sharp 0,39x:
+         // khac ti le se huy yeu cau lon (cancelContinuous) va trang cu hien thumbnail thay vi anh net.
+         if (pg >= 0) {
+             const auto bigIt = m_pageSrcScale.constFind(pg);
+             const auto pendIt = m_pendingRenderScale.constFind(pg);
+             if (bigIt != m_pageSrcScale.cend() && pendIt != m_pendingRenderScale.cend()
+                 && qAbs(bigIt->second - m_zoom) <= 1e-9 && qAbs(pendIt.value() - bigIt->first) <= 1e-6) {
+                 qDebug() << "[perf] cont sharp request SKIP reason=anhLonDangBay page=" << pg;
+                 return;
+             }
+         }
+          qDebug() << "[perf] cont sharp request page=" << pg << "scale=" << m_zoom << "region=" << regionPx;
+          // DE 25/12 17h40 (rao vong lap): cung khoa (noi dung, chu thich, zoom, dpr, vung) da hen trong 2 s va chua
+          // co lop net ⇒ khong hen them. Dung yen 5 s khong sinh them yeu cau ve.
+          {
+              const quint64 kHash = m_renderer ? m_renderer->pageContentHash(pg) : 0;
+              const quint64 kRev = m_renderer ? m_renderer->annotRevision(pg) : 0;
+              const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+              if (m_sharpAsk.page == pg && m_sharpAsk.hash == kHash && m_sharpAsk.rev == kRev
+                  && qAbs(m_sharpAsk.zoom - m_zoom) < 1e-9 && qAbs(m_sharpAsk.dpr - dpr) < 1e-9
+                  && m_sharpAsk.region == regionPx && nowMs - m_sharpAsk.ms < 2000
+                  && m_renderer && m_renderer->regionBusyFor(pg)) {   // YEU_CAU_CUON_1942: renderer da huy/bo qua ⇒ khong chan
+                  qDebug() << "[perf] cont sharp request SKIP reason=daHenCungKhoa page=" << pg;
+                  // DE 25/12 (muc 3 / buoc 3): yeu cau truoc da bi huy ⇒ KHONG duoc bo mat. Hen xin lai dung luc het
+                  // cua so 2 s, neu trang van dang nhin va chua co lop net dung (neu khong, 4trang khong bao gio net).
+                  const qint64 conLai = qMax<qint64>(50, 2000 - (nowMs - m_sharpAsk.ms));
+                  QTimer::singleShot(int(conLai), this, [this, pg] {
+                      if (pageVisible(pg) && m_primaryPage == pg && !sharpCurrentFor(pg)) m_sharpTimer->start();
+                  });
+                  return;
+              }
+              m_sharpAsk = SharpAsk{pg, kHash, kRev, m_zoom, dpr, regionPx, nowMs};
+          }
+
          // DB-ZOOMNET (D): vung lon ⇒ xin LOI GIUA truoc (render ~38% dien tich), ca vung sau khi loi xong.
-         if (qint64(regionPx.width()) * regionPx.height() > 600000) {
+         // DE 20/12 17h45: trang nang du o cache cho ca trang ⇒ ghep CA VUNG ngay (khong loi giua, khong cho 2,5 s).
+         // DE 25/12 19h05 B2: trang < 300 nghin vat (0 = chua biet) thi BO loi giua: ca vung ngay.
+         const int nObjPg = m_renderer ? m_renderer->pageObjectCount(pg) : 0;
+         // DE 25/12 19h05 B2.2: cung bo khi vung net cua trang nay DANG BAY (lõi giữa chia đôi chỉ làm chậm).
+         const bool sharpBay = m_sharpFlightPage == pg && QDateTime::currentMSecsSinceEpoch() - m_sharpFlightMs < 2000;
+         if (qint64(regionPx.width()) * regionPx.height() > 600000 && nObjPg >= 300000 && !sharpBay && !wholePageCachedAt(pg, m_zoom)) {
              const int cw = regionPx.width() * 62 / 100, ch = regionPx.height() * 62 / 100;
              const QRect core(regionPx.center().x() - cw / 2, regionPx.center().y() - ch / 2, cw, ch);
              m_pendFullPage = pg; m_pendFullScale = m_zoom; m_pendFullRect = regionPx; m_pendCoreRect = core;
              m_fullRegionTimer->start();
              qDebug() << "[perf] cont sharp request LOI GIUA page=" << pg << "core=" << core;
-             emit regionNeeded(pg, m_zoom, core);
-         } else {
-             m_pendFullPage = -1;
-             emit regionNeeded(pg, m_zoom, regionPx);
-         }
+             requestRegionOrCache(pg, m_zoom, core);
+          } else {
+              m_pendFullPage = -1;
+              // DE 25/12 20h44 (C): lop net cu dung dung zoom ⇒ chi xin DAI THIEU lon nhat (dan vao lop cu sau nay).
+              QRect xin = regionPx;
+              if (sharpCurrentFor(pg)) {
+                  const QRect dai = tr::ui::largestMissingStrip(m_sharpRegion, regionPx);
+                  if (!dai.isEmpty() && tr::ui::stripUnionExact(m_sharpRegion, dai)) {
+                      xin = dai;
+                      qDebug().noquote() << "[perf] cont sharp request DAI page=" << pg << "dai=" << dai << "vung=" << regionPx;
+                  }
+              }
+              requestRegionOrCache(pg, m_zoom, xin);
+          }
      });
 
      // Retry timer for primary page when rendering is skipped due to maxConcurrent limit.
@@ -347,12 +573,21 @@ ContinuousView::ContinuousView(QWidget* parent)
      m_retryTimer = new QTimer(this);
      m_retryTimer->setInterval(300);
     connect(m_retryTimer, &QTimer::timeout, this, [this] {
+        if (tileViewOn()) { m_retryTimer->stop(); return; }   // DE 26/12 00h58: TileView lo ve, khong retry duong cu
         if (!m_renderer || m_pageCount == 0 || m_primaryPage < 0) return;
         // Da co anh hoac da co lop vector => khong can thu lai nua.
         if (m_pageImages.contains(m_primaryPage) || vectorWillRender(m_primaryPage)) {
             m_retryTimer->stop();
             m_retryTimer->setProperty("tries", 0);
             syncUrgentPrimary();
+            return;
+        }
+        // DE 21/12: trang nang da co NET dung muc zoom (ghep tu cache kim tu thap, onRegionReady)
+        // thi khong con gi de cho: khong xin lai (moi lan xin = mot lan ghep + repaint thua).
+        if (m_renderer->pageIsHeavy(m_primaryPage) && m_sharpPage == m_primaryPage
+            && qAbs(m_sharpScale - m_zoom) < 1e-9 && !m_sharpPixmap.isNull()) {
+            m_retryTimer->stop();
+            m_retryTimer->setProperty("tries", 0);
             return;
         }
         // 🔴 0928 LƯỢT 18 (VIỆC 1): do log that — moi dong "RETRY primary" deu co
@@ -383,6 +618,10 @@ ContinuousView::ContinuousView(QWidget* parent)
         m_retryTimer->setInterval(qMin(300 * (1 << tries), 4000));   // lui dan 0.6/1.2/2.4/4/4...s
         qDebug().noquote() << "[cont] RETRY primary page=" << m_primaryPage << " zoom=" << m_zoom
                            << "lan=" << tries;
+        if (tileDiagOn())
+            qDebug().noquote() << "[cont] RETRY tileReq=" << m_tileReqCount
+                               << "msSinceTileReq=" << (m_tileReqCount ? m_tileReqClock.elapsed() : -1);
+        m_tileReqCount = 0;
         // LƯỢT 18: entry cu trong m_pendingRenderScale chinh la thu chan "SKIP
         // duplicate" — xoa de lenh dat lai THAT SU di toi renderer (khong con
         // duong nao xoan bo: khong co luot nao dang bay o day, da kiem phia tren).
@@ -424,7 +663,7 @@ ContinuousView::ContinuousView(QWidget* parent)
      });
 
      m_vecPool.setMaxThreadCount(1);
-     m_vecPool.setThreadPriority(QThread::LowPriority);   // DB-ZOOMNET: nhuong UI (xem PdfRenderer ctor)
+     m_vecPool.setThreadPriority(tr::core::workerPriority());   // DB-ZOOMNET: nhuong UI (xem PdfRenderer ctor)
      m_vecPool.setExpiryTimeout(30000);
 
      // The offscreen platform has no OpenGL context. Keep the default QWidget
@@ -443,6 +682,10 @@ ContinuousView::ContinuousView(QWidget* parent)
 
 ContinuousView::~ContinuousView()
 {
+     // TileView L2: dung luong ve TileView truoc khi tai lieu/renderer cua view nay bi huy.
+     m_tv.reset();
+     m_tvDoc = nullptr;
+     m_revUndo.clear(); m_revRedo.clear(); publishMainVisibleReady();
      // 🔴 0928 LƯỢT 14: bật cờ huỷ TRƯỚC `waitForDone()` vô hạn. Mọi
      // `VectorLayer::build` của view này kiểm tra cờ ở đầu mỗi lát ⇒ dừng ở ranh
      // giới lát kế tiếp (≤ 40 ms) thay vì để lượt thoát chậm `--thoat-cham` treo
@@ -496,6 +739,7 @@ void ContinuousView::settlePrimaryPage()
     // 🔴 2026-08-31: cuon da DUNG => tu gio moi cho phep dung lop vector.
     m_vecBuildArmed = true;
     m_vecTriedNoCache.clear();
+    prewarmWholeCached(pageAtCenter());
     // Doi lai visuals cho moi trang dang nhin thay. Sau mot lan zoom, moi viec dang bay
     // bi huy nen khong con su kien nao keo markup ve — day la luoi an toan cho no.
     for (int i = 0; i < m_pageCount; ++i)
@@ -534,7 +778,8 @@ void ContinuousView::settlePrimaryPage()
     // (log_ab_after_3): settle bắn khi renderer chưa có doc ⇒ "cont SKIP page= 0
     // reason=noDoc" — lượt vẽ THẬT rơi vào nhịp RETRY 300 ms sau ⇒ mở trang 595 ms.
     // Nay hẹn lại 20 ms (tối đa 50 nhịp = 1 s) cho tới khi doc mở xong.
-    if (m_firstRasterPending && (!m_doc || !m_doc->isOpen()) && m_firstRasterWait < 50) {
+    // DE 22/12 23h55 (muc 0): renderer chua gan tai lieu thi yeu cau vung bi bo im lang ⇒ cung cho.
+    if (m_firstRasterPending && (!m_doc || !m_doc->isOpen() || !m_renderer->documentOpen()) && m_firstRasterWait < 50) {
         ++m_firstRasterWait;
         m_contSettleTimer->start(20);
         return;
@@ -547,6 +792,8 @@ void ContinuousView::settlePrimaryPage()
         && zit.value() >= m_zoom - 1e-9 && zit.value() <= m_zoom * 1.6) {
         qDebug() << "[perf] cont settle SKIP reason=anhDungZoom page=" << m_primaryPage
                  << "scale=" << zit.value() << "zoom=" << m_zoom;
+        // DE 23/12 22h42 (muc 2): anh cu chi la anh thu nho; vung dang xem phai duoc xin net o zoom dich.
+        if (!hasSharpRegion(m_primaryPage)) requestVisibleSharpRegion();
         requestNeighborPages();
         return;
     }
@@ -561,7 +808,29 @@ void ContinuousView::settlePrimaryPage()
             return;
         }
     }
-    qDebug() << "[perf] cont settle timeout — rendering primary page=" << m_primaryPage;
+    // DE 20/12 16h58 (probe): trang NANG da co anh (cu, dang phong to) ma ca trang chua co cache ⇒ vong settle
+    // se xin PDFium ve CA TRANG trong UI, giu s_pdfiumMutex 25–40 s (ProgressiveRenderTask::Start). Bo qua
+    // luot do; vung nhin net van do sharp lo. Trang chua co anh gi thi giu duong cu.
+    if (tr::core::heavySettleDraw(m_renderer->pageIsHeavy(m_primaryPage), m_pageImages.contains(m_primaryPage) || hasSharpRegion(m_primaryPage))
+            == tr::core::HeavySettleDraw::KeepOldImage) {
+        qDebug() << "[perf] cont settle SKIP reason=trangNangCoAnhCu page=" << m_primaryPage;
+        m_firstRasterPending = false;
+        m_firstRasterWait    = 0;
+        requestNeighborPages();
+        return;
+    }
+    if (tileViewOn()) {   // DE 26/12 00h58: TileView lo ve; khong xin PDFium ve ca trang
+        m_firstRasterPending = false;
+        m_firstRasterWait    = 0;
+        m_primaryRequested   = true;
+        return;
+    }
+    qDebug() << "[perf] cont settle timeout — rendering primary page=" << m_primaryPage
+             << "[cold] known=" << m_renderer->pageObjectCountKnown(m_primaryPage)
+             << "objs=" << m_renderer->pageObjectCount(m_primaryPage)
+             << "heavy=" << m_renderer->pageIsHeavy(m_primaryPage)
+             << "img=" << m_pageImages.contains(m_primaryPage)
+             << "sharp=" << hasSharpRegion(m_primaryPage);
     m_firstRasterPending = false;   // TR-AG4: trang đầu đã tới lượt — hạ cờ Ở ĐÂY
     m_firstRasterWait    = 0;
     if (vectorWillRender(m_primaryPage)) {
@@ -578,6 +847,10 @@ void ContinuousView::settlePrimaryPage()
             if (p == m_primaryPage || !pageVisible(p) || pageImageMatchesZoom(p)) continue;
             if (m_renderer && m_renderer->isContinuousPageActive(p)) continue;
             if (vectorWillRender(p)) continue;
+            // DE 22/12 (muc 2): trang nang vua (>40k object, vd. trang 1 = 49 333) ve trong tien trinh chinh GIU
+            // s_pdfiumMutex 4–10 s (do: [lockhold] 9570 at ProgressiveRenderTask::Continue). Trong luc zoom khong xin;
+            // requestNeighborPages xin lai sau khi zoom dung (3 s khong zoom).
+            if (m_renderer && m_renderer->pageObjectCountKnown(p) && m_renderer->pageObjectCount(p) > 40000) continue;
             qDebug().noquote() << "[zoomms] visible-missing request page=" << p;
             requestContinuousRender(p, m_zoom);
         }
@@ -588,6 +861,16 @@ void ContinuousView::setDocument(PdfDocument* doc, PdfRenderer* renderer,
                                  const QHash<int, QList<AnnotVisual>>* visualsSrc,
                                  QHash<int, std::shared_ptr<VectorLayer>>* vecStore)
 {
+    ++m_docSerial;
+    // DE 27/12 (loi 10, goc): m_tv va pool cua TEP CU van song den lan syncTileView ke tiep. Neu khong tang
+    // the he ngay tai day, anh thumbnail muon cua tep cu van phat ra va MainWindow (so okDoc voi tai lieu
+    // HIEN TAI cua view, da la tep moi) nhan nham => thumbnail sai tep. Tang the he => moi ket qua cu bi bo.
+    ++m_tvGen;
+    ++m_thumbPoolGen;
+    // DE 27/12 (muc 2): danh sach trang cot thu nho cua tep cu khong duoc dan pool cua tep moi;
+    // cot thu nho se gui lai danh sach cua tep moi qua setThumbWish.
+    m_thumbWishPages.clear();
+    m_thumbDirect.clear();
     m_drawPage = -1;
     m_drawPoints.clear();
     // Clear any text selection when document changes
@@ -616,7 +899,7 @@ void ContinuousView::setDocument(PdfDocument* doc, PdfRenderer* renderer,
     m_vecBuildStart.clear();
     m_rasterOnlyPages.clear();
     m_thumbRequested.clear();
-    m_pageLowRes.clear();
+    m_pageLowRes.clear(); m_pageLowResStale.clear();
     m_pagePreview.clear(); m_pagePreviewMs.clear(); m_pagePreviewInk.clear();
     if (m_retryTimer) m_retryTimer->stop();
     m_pickCandidate = false;
@@ -649,12 +932,13 @@ void ContinuousView::setDocument(PdfDocument* doc, PdfRenderer* renderer,
         m_pendingRenderScale.clear();
         m_continuousPageReadyConn = connect(
             m_renderer, &PdfRenderer::continuousPageReady,
-            this, [this](int idx, QImage img, double renderedScale) {
-                acceptContinuousImage(idx, img, renderedScale);   // LƯỢT 36: thu nho xuong nen
+            this, [this](int idx, QImage img, double renderedScale, quint64 contentHash, quint64 annotRev) {
+                acceptContinuousImage(idx, img, renderedScale, contentHash, annotRev);   // LƯỢT 36: thu nho xuong nen
             });
         m_regionReadyConn = connect(
             m_renderer, &PdfRenderer::regionReady,
             this, [this](int pageIndex, double scale, QRect regionPx, QImage img) {
+                if (!img.isNull()) m_editTempSharpPages.remove(pageIndex);   // DE 23/12 muc 1: anh net truc tiep da ve
                 onRegionReady(pageIndex, scale, regionPx, img);
             });
         m_regionFailedConn = connect(
@@ -678,7 +962,10 @@ void ContinuousView::setDocument(PdfDocument* doc, PdfRenderer* renderer,
     }
 
     m_sharpPage = -1;
+
+    m_sharpTemp = false;
     m_sharpPixmap = {};
+    m_sharpSide.clear();
     // 🔴 LƯỢT 33d (J): TAI LIEU MOI GAN (nhanh dung chung anh o tren khong toi day) —
     // trang dau cua tab vua mo la uu tien cao nhat, khong co cuoc cuon nao de
     // debounce: cache-miss lech settle 400 ms ⇒ ve ngay sau 30 ms.
@@ -709,6 +996,13 @@ if (m_vgrInit) {
     m_pageImages.clear();
     m_pageImageZoom.clear();
     m_pageImageViewZoom.clear();
+    m_pageImageContentHash.clear();
+    m_pageImageAnnotRev.clear();
+    m_contentStash.clear();
+    m_contBigScale.clear();
+    m_pageSrcScale.clear();
+    m_imgDebt.clear();   // DE 24/12 19h40: mo tep khac ⇒ khong con no anh lon cua tep cu
+    m_tempText.clear();
     m_continuousRequested.clear();
     m_pendingRenderScale.clear();
     // LÁT B 09/02: bo `m_vecStore->clear()` — do la kho cua tai lieu (DocTab), khong phai
@@ -731,6 +1025,7 @@ if (m_vgrInit) {
     if (!m_doc || !m_doc->isOpen()) {
         m_pageCount = 0;
         m_pageSizePt.clear();
+        syncTileView();
         rebuildLayout();
         viewport()->update();
         return;
@@ -740,17 +1035,19 @@ if (m_vgrInit) {
     m_pageSizePt.resize(m_pageCount);
     for (int i = 0; i < m_pageCount; ++i)
         m_pageSizePt[i] = m_doc->pageSize(i);
+    syncTileView();
 
     if (m_renderer) {
         m_continuousPageReadyConn = connect(
             m_renderer, &PdfRenderer::continuousPageReady,
-            this, [this](int idx, QImage img, double renderedScale) {
-                acceptContinuousImage(idx, img, renderedScale);   // LƯỢT 36: thu nho xuong nen
+            this, [this](int idx, QImage img, double renderedScale, quint64 contentHash, quint64 annotRev) {
+                acceptContinuousImage(idx, img, renderedScale, contentHash, annotRev);   // LƯỢT 36: thu nho xuong nen
             });
 
         m_regionReadyConn = connect(
             m_renderer, &PdfRenderer::regionReady,
             this, [this](int pageIndex, double scale, QRect regionPx, QImage img) {
+                if (!img.isNull()) m_editTempSharpPages.remove(pageIndex);   // DE 23/12 muc 1: anh net truc tiep da ve
                 onRegionReady(pageIndex, scale, regionPx, img);
             });
         m_regionFailedConn = connect(
@@ -776,25 +1073,290 @@ if (m_vgrInit) {
     requestVisiblePages();
 }
 
+// DE 20/12 (muc 3e): ghep vung nhin tu o kim tu thap neu trang nang va du o tren dia.
+// DE 20/12 17h10: viec ghep (doc+giai ma PNG tu dia) chay o luong nen; UI chi nhan ket qua qua
+// queued invoke. Do truoc: 81 lan ghep tren UI, tong 18,2 s, lon nhat 1,8 s (gay khung >250 ms).
+// DE 24/12 23h05 B1(b): moi yeu cau vung nhin/vá deu di qua day. Trang dang cho noi dung moi (pageContentApplied)
+// thi KHONG phat: yeu cau xep hang truoc job se duoc phat sau job va giu khoa PDFium, lam Undo/Redo cham.
+// Vung se duoc xin lai khi noi dung ve (datLaiLenhVeTrang).
+void ContinuousView::emitRegionNeeded(int pageIndex, double scale, QRect regionPx)
+{
+    tlMark("region-req", QStringLiteral("page=%1 scale=%2 rect=%3x%4").arg(pageIndex).arg(scale, 0, 'f', 2).arg(regionPx.width()).arg(regionPx.height()));
+    if (m_contentAwait.contains(pageIndex)) {
+        qInfo().noquote() << QStringLiteral("[region-gate] bo yeu cau vung page=%1 rect=%2x%3 (cho noi dung)")
+                                 .arg(pageIndex).arg(regionPx.width()).arg(regionPx.height());
+        return;
+    }
+    m_sharpFlightPage = pageIndex;   // CEO 25/12 19h28 (2): vùng nét đang bay của trang này
+    m_sharpFlightMs = QDateTime::currentMSecsSinceEpoch();
+    emit regionNeeded(pageIndex, scale, regionPx);
+}
+
+void ContinuousView::requestRegionOrCache(int pageIndex, double scale, QRect regionPx)
+{
+    if (tileViewFlagOn()) return;   // TileView: moi o do TileView xin, khong dung kho/ve vung cu
+    // DE 24/12 22h35 (B2): trang dang cho noi dung moi (pageContentApplied) ⇒ khong xin vung nhin nua; vung
+    // se duoc xin lai khi noi dung ve (datLaiLenhVeTrang). Vung ve bang noi dung cu chi giu PDFium khoa vo ich.
+    if (m_contentAwait.contains(pageIndex)) return;
+    // DE 25/12 19h05 B5 (sua): trang chinh doi ma chua co lenh ve trang thi hint van la trang cu ⇒ vung trang chinh
+    // bi huy boi trang lan gieng va nguoc lai. Dong bo hint ngay tai day.
+    if (m_renderer && m_primaryPage >= 0) m_renderer->setPrimaryPageHint(m_primaryPage);
+    // DE 22/12 23h55 (muc 0, startup admission): chan doan KHONG doi hanh vi - moc tai cac nhanh cua trang 0.
+    if (pageIndex == 0) trstartup::mark("page-zero-region-entry");
+    // Muc cache nho nhat >= nhu cau (72/144/288). Ghep o o muc do roi thu nho ve dung regionPx:
+    // thu nho tu muc cao hon van net, nen moi ti le zoom 25..400% deu co the dung cache.
+    const double need = scale * 72.0;
+    if (tileDiagOn() && m_doc && m_renderer)
+        qDebug().noquote() << "[tiles] gate page=" << pageIndex << "scale=" << scale << "objs=" << m_renderer->pageObjectCount(pageIndex) << "dirty=" << m_renderer->pageAnnotDirty(pageIndex) << "file=" << m_doc->filePath().right(20);
+    if (scale > 0.0 && need <= 288.0 + 1e-9 && m_doc && m_renderer && !regionPx.isEmpty()
+        && !m_renderer->pageAnnotDirty(pageIndex)   // cache = anh tu tep tren dia: khong dung khi co chu thich chua luu
+        // DE 20/12 (probe 16h58+): so object con 0 (chua biet, luc mo tep) ⇒ van thu ghep cache.
+        // O chi co tren dia khi tile-server da dung cho dung tep+md5; thieu o ⇒ null ⇒ duong cu.
+        && (m_renderer->pageObjectCount(pageIndex) == 0
+            || m_renderer->pageObjectCount(pageIndex) >= kTileZoomMinObjects)) {
+        const QString pdf = m_doc->filePath();
+        if (!pdf.isEmpty()) {
+            // Md5 tep: KHONG bam tren luong UI (DE 21/12). Chi doc ban ghi nho; chua co ⇒ bam nen, lan sau doc duoc.
+            if (m_pyramidMd5Path != pdf) {
+                m_pyramidMd5 = tr::core::pyramidFileMd5Peek(pdf);
+                if (!m_pyramidMd5.isEmpty()) m_pyramidMd5Path = pdf;
+                else if (tr::core::pyramidMd5Kick(pdf)) QtConcurrent::run([pdf] { tr::core::pyramidFileMd5(pdf); });
+            }
+            if (!m_pyramidMd5.isEmpty()) {
+                const tr::core::PyramidCover cov = tr::core::pyramidCoverFor(
+                    m_doc->pageSize(pageIndex), scale, regionPx);
+                const int level = cov.dpi;
+                if (level > 0) {
+                    const double k = level / need;   // >= 1: toa do vung nhin o muc cache
+                    const QRect rl(qFloor(regionPx.x() * k), qFloor(regionPx.y() * k),
+                                   qCeil(regionPx.width() * k), qCeil(regionPx.height() * k));
+                    const QString cacheRoot = tr::core::pyramidCacheRoot();
+                    const QString md5 = m_pyramidMd5;
+                    const QSizeF pts = m_doc->pageSize(pageIndex);
+                    const bool diag = tileDiagOn();
+                    // Chay o luong nen; ket qua quay lai UI qua queued invoke (QPointer: view da huy ⇒ bo).
+                    QPointer<ContinuousView> guard(this);
+                    QElapsedTimer tQueued; tQueued.start();   // M2 (22/12): moc dat hang (do cho hang tileComposePool)
+                    // DE 22/12 23h55 (muc 0, startup admission): trang 0 khong co o nao tren dia (cache
+                    // thu muc khong co tep md5_p0_*) ⇒ ghep o luon tra rong ⇒ di nhanh "khong co o" NGAY TAI
+                    // CHO, khong cho tileComposePool (~300 ms sau khi mo tep). Trang khac giu duong cu.
+                    if (pageIndex == 0 && QDir(cacheRoot).entryList(
+                            QStringList{md5 + QStringLiteral("_p0_*.png")}, QDir::Files).isEmpty()) {
+                        trstartup::mark("page-zero-region-sync-miss");
+                        if (tileServerWired() && m_renderer
+                            && (m_renderer->pageObjectCount(pageIndex) >= kTileZoomMinObjects
+                                || m_renderer->pageObjectCount(pageIndex) == 0)) {
+                            const int c0 = rl.left() / tr::core::kTilePixels, c1 = rl.right() / tr::core::kTilePixels;
+                            const int r0 = rl.top() / tr::core::kTilePixels, r1 = rl.bottom() / tr::core::kTilePixels;
+                            m_tileReqCount++; m_tileReqClock.restart();
+                            emit tileRegionNeeded(pageIndex, level, c0, r0, c1, r1, md5);
+                            // DE 25/12 20h55 (3): kho o chi la anh tam, khong bao gio la duong duy nhat.
+                            emitRegionNeeded(pageIndex, scale, regionPx);
+                        } else {
+                            emitRegionNeeded(pageIndex, scale, regionPx);
+                        }
+                        return;
+                    }
+                    if (pageIndex == 0) trstartup::mark("page-zero-region-compose-queued");
+                    QtConcurrent::run(tileComposePool(), [guard, cacheRoot, md5, pts, pageIndex, level, rl, cov, scale, regionPx, diag, need, tQueued]() {
+                        const qint64 msWaitPool = tQueued.elapsed();   // M2: cho hang trong tileComposePool
+                        QElapsedTimer tCompose; tCompose.start();   // DE 20/12 17h: do thoi gian ghep o (chi chan doan)
+                        QImage img = tr::core::pyramidComposeRegion(cacheRoot, md5, pageIndex, level, pts, rl);
+                        const qint64 msCompose = tCompose.elapsed();
+                        if (diag) {
+                            qDebug().noquote() << "[tiles] compose level=" << level << "rl=" << rl << "null=" << img.isNull() << "md5=" << md5.left(8) << "pt=" << pts;
+                            if (img.isNull()) {
+                                QSet<QString> have;
+                                for (const auto& rc : cov.tiles) {
+                                    const QString nm = tr::core::pyramidTileFileName(md5, pageIndex, level, rc.first, rc.second);
+                                    if (QFileInfo::exists(QDir(cacheRoot).filePath(nm))) have.insert(nm);
+                                }
+                                const auto miss = tr::core::pyramidMissingTiles(md5, pageIndex, cov, have);
+                                qDebug().noquote() << "[tiles] missing level=" << level << "missing=" << miss.size()
+                                                   << "of=" << cov.tiles.size();
+                            }
+                        }
+                        // DE 21/12 04h10 (muc 2): o muc net thieu ⇒ phong to tam o muc THAP HON da co tren dia (72/144 dpi)
+                        // de khung khong trong; o net thay sau qua tileRegionNeeded. Khong khoa UI.
+                        bool coarse = false;
+                        if (img.isNull()) {
+                            for (const int lvl : {72, 144}) {
+                                if (lvl >= level) break;
+                                const double k2 = lvl / need;
+                                const QRect rl2(qFloor(regionPx.x() * k2), qFloor(regionPx.y() * k2),
+                                                qCeil(regionPx.width() * k2), qCeil(regionPx.height() * k2));
+                                QImage low = tr::core::pyramidComposeRegion(cacheRoot, md5, pageIndex, lvl, pts, rl2);
+                                if (!low.isNull()) { img = low; coarse = true; break; }
+                            }
+                        }
+                        if (!img.isNull() && img.size() != regionPx.size())
+                            img = scaleThinAware(img, regionPx.size());
+                        if (diag)
+                            qDebug().noquote() << "[tiles] timing page=" << pageIndex << "level=" << level
+                                               << "compose_ms=" << msCompose << "total_ms=" << tCompose.elapsed()
+                                               << "rect=" << regionPx.size() << "coarse=" << coarse << "waitPool_ms=" << msWaitPool;
+                        if (!guard) return;
+                        QElapsedTimer tToUi; tToUi.start();   // M2: tu luc xong ghep den luc vao luong UI
+                        QMetaObject::invokeMethod(guard.data(), [guard, pageIndex, scale, regionPx, img, level, rl, md5, coarse, tToUi, diag]() {
+                            if (diag) qDebug().noquote() << "[tiles] toUi_ms=" << tToUi.elapsed() << "page=" << pageIndex;
+                            if (!guard) return;
+                            if (!img.isNull() && coarse) {
+                                // Anh tam: hien ngay, roi xin VE THANG o m_zoom (khong xin o khac). DE 25/12 18h16 (c).
+                                // Anh tam KHONG duoc tinh la "nét đầu tiên" của probe: tạm tắt cờ đo trong lúc hiện.
+                                if (guard->sharpCurrentFor(pageIndex)) return;   // da co anh ve thang: khong de
+                                const bool wasArmed = guard->m_probeArmed;
+                                guard->m_probeArmed = false;
+                                guard->onRegionReady(pageIndex, scale, regionPx, img);
+                                guard->m_probeArmed = wasArmed;
+                                if (guard->m_sharpPage == pageIndex) guard->m_sharpTemp = true;
+                                // DE 25/12 18h16 (c) + LOI GIUA: loi giua ve xong ⇒ onRegionReady da xin ca vung (requestFullRegionNow);
+                                // KHONG xin lai loi giua o luong thang (no huy yeu cau ca vung, ping-pong ~1,3 s).
+                                if (!(guard->m_pendFullPage == pageIndex && regionPx == guard->m_pendCoreRect))
+                                    guard->emitRegionNeeded(pageIndex, scale, regionPx);
+                                return;
+                            }
+                            if (!img.isNull()) {
+                                // DE 23/12 muc 1: trang vua sua/Undo ⇒ anh ghep tile (72 dpi lay mau lai) KHONG duoc
+                                // dan vao anh net: chi xin render truc tiep o scale that (regionReady xoa co).
+                                if (guard->m_editTempSharpPages.contains(pageIndex)) {
+                                    guard->emitRegionNeeded(pageIndex, scale, regionPx);
+                                    return;
+                                }
+                                // DE 25/12 18h16 (c): anh ghep tu kho o chi la anh tam; luon xin ve thang thay the.
+                                if (guard->sharpCurrentFor(pageIndex)) return;
+                                guard->onRegionReady(pageIndex, scale, regionPx, img);
+                                if (guard->m_sharpPage == pageIndex) guard->m_sharpTemp = true;
+                                if (!(guard->m_pendFullPage == pageIndex && regionPx == guard->m_pendCoreRect))
+                                    guard->emitRegionNeeded(pageIndex, scale, regionPx);
+                                return;
+                            }
+                            // DE 20/12 16h58: trang nang thieu o ⇒ tile-server render dung vung nhin (khong ve ca trang).
+                            // Trang chua biet so object (objs=0, lan dau sau mo tep) cung di tile-server: no tu bao CNT,
+                            // tranh ve ca trang tren UI (~5 s o buoc zoom dau tien).
+                            if (guard->tileServerWired() && guard->m_renderer
+                                && (guard->m_renderer->pageObjectCount(pageIndex) >= kTileZoomMinObjects
+                                    || guard->m_renderer->pageObjectCount(pageIndex) == 0)) {
+                                const int c0 = rl.left() / tr::core::kTilePixels, c1 = rl.right() / tr::core::kTilePixels;
+                                const int r0 = rl.top() / tr::core::kTilePixels, r1 = rl.bottom() / tr::core::kTilePixels;
+                                guard->m_tileReqCount++; guard->m_tileReqClock.restart();
+                                emit guard->tileRegionNeeded(pageIndex, level, c0, r0, c1, r1, md5);
+                                // DE 25/12 20h55 (3): kho o chi la anh tam, khong bao gio la duong duy nhat.
+                                guard->emitRegionNeeded(pageIndex, scale, regionPx);
+                            } else {
+                                guard->emitRegionNeeded(pageIndex, scale, regionPx);
+                            }
+                        }, Qt::QueuedConnection);
+                    });
+                    return;
+                }
+            }
+        }
+    }
+    if (pageIndex == 0) trstartup::mark("page-zero-region-emit");
+    if (tileDiagOn()) { m_diagRegionClock.restart(); m_diagRegionPage = pageIndex; m_diagRegionRect = regionPx; qDebug().noquote() << "[regiondiag] regionNeeded page=" << pageIndex << "vung=" << regionPx << "objs=" << (m_renderer ? m_renderer->pageObjectCount(pageIndex) : -1); }
+    emitRegionNeeded(pageIndex, scale, regionPx);
+}
+
+// DE 20/12 16h58: tile-server hong ⇒ trang nang ve lai bang duong cu (PdfRenderer) tu lan ve tiep theo.
+void ContinuousView::setTileServerAvailable(bool ok)
+{
+    if (m_tileOk == ok) return;
+    m_tileOk = ok;
+    if (!ok) requestVisiblePages();
+}
+
 void ContinuousView::requestFullRegionNow()
 {
     if (m_fullRegionTimer) m_fullRegionTimer->stop();
+    if (tileViewOn()) return;   // DE 26/12 00h58 (muc 1): TileView dang bat ⇒ khong xin vung bang duong cu
     if (m_pendFullPage < 0 || m_pendFullRect.isEmpty() || !m_renderer) { m_pendFullPage = -1; return; }
     const int pg = m_pendFullPage; const double sc = m_pendFullScale; const QRect r = m_pendFullRect;
     m_pendFullPage = -1; m_pendCoreRect = QRect(); m_pendFullRect = QRect();
     if (qAbs(sc - m_zoom) > 1e-9 || pg != pageAtCenter()) return;   // da doi zoom/trang: bo
-    emit regionNeeded(pg, sc, r);
+    requestRegionOrCache(pg, sc, r);
 }
 
 void ContinuousView::onRegionReady(int pageIndex, double scale, QRect regionPx, QImage img)
 {
+    // CEO 25/12 19h28 (2): vùng nét của trang này đã về (kể cả rỗng/huỷ) ⇒ hết bay; xét lại cờ khẩn.
+    if (pageIndex == m_sharpFlightPage) {
+        m_sharpFlightPage = -1;
+        syncUrgentPrimary();
+    }
+    // DE 21/12 (muc 3): moc "o dau tien co net" = anh vung dau tien ve toi UI sau khi arm (probe). Khong doi hanh vi.
+    if (m_probeArmed && !img.isNull() && m_probeFirstSharpMs < 0) {
+        m_probeFirstSharpMs = m_probeArmClock.elapsed();
+        m_probeArmed = false;
+    }
+    if (tileDiagOn() && m_diagRegionClock.isValid() && pageIndex == m_diagRegionPage && regionPx == m_diagRegionRect) qDebug().noquote() << "[regiondiag] regionReady page=" << pageIndex << "ms=" << m_diagRegionClock.elapsed() << "null=" << img.isNull();
+    // DE 24/12 09h55 (a): vung PDFium xin rieng de va anh trang (ti le anh) ⇒ dan vao anh trang, khong cai lop net.
+    if (pageIndex == m_pendingImgPatchPage && regionPx == m_pendingImgPatch && qAbs(scale - m_pendingImgPatchScale) < 1e-9) {
+        const QRect dstR = m_pendingImgPatchDst;
+        m_pendingImgPatchPage = -1;
+        m_pendingImgPatch = QRect();
+        m_pendingImgPatchDst = QRect();
+        // DE 24/12 12h05 (2): vung o ti le F lan ⇒ thu nho mượt ve khung anh trang roi moi dan.
+        if (dstR.isValid() && !img.isNull() && img.size() != dstR.size())
+            img = scaleThinAware(img, dstR.size());
+        if (dstR.isValid()) regionPx = dstR;
+        const auto pit = m_pageImages.find(pageIndex);
+        if (pit == m_pageImages.end() || pit->isNull()) {
+            // Anh trang da bi bo (invalidate): trang dang duoc ve lai day du ⇒ bo qua mieng nay.
+            qDebug().noquote() << "[patch] cont image patch DROP (khong con anh trang) page=" << pageIndex;
+            return;
+        }
+        QImage canvas = pit->toImage();
+        const bool okFormat = canvas.format() == QImage::Format_ARGB32_Premultiplied || canvas.format() == QImage::Format_RGB32
+                              || canvas.format() == QImage::Format_ARGB32;
+        if (img.isNull() || img.size() != regionPx.size() || !okFormat) {
+            qDebug().noquote() << "[patch] cont image patch FAIL page=" << pageIndex << "region=" << regionPx;
+            invalidatePage(pageIndex);   // khong dan duoc ⇒ duong cu (ve lai trang)
+            return;
+        }
+        {
+            QPainter pp(&canvas);
+            pp.setCompositionMode(QPainter::CompositionMode_Source);
+            pp.drawImage(regionPx.topLeft(), img);
+        }
+        *pit = QPixmap::fromImage(canvas);
+        // Lop net cu cua trang (neu con) khong duoc che anh moi: bo, anh trang da dung.
+        // DE 25/12 16h27 (N1): lop net con DUNG m_zoom×dpr cung phien ban thi giu (anh dan chi la anh tam).
+        if (m_sharpPage == pageIndex && !sharpCurrentFor(pageIndex)) {
+            m_sharpPage = -1;
+            m_sharpTemp = false; m_sharpPixmap = {};
+            if (pageVisible(pageIndex) && m_primaryPage == pageIndex) m_sharpTimer->start();
+        }
+        m_imagePatchedPages.insert(pageIndex);
+        ++m_contStoreGen[pageIndex];
+        m_continuousRequested.remove(pageIndex);
+        m_pendingRenderScale.remove(pageIndex);
+        if (regionPx == QRect(QPoint(0, 0), canvas.size())) m_pageImageStale.remove(pageIndex);
+        qDebug().noquote() << "[patch] cont image pasted page=" << pageIndex << "imgRegion=" << regionPx;
+        viewport()->update();
+        return;
+    }
+    // Yeu cau vá anh trang con dang cho nhung ve ve la vung KHAC cua trang: renderer da bo yeu cau cu im lang
+    // (theo the he), nen xin lai (toi da 4 lan) de mieng va khong bi mat.
+    if (pageIndex == m_pendingImgPatchPage && !(regionPx == m_pendingImgPatch) && m_pendingImgPatchRetry < 4) {
+        ++m_pendingImgPatchRetry;
+        emitRegionNeeded(pageIndex, m_pendingImgPatchScale, m_pendingImgPatch);
+    }
     // BETA-95: vung ve lai sau Delete ⇒ dan dung mieng do vao anh net dang giu, khong thay ca anh.
-    if (pageIndex == m_pendingSharpPatchPage && regionPx == m_pendingSharpPatch) {
+    // DE 25/12 17h40 (4): vung tra ve co the lech nhe so voi m_pendingSharpPatch (lam tron ben renderer). Van dan
+    // neu vung tra ve nam TRONG lop net va cat vung dang cho; pasteSharpPatch dung dung regionPx nen khong sai vi tri.
+    const bool khopVaVa = pageIndex == m_pendingSharpPatchPage && !m_pendingSharpPatch.isNull()
+                          && (regionPx == m_pendingSharpPatch
+                              || (m_sharpRegion.contains(regionPx) && m_pendingSharpPatch.intersects(regionPx)));
+    if (khopVaVa) {
+        if (regionPx != m_pendingSharpPatch)
+            qDebug().noquote() << "[sharp] vung ve lech pending, van dan page=" << pageIndex
+                               << "region=" << regionPx << "pending=" << m_pendingSharpPatch;
         m_pendingSharpPatch = QRect();
         m_pendingSharpPatchPage = -1;
         if (img.isNull()) {
             // Ve loi: khong con anh net dung ⇒ bo anh net cu, xin lai theo duong thuong.
             m_sharpPage = -1;
+            m_sharpTemp = false;
             m_sharpPixmap = {};
             m_sharpTimer->start();
             return;
@@ -809,6 +1371,10 @@ void ContinuousView::onRegionReady(int pageIndex, double scale, QRect regionPx, 
                                    << "region=" << regionPx << "sharpRegion=" << m_sharpRegion;
             if (pasted) {
                 m_sharpPixmap = QPixmap::fromImage(sharp);
+                static const bool n1DiagDan = qEnvironmentVariableIntValue("TR_N1_DIAG") > 0;
+                if (n1DiagDan)
+                    qDebug().noquote() << "[n1xoa] pasted-sharp page=" << pageIndex << "region=" << regionPx
+                                       << "ms=" << QDateTime::currentMSecsSinceEpoch();
                 viewport()->update();
             }
         } else if (qEnvironmentVariableIsSet("TR_SHARP_DIAG")) {
@@ -819,12 +1385,29 @@ void ContinuousView::onRegionReady(int pageIndex, double scale, QRect regionPx, 
     }
     if (img.isNull()) {
         qDebug() << "[perf] cont SKIP regionReady page=" << pageIndex << "reason=nullImage";
+        // DE 24/12 22h10 b: vung bi HUY vi Edit cho khoa ⇒ anh cu giu nguyen (khong xoa), ghi no ve lai.
+        // serviceImgDebt chi xin lai khi Edit khong con cho (editPendingNow() = false).
+        if (editPendingNow() && qAbs(scale - m_zoom) < 1e-9 && pageIndex >= 0) {
+            ImgDebt d;
+            d.targetScale = scale;
+            d.zoom = m_zoom;
+            m_imgDebt[pageIndex] = d;
+            qDebug().noquote() << "[debt] vung huy vi Edit cho khoa, ghi no page=" << pageIndex;
+            if (!m_imgDebtTimer->isActive()) m_imgDebtTimer->start();
+        }
         // Loi giua tra rong (loi/huy do luot khac) nhung van la loi dang cho ⇒ xin ca vung nhin ngay.
         if (m_pendFullPage == pageIndex && regionPx == m_pendCoreRect)
             requestFullRegionNow();
         return;
     }
     int curPage = pageAtCenter();
+    // DE 25/12 B1 (N3): trang dang thay KHAC trang giua ⇒ cai vung net vao lop rieng cua trang do (khong bo qua).
+    if (pageIndex != curPage && pageVisible(pageIndex) && qAbs(scale - m_zoom) < 1e-9 && !pageImageDpiOk(pageIndex)) {
+        m_sharpSide[pageIndex] = SideSharp{scale, regionPx, QPixmap::fromImage(img)};
+        tlMark("sharp-side", QStringLiteral("page=%1 scale=%2").arg(pageIndex).arg(scale, 0, 'f', 2));
+        viewport()->update();
+        return;
+    }
     if (pageIndex != curPage) {
         qDebug() << "[perf] cont SKIP regionReady page=" << pageIndex << "reason=notCenterPage center=" << curPage;
         m_pendFullPage = -1;
@@ -836,14 +1419,87 @@ void ContinuousView::onRegionReady(int pageIndex, double scale, QRect regionPx, 
         return;
     }
     // Cung trang + cung ti le thi noi dung pixel trung nhau ⇒ vung nho nam TRONG vung da co khong can thay.
-    const bool daCoBaoTrum = (m_sharpPage == pageIndex && qAbs(m_sharpScale - scale) < 1e-9
+    const bool daCoBaoTrum = (m_sharpPage == pageIndex && qAbs(m_sharpScale - scale) < 1e-9 && !m_sharpTemp
                               && !m_sharpPixmap.isNull() && m_sharpRegion.contains(regionPx));
-    if (!daCoBaoTrum) {
+    // DE 24/12 09h55 (b): trang da va anh trang va anh do du diem ⇒ KHONG cai lop net 0,39x len no (lech do dam).
+    const bool anhDuDiem = pageImageDpiOk(pageIndex);
+    // DE 25/12 MOT KIEU VE (CEO chot): anh du diem CHUA stale ⇒ van cai lop net ở m_zoom (ve thang), KHONG bo.
+    // Chi nhanh anh stale (noi dung doi, chua va) moi giu luat dan vao anh trang.
+    const auto pitDD = m_pageImages.find(pageIndex);
+    const QSizeF psDD = pageSizePt(pageIndex);
+    const double sImgDD = (pitDD != m_pageImages.end() && psDD.width() > 0) ? pitDD->width() / psDD.width() : 0.0;
+    const bool anhStaleDuDiem = anhDuDiem && m_pageImageStale.contains(pageIndex)
+                                && pitDD != m_pageImages.end() && !pitDD->isNull() && sImgDD > 0;
+    if (anhStaleDuDiem) {
+        // DE 24/12 11h15 (1-2): anh trang giu nhung chua va (noi dung doi) ⇒ region moi KHONG duoc vut: dan vao anh
+        // neu cung ti le anh; khac ti le ⇒ xin lai dung khung o ti le anh (queueImagePatchRender).
+        const auto pit = pitDD;
+        const double sImg = sImgDD;
+        if (qAbs(sImg - scale) <= 1e-3 * qMax(scale, 1e-9)) {
+            // Generation: region render khi bytes noi dung CHUA ap (sau Undo/sua) co the mang noi dung cu ⇒ bo.
+            const bool bytesCho = m_renderer && (m_renderer->contentBytesPending(pageIndex) || m_renderer->pageContentStale(pageIndex));
+            if (bytesCho) {
+                qDebug().noquote() << "[patch] cont stale paste WAIT bytes page=" << pageIndex << "region=" << regionPx;
+                // Vung nay co the mang noi dung cu: khong dan, nho lai de xin lai sau khi byte ap (datLaiLenhVeTrang).
+                m_staleWaitPage = pageIndex;
+                m_staleWaitRegion = regionPx;
+                m_staleWaitScale = scale;
+            }
+            // DE 24/12 12h05 (2): vung stale KHONG dan truc tiep (ve thang 0,39x dam, YEU_CAU_NETDAM_1205 luot 5).
+            // Xin lai vung do o 4x roi thu nho muot ve ti le anh (queueImagePatchRender), roi moi dan.
+            const bool caTrang = regionPx == QRect(QPoint(0, 0), pit->size());
+            if (bytesCho) {
+                // da ghi nho o tren; xin lai khi byte da ap (datLaiLenhVeTrang)
+            } else if (caTrang) {
+                qDebug().noquote() << "[patch] cont stale full-page paste SKIP page=" << pageIndex << "region=" << regionPx;
+            } else if (m_pendingImgPatchPage != pageIndex) {
+                if (!queueImagePatchRender(pageIndex, scale, regionPx, *pit))
+                    qDebug().noquote() << "[patch] cont stale paste refused page=" << pageIndex << "region=" << regionPx;
+            } else {
+                qDebug().noquote() << "[patch] cont stale paste pending page=" << pageIndex << "region=" << regionPx;
+            }
+        } else if (m_pendingImgPatchPage != pageIndex) {
+            // Khac ti le anh: xin PDFium dung khung nay o ti le anh trang (dung duong 10h45 muc 2).
+            if (!queueImagePatchRender(pageIndex, m_zoom, regionPx, *pit))
+                qDebug().noquote() << "[patch] cont stale re-request refused page=" << pageIndex;
+        }
+    } else if (sharpCurrentFor(pageIndex) && img.size() == regionPx.size()
+               && tr::ui::stripUnionExact(m_sharpRegion, regionPx)) {
+        // DE 25/12 20h44 (C): dai thieu ve xong ⇒ DAN vao lop net cu (hop khong khe), khong thay ca lop.
+        const QRect u = m_sharpRegion.united(regionPx);
+        QImage canvas(u.size(), QImage::Format_ARGB32_Premultiplied);
+        canvas.fill(Qt::transparent);
+        {
+            QPainter pp(&canvas);
+            pp.setCompositionMode(QPainter::CompositionMode_Source);
+            pp.drawImage(m_sharpRegion.topLeft() - u.topLeft(), m_sharpPixmap.toImage());
+            pp.drawImage(regionPx.topLeft() - u.topLeft(), img);
+        }
+        m_sharpRegion = u;
+        m_sharpPixmap = QPixmap::fromImage(canvas);
+        m_sharpAsk.page = -1;
+        tlMark("sharp-set", QStringLiteral("page=%1 scale=%2 dai").arg(pageIndex).arg(scale, 0, 'f', 2));
+        ++m_sharpInstallSeq;
+        viewport()->update();
+        m_sharpTimer->start();   // con dai thieu khac cua vung nhin ⇒ xin tiep (neu da du thi timer tu bo qua)
+    } else if (!daCoBaoTrum) {
+        // DE 25/12 (buoc 1): no anh lon KHONG chan lop net dung m_zoom (lop net da o m_zoom, ve thang).
         m_sharpPage = pageIndex;
         m_sharpScale = scale;
+        m_sharpDpr = devicePixelRatioF();
+        m_sharpContentHash = m_renderer ? m_renderer->pageContentHash(pageIndex) : 0;
+        m_sharpAnnotRev = m_renderer ? m_renderer->annotRevision(pageIndex) : 0;
         m_sharpRegion = regionPx;
         m_sharpPixmap = QPixmap::fromImage(img);
+        m_sharpTemp = false;   // DE 25/12 18h16 (d): anh ve thang (khong phai anh tam tu kho o)
+        m_sharpAsk.page = -1;   // DE 25/12 17h40: da co lop net ⇒ khong con yeu cau dang cho
+        tlMark("sharp-set", QStringLiteral("page=%1 scale=%2").arg(pageIndex).arg(scale, 0, 'f', 2));
+        ++m_sharpInstallSeq;
+        // DE 25/12 (muc 2): anh lot con cho lop net ⇒ nay net da co, nen moi thu nho lai anh trang.
+        if (!pageImageMatchesZoom(pageIndex)) m_contSettleTimer->start();
         viewport()->update();
+    } else {
+        qDebug().noquote() << "[patch] cont sharp skipped (da bao trum) page=" << pageIndex << "scale=" << scale;
     }
     // Loi giua ve xong ⇒ xin tiep ca vung nhin.
     if (m_pendFullPage == pageIndex && regionPx == m_pendCoreRect)
@@ -863,6 +1519,359 @@ void ContinuousView::clearDocument()
 {
     setDocument(nullptr, nullptr);
 }
+
+void ContinuousView::releaseTileView(FPDF_DOCUMENT doc)
+{
+    if (!m_tv || !doc || m_tvDoc != doc) return;   // chi huy khi TileView dang giu DUNG tai lieu nay
+    m_tv.reset();   // ~TileView join luong ve (cancel + cho)
+    m_tvDoc = nullptr;
+    m_revUndo.clear(); m_revRedo.clear(); publishMainVisibleReady();
+}
+
+// L3 m1+m2: trang vua doi noi dung (PDFium da doi) ⇒ PageCache bo + phien ban moi cua TileView (vung ca trang).
+// Khong goi tu invalidatePage (dung chung cho ve thuan tuy).
+// L3 m3: step 0 (sua moi) bump va nho phien ban cu de Undo; step 1 (Ctrl+Z) setRevision ve ban truoc;
+// step 2 (Ctrl+Y) setRevision ve ban da hoan tac; step 3 (Discard, page<0 = ca tai lieu) bump moi trang.
+// Thieu lich su (Undo truoc khi co TileView) ⇒ bump binh thuong, khong bo qua.
+// L3 m6: trang chinh (TileView) da co day du o hien thi ⇒ ThumbnailRenderPool khong nhuong nua.
+void ContinuousView::publishMainVisibleReady()
+{
+    const bool ready = m_tv && m_tvDoc && m_tv->missingVisible() == 0;
+    ThumbnailRenderPool::setMainVisibleReady(ready ? static_cast<const void*>(m_tvDoc) : nullptr, ready);
+}
+
+// DE 25/12 22h00 (m1): PageCache bo TRUOC, phien ban TileView doi SAU (applyPageRevision).
+// Khong lay duoc khoa thi ca viec doi phien ban cung hen 20 ms: luong ve khong kip muon trang cu cho phien ban moi.
+void ContinuousView::bumpPageRevision(int page, int step, const QVector<QRectF>& boundsPt)
+{
+    if (!m_tv || !m_tvDoc) return;
+    const FPDF_DOCUMENT doc = m_tvDoc;
+    QPointer<ContinuousView> self(this);
+    if (page < 0) {
+        m_revUndo.clear(); m_revRedo.clear(); publishMainVisibleReady();
+        // CEO 30/12: khong dung PageCache (xem chu thich ben duoi).
+        const int pages = qMin(m_pageCount, static_cast<int>(m_pageSizePt.size()));
+        for (int p = 0; p < pages; ++p) applyPageRevision(doc, p, 3, {});
+        return;
+    }
+    if (page >= m_pageCount || page >= m_pageSizePt.size()) return;
+    tr::editphase::Scope bumpPhase("view-bump-revision",0,0,page,0);   // E6 2: tach thoi gian bo cache va doi phien ban
+    // CEO 30/12: noi dung sua nam o ban sao cua module Edit (EditDocument::openCopy); FPDF_PAGE cua tai lieu goc trong
+    // PageCache KHONG doi, o anh cua phien ban moi do m_editedDraw ve. Bo trang goc chi lam luong khac nap lai ca trang:
+    // Starview tr.7 (2,28 trieu vat) dung giao dien 1,1 s de dong, giu khoa PDFium 8-9 s de nap ⇒ tha chuot cho 8,8 s.
+    tr::editphase::Scope applyPhase("view-apply-revision",0,0,page,0);
+    applyPageRevision(doc, page, step, boundsPt);
+}
+
+void ContinuousView::applyPageRevision(FPDF_DOCUMENT doc, int page, int step, const QVector<QRectF>& boundsPt)
+{
+    // Tai lieu/TileView da doi trong luc cho khoa ⇒ bo qua (khong dung phien ban cua tai lieu khac).
+    if (!m_tv || m_tvDoc != doc || page < 0 || page >= m_pageCount || page >= m_pageSizePt.size()) return;
+    const quint32 cur = m_tv->revision(page);
+    // E6 (DE 29/12 muc 2): requestPoolThumbs chay pageFromTiles tren luong giao dien; xep lai qua vong su kien
+    // de bước doi phien ban tra ve ngay. Cung luong, thu tu giu nguyen.
+    auto requestThumbsLater = [this]() {
+        QPointer<ContinuousView> self(this);
+        QTimer::singleShot(0, this, [self]() { if (self) self->requestPoolThumbs(); });
+    };
+    m_tempText.remove(page);   // DE 20h15: Ctrl+Z/Redo ⇒ go lop chu tam cua trang do
+    if (tileDiagOn() && (step == 1 || step == 2)) qDebug().noquote() << "[undo] applyRev step="<< step << "page=" << page << "cur=" << cur << "ms=" << QDateTime::currentMSecsSinceEpoch();
+    if (step == 1 && !m_revUndo[page].isEmpty()) {
+        const quint32 prev = m_revUndo[page].takeLast();
+        m_revRedo[page].append(cur);
+        m_tv->setRevision(page, prev);
+        requestThumbsLater();
+        return;
+    }
+    if (step == 2 && !m_revRedo[page].isEmpty()) {
+        const quint32 next = m_revRedo[page].takeLast();
+        m_revUndo[page].append(cur);
+        m_tv->setRevision(page, next);
+        requestThumbsLater();
+        return;
+    }
+    // L3 m4: vung ban = hop cac khung cu+moi (removedBoundsPt, DA o toa do hien thi pt goc tren trai nen khong doi truc y),
+    // noi 2 pt, kep vao trang. Khong co khung (hoac nhieu hon mot trang) ⇒ ca trang.
+    const QRectF pageRect(QPointF(0, 0), m_pageSizePt[page]);
+    QRectF dirty;
+    bool any = false;
+    for (const QRectF& b : boundsPt) {
+        dirty = any ? dirty.united(b.normalized()) : b.normalized();
+        any = true;
+    }
+    QRectF target = pageRect;
+    if (any) {
+        const QRectF padded = dirty.adjusted(-2, -2, 2, 2).intersected(pageRect);
+        if (!padded.isEmpty()) target = padded;
+    }
+    tr::editphase::Scope bumpRevPhase("view-tv-bump-revision",0,0,page,0);   // E6 2: do TileView bumpRevision
+    const quint32 nxt = m_tv->bumpRevision(page, target);
+    bumpRevPhase.finish();
+    tr::editphase::Scope reqPhase("view-request-pool-thumbs",0,0,page,0);   // E6 2
+    requestThumbsLater();   // trang da sua (rev > 0) ⇒ TileView ve; kết quả tien trinh phu cu bi bo
+    reqPhase.finish();
+    qDebug().noquote() << "[tvrev]" << page << step << cur << nxt
+                       << QString("%1,%2 %3x%4").arg(target.x()).arg(target.y()).arg(target.width()).arg(target.height());
+    if (step == 0) {
+        m_revUndo[page].append(cur);
+        m_revRedo[page].clear();
+    }
+}
+
+// Dong bo m_tv voi tai lieu dang gan: tai lieu moi => dung TileView moi voi setPages(kich thuoc trang);
+// khong con tai lieu => huy. Huy TileView join luong ve truoc khi tai lieu cu dong.
+void ContinuousView::setThumbWish(const QVector<int>& pages, int widthPx)
+{
+    m_thumbWishPages = pages;
+    if (m_thumbWishW != widthPx) m_thumbDirect.clear();
+    m_thumbWishW = widthPx;
+    if (m_tv) { m_tv->setThumbs(pages, widthPx); restoreThumbsToTv(); }
+}
+
+// DE 27/12 (loi 6): nho anh thu nho rev 0 cua tep dang mo (doi tep ⇒ xoa, cung tep ⇒ giu).
+void ContinuousView::rememberThumb(int page, int w, const QImage& img)
+{
+    if (!m_doc || img.isNull() || page < 0 || w <= 0) return;
+    const QString path = m_doc->filePath();
+    if (path.isEmpty()) return;
+    if (path != m_thumbKeepPath || w != m_thumbKeepW) { m_thumbKeep.clear(); m_thumbKeepPath = path; m_thumbKeepW = w; }
+    m_thumbKeep.insert(page, img);
+}
+
+// Sau khi TileView moi duoc gan thu nho (setThumbs), nap lai anh da nho cua cung tep/cung chieu rong.
+void ContinuousView::restoreThumbsToTv()
+{
+    if (!m_tv || m_thumbKeep.isEmpty() || !m_doc) return;
+    if (m_doc->filePath() != m_thumbKeepPath || m_thumbWishW != m_thumbKeepW) return;
+    for (auto it = m_thumbKeep.constBegin(); it != m_thumbKeep.constEnd(); ++it)
+        if (m_tv->revision(it.key()) == 0) m_tv->adoptThumb(it.key(), 0, it.value());
+}
+
+// DE 25/12 22h50: trang rev 0 trong cot thu nho xin tien trinh phu (hang chung, khong huy khi cuon/zoom).
+// Trang rev > 0 tra lai TileView. Ket qua tien tien trinh phu chi nhan khi rev van bang 0 (xem thumbDone).
+void ContinuousView::requestPoolThumbs()
+{
+    if (tileDiagOn())
+        qDebug().noquote() << "[thumbpool-req] tv" << (m_tv != nullptr) << "pool" << (m_thumbPool != nullptr)
+                           << "off" << m_thumbPoolOff << "wishW" << m_thumbWishW << "wishPages" << m_thumbWishPages.size();
+    if (!m_tv || !m_thumbPool || m_thumbPoolOff || m_thumbWishW <= 0) return;
+    // Thu tu: trang dang thay truoc, roi ke can (+-3) — ke can cung giao pool, khong de TileView ve.
+    QVector<int> order;
+    for (int p : m_thumbWishPages) if (!order.contains(p)) order.append(p);
+    for (int p : m_thumbWishPages) for (int d = 1; d <= 3; ++d) {
+        if (p - d >= 0 && !order.contains(p - d)) order.append(p - d);
+        if (p + d < m_pageSizePt.size() && !order.contains(p + d)) order.append(p + d);
+    }
+    QVector<int> extOn, extOff;   // gom doi co ngoai, doi mot lan o cuoi (mot rebuild)
+    for (int p : order) {
+        if (p < 0 || p >= m_pageSizePt.size()) continue;
+        if (m_tv->revision(p) != 0) { m_thumbDirect.remove(p); extOff.append(p); continue; }
+        const QSizeF s = m_pageSizePt[p];
+        if (s.width() <= 0.0 || s.height() <= 0.0) continue;
+        const int h = qMax(1, qRound(m_thumbWishW * s.height() / s.width()));
+        // Ghep tu o TileView cho net manh, nhat hon ve thang o co nho (CEO 26/12: bat Edit la anh trang nang nhat di) ⇒
+        // chi dung TAM khi chua co anh ve thang; van xin tien trinh phu de thay the.
+        QImage fromTiles;
+        bool fromTilesOk=false;
+        {
+            tr::editphase::Scope tilesPhase("view-page-from-tiles",0,0,p,0);   // E6 2
+            fromTilesOk = !m_thumbDirect.contains(p) && m_tv->pageFromTiles(p, m_thumbWishW, h, fromTiles);
+        }
+        if (fromTilesOk) emit thumbImageReady(p, std::move(fromTiles));
+        extOn.append(p);
+        {
+            tr::editphase::Scope poolPhase("view-pool-request",0,0,p,0);   // E6 2
+            m_thumbPool->request(p, m_thumbWishW, h, 0);
+        }
+    }
+    if (!extOff.isEmpty()) m_tv->setThumbExternalMany(extOff, false);
+    if (!extOn.isEmpty()) {
+        tr::editphase::Scope extPhase("view-set-thumb-external",0,0,-1,0);   // E6 2
+        m_tv->setThumbExternalMany(extOn, true);
+    }
+}
+
+void ContinuousView::syncTileView()
+{
+    if (!tileViewFlagOn()) return;
+    FPDF_DOCUMENT raw = (m_doc && m_doc->isOpen()) ? m_doc->raw() : nullptr;
+    if (!m_tv || !raw || m_tvDoc != raw || m_tvDocSerial != m_docSerial) {
+        m_tv.reset();
+        ++m_tvGen;   // DE 27/12 (loi 10): huy TileView cu ⇒ tin hieu xep hang cua no bi bo
+        m_tvDoc = nullptr;
+        m_revUndo.clear(); m_revRedo.clear(); publishMainVisibleReady();
+        if (!raw) return;
+        const QVector<QSizeF> sizes = m_pageSizePt;
+        // DE 25/12 22h12: serial tra tren UI thread (luc tao TileView); lambda ve chi chup gia tri, khong chup this.
+        const quint64 editedSerial = m_editedSerialOf ? m_editedSerialOf(m_doc) : 0;
+        auto editedDraw = m_editedDraw;
+        auto ovFlags = m_ovFlags;   // DE 26/12 13h32 (3): co overlay theo trang, doc luc ve o
+        auto tv = std::make_unique<tr::ui::TileView>(
+            [raw, sizes, editedSerial, editedDraw, ovFlags](int pg, double s, QRect px, const tr::ui::TileView::Cancelled& stop) -> QImage {
+                if (pg < 0 || pg >= sizes.size()) return {};
+                if (editedSerial && editedDraw) {
+                    // Cung kich thuoc trang o pixel nhu renderTilePdfium (qRound(pt * scale)).
+                    const QSize full(qMax(1, qRound(sizes[pg].width() * s)), qMax(1, qRound(sizes[pg].height() * s)));
+                    bool edBusy = false;   // BAN cua phien sua: tra qua tham so, khong qua co toan cuc
+                    QImage img = editedDraw(editedSerial, pg, full, px, stop, &edBusy);
+                    if (!img.isNull()) {
+                        // renderRegion cat theo mep trang: o mep nho hon 512 px. Ep ve dung khung o (nen trang) de khong lech.
+                        if (img.size() == px.size()) return img;
+                        QImage out(px.size(), QImage::Format_RGB32);
+                        out.fill(Qt::white);
+                        QPainter q(&out);
+                        q.drawImage(0, 0, img);
+                        return out;
+                    }
+                    // Huy giua chung: tra rong. Roi ve tep goc luc nay se luu nhan NOI DUNG CU vao revision moi.
+                    if (stop && stop()) return {};
+                    // DE 26/12 11h20 (1): BAN (khong xin duoc khoa) thi khong ve tep goc trong app; TileView se xep lai.
+                    if (edBusy) return {};
+                }
+                return tr::core::renderTilePdfium(raw, pg, s, px, sizes[pg], stop, ovFlags->get(pg));
+            });
+        tv->setPages(sizes);
+        tv->setHeavyFn([this](int pg) { return m_renderer && m_renderer->pageIsHeavy(pg); });
+        // DE 27/12 (loi 10): moi TileView mang mot the he; ket qua cua the he cu bi bo.
+        const quint64 tvGen = ++m_tvGen;
+        // TileView::updated(page, px): px rong = ca trang. Doi ra toa do viewport va chi cap nhat vung do.
+        connect(tv.get(), &tr::ui::TileView::updated, this, [this](int page, QRect px) {
+            publishMainVisibleReady();
+            if (page < 0 || page >= m_pageCount) return;
+            const QRect local = px.isEmpty() ? QRect(0, 0, pageW(page), pageH(page)) : px;
+            viewport()->update(local.translated(pageLeftX(page) - horizontalScrollBar()->value(),
+                                                pageTopY(page) - verticalScrollBar()->value()));
+        });
+        connect(tv.get(), &tr::ui::TileView::visibleReady, this, [this]() { publishMainVisibleReady(); emit tilesVisibleReady(); });
+        connect(tv.get(), &tr::ui::TileView::thumbReady, this, [this, tvGen](int page, quint32 rev, QImage img) {
+            // DE 27/12 (loi 10): anh nho cua TileView tai lieu cu (the he khac) KHONG duoc gui len cot thu nho.
+            if (tvGen != m_tvGen) return;
+            if (rev == 0) rememberThumb(page, m_thumbWishW, img);
+            emit thumbImageReady(page, std::move(img));
+        });
+        m_tv = std::move(tv);
+        m_revUndo.clear(); m_revRedo.clear(); publishMainVisibleReady();
+        m_tvDoc = raw;
+        m_tvDocSerial = m_docSerial;
+        // Tai lieu co mat khau: khong dua mat khau vao cmdline cua tien trinh phu ⇒ TileView lo (muc 4).
+        m_thumbPool.reset();
+        m_thumbDirect.clear();
+        m_thumbPoolOff = true;
+        if (m_renderer) m_renderer->setCountByPool(false);
+        if (m_doc && !m_doc->filePath().isEmpty() && m_doc->password() == nullptr) {
+            m_thumbPool = std::make_unique<tr::core::ThumbWorkerPool>(m_doc->filePath());
+            m_thumbPoolOff = false;
+            const quint64 gen = ++m_thumbPoolGen;
+            connect(m_thumbPool.get(), &tr::core::ThumbWorkerPool::thumbDone, this,
+                    [this, gen](int page, quint32 rev, QImage img) {
+                        // DE 27/12 (muc 2): ket qua cua tep cu (the he khac) bo ngay.
+                        if (gen != m_thumbPoolGen) return;
+                        // Tre khi rev > 0 (da sua): bo. Dung rev 0 thi phat cho cot thu nho.
+                        if (!m_tv || m_tv->revision(page) != rev) return;
+                        if (rev == 0) { m_thumbDirect.insert(page); rememberThumb(page, m_thumbWishW, img); }
+                        m_tv->adoptThumb(page, rev, img);   // DE 27/12 (loi 6): nen cho o trong cua TileView
+                        emit thumbImageReady(page, std::move(img));
+                    });
+            connect(m_thumbPool.get(), &tr::core::ThumbWorkerPool::thumbFailed, this,
+                    [this](int page, quint32) {
+                        // Chua tung co anh nao (vd mat khau: tien trinh phu khong mo duoc tep) ⇒ tat pool cho tai lieu.
+                        // Da tung co anh: chi mot viec loi (vd watchdog) ⇒ chi trang do lui ve TileView.
+                        if (!m_thumbPool || !m_thumbPool->hasWorked()) m_thumbPoolOff = true;
+                        if (m_thumbPoolOff && m_tv) m_tv->setPoolOn(false);   // A2: pool tat ⇒ o TileView ve tai luong ve
+                        if (m_thumbPoolOff && m_renderer) m_renderer->setCountByPool(false);
+                        if (!m_tv) return;
+                        if (m_thumbPoolOff) for (int p = 0; p < m_pageSizePt.size(); ++p) m_tv->setThumbExternal(p, false);
+                        else m_tv->setThumbExternal(page, false);
+                        m_tv->setThumbs(m_thumbWishPages, m_thumbWishW);
+                    });
+            // A2: o trang rev 0 cua TileView xin qua nhom tien trinh phu (cung hang voi thu nho).
+            // Trang uu tien = trang giua man hinh, KHONG phai trang cua o (o ve san cua trang ke lam tien trinh ghim bo trang nang).
+            connect(m_tv.get(), &tr::ui::TileView::poolTileRequest, this,
+                    [this](quint64 token, int page, int scaleK, QRect px, bool vis) {
+                        if (m_thumbPool && !m_thumbPoolOff) { m_thumbPool->setFocusPage(pageAtCenter()); m_thumbPool->requestTile(page, scaleK, px, token, vis); }
+                        else if (m_tv) m_tv->onPoolTileFailed(token);
+                    });
+            // A3: o khong con nhin thay: pool bo neu con trong hang doi; dang ve thi de xong.
+            connect(m_tv.get(), &tr::ui::TileView::poolTileCancel, this,
+                    [this](quint64 token) {
+                        if (m_thumbPool && m_tv && m_thumbPool->cancelTile(token)) m_tv->onPoolTileDropped(token);
+                    });
+            connect(m_thumbPool.get(), &tr::core::ThumbWorkerPool::tileDone, this,
+                    [this, gen](quint64 token, QImage img, int page, int heavy) {
+                        // DE 06h20: so object tu tien trinh phu ⇒ bên chính biết trang nặng/nhẹ, không cần PageCache::acquire.
+                        if (heavy >= 0 && gen == m_thumbPoolGen && m_renderer) {
+                            // DE 30/12 06h20: lan dau biet so ⇒ bao ensureForeignAnnotLayer phan loai lai (cung duong render).
+                            const bool first = !m_renderer->pageObjectCountKnown(page);
+                            m_renderer->setPageObjectCount(page, heavy);
+                            if (first) emit m_renderer->objectCountReady(page, heavy);
+                        }
+                        // Chi de thu (sua_som_khong_trang_exe.py): gia lap may nang, anh tu tien trinh phu ve muon.
+                        static const int kLate = qEnvironmentVariableIntValue("TR_TEST_POOL_DELAY_MS");
+                        if (kLate > 0) { QTimer::singleShot(kLate, this, [this, gen, token, img] { if (gen == m_thumbPoolGen && m_tv) m_tv->onPoolTile(token, img); }); return; }
+                        if (gen == m_thumbPoolGen && m_tv) m_tv->onPoolTile(token, std::move(img)); });
+            connect(m_thumbPool.get(), &tr::core::ThumbWorkerPool::tileFailed, this,
+                    [this, gen](quint64 token) { if (gen == m_thumbPoolGen && m_tv) m_tv->onPoolTileFailed(token); });
+            // Trang da sua co rev > 0 (TileView.run chi giao rev 0 cho pool). editedSerial la ma tab, khong phai co-sua.
+            m_tv->setPoolOn(!m_thumbPoolOff);
+            if (m_renderer) m_renderer->setCountByPool(!m_thumbPoolOff);
+            // DE 26/12 (muc 2): mo tep ⇒ nap truoc trang dang o giua man hinh.
+            m_thumbPool->setFocusPage(pageAtCenter());
+        }
+        // DE 27/12 (loi 6, tvhole mo tep): panel chua gui wish ngay luc mo tep ⇒ mac dinh 124 px va trang dang giua man hinh,
+        // de pool xin thu nho TRUOC lan ve dau (khong de o trong ~300 ms). Panel gui wish that sau thi ghi de.
+        if (m_thumbWishW <= 0) m_thumbWishW = 124;
+        if (m_thumbWishPages.isEmpty()) m_thumbWishPages = QVector<int>{pageAtCenter()};
+        // Xin tien trinh phu TRUOC khi TileView nhan danh sach thu nho: trang da giao pool se khong bi TileView ve chong.
+        if (m_thumbWishW > 0) requestPoolThumbs();
+        if (m_thumbWishW > 0) m_tv->setThumbs(m_thumbWishPages, m_thumbWishW);   // trang khong giao pool (vd tat pool) van co duong TileView
+        restoreThumbsToTv();
+    }
+
+    // Toa do: pageTopY/pageLeftX/pageW/pageH la px logic (zoom m_zoom). TileView lam viec o px may:
+    // scale = zoom*dpr, moi QRect nhan dpr (paint chia lai dpr).
+    const double dpr = devicePixelRatioF();
+    const int top = verticalScrollBar()->value();
+    const int bot = top + viewport()->height();
+    const int left = horizontalScrollBar()->value();
+    const int right = left + viewport()->width();
+    const int vh = viewport()->height();
+    const int dirNow = (top > m_tvLastY) ? 1 : (top < m_tvLastY ? -1 : 0);
+    m_tvLastY = top;
+
+    // Vung trang i tu y0..y1 (logic) giao voi vung nhin theo CA CHIEU NGANG, tra px may.
+    const auto areaOf = [&](int i, int y0, int y1) -> QRect {
+        const int pl = pageLeftX(i);
+        const int x0 = qMax(0, left - pl), x1 = qMin(pageW(i), right - pl);
+        if (x1 <= x0 || y1 <= y0) return {};
+        return QRectF(x0 * dpr, y0 * dpr, (x1 - x0) * dpr, (y1 - y0) * dpr).toAlignedRect();
+    };
+
+    QVector<tr::ui::TileView::Area> visible, ahead;
+    int first = -1, last = -1;
+    for (int i = 0; i < m_pageCount; ++i) {
+        const int pt = pageTopY(i), ph = pageH(i);
+        if (pt + ph <= top || pt >= bot) continue;
+        const QRect r = areaOf(i, qMax(0, top - pt), qMin(ph, bot - pt));
+        if (r.isEmpty()) continue;
+        visible.push_back({i, r});
+        if (first < 0) first = i;
+        last = i;
+    }
+    // Trang ke (+-1) chi lay PHAN SE THAY DAU TIEN, cao 1 vung nhin: dau trang sau khi cuon xuong,
+    // cuoi trang truoc khi cuon len; dung yen => ca hai phia.
+    if ((dirNow >= 0) && last >= 0 && last + 1 < m_pageCount) {
+        const QRect r = areaOf(last + 1, 0, qMin(pageH(last + 1), vh));
+        if (!r.isEmpty()) ahead.push_back({last + 1, r});
+    }
+    if ((dirNow <= 0) && first - 1 >= 0) {
+        const int ph = pageH(first - 1);
+        const QRect r = areaOf(first - 1, qMax(0, ph - vh), ph);
+        if (!r.isEmpty()) ahead.push_back({first - 1, r});
+    }
+    m_tv->setViewportPx(QSize(qRound(viewport()->width() * dpr), qRound(vh * dpr)));   // DE 01h38 muc 1: vua trang/be ngang
+    m_tv->setView(m_zoom * dpr, visible, ahead, dirNow);
+}
+
 
 void ContinuousView::setVectorCacheKey(const QString& keyPath, quint64 keyHash)
 {
@@ -904,6 +1913,7 @@ void ContinuousView::updateVecCacheKeyFromDoc(PdfDocument* doc)
 void ContinuousView::setPageLowRes(int pageIndex, const QImage& img)
 {
     if (img.isNull() || pageIndex < 0) return;
+    if (tr::editphase::enabled()) tr::editphase::mark("cont-setpagelowres",0,0,pageIndex,m_pageLowRes.contains(pageIndex)?1:0);
     // 2026-09-20: anh nen ve SAU ⇒ `daCoGiDeNhin` doi tu false sang true. Dau cu trong
     // m_vecTriedNoCache se chan khong cho xep lich lai ⇒ phai xoa. setPageLowRes() duoc
     // goi o MOI duong co anh (raster day du lan thumbnail tu MainWindow), nen day la chot chung.
@@ -912,6 +1922,7 @@ void ContinuousView::setPageLowRes(int pageIndex, const QImage& img)
         ? downscaleToWidth(img, qMin(320, img.width()))
         : downscaleToHeight(img, qMin(320, img.height()));
     m_pageLowRes.insert(pageIndex, QPixmap::fromImage(lowres));
+    m_pageLowResStale.remove(pageIndex);   // DE 24/12 14h45: thumbnail moi da ghi ⇒ go dau het han
 }
 
 // Dem mau luoi 96x64 khac trang (do "muc" cua anh, khong phu thuoc do phan giai nhieu). 0 neu khong phai anh 32 bit.
@@ -940,7 +1951,19 @@ void ContinuousView::setCachedPagePreview(int pageIndex, const QImage& img)
 void ContinuousView::setPagePartialPreview(int pageIndex, const QImage& img)
 {
     if (img.isNull() || img.depth() != 32 || pageIndex < 0 || pageIndex >= m_pageCount) return;
-    if (m_pageImages.contains(pageIndex) || m_pageLowRes.contains(pageIndex)) return;   // da co gi do de nhin
+    if (m_pageImages.contains(pageIndex) || m_pageLowRes.contains(pageIndex)) {   // da co gi do de nhin
+        // B1b (DE 25/12): ghi nhan ban do DO bi chan de bang chung (rate-limit 1 dong/trang, TR_B1B_LOG=1 moi in).
+        static const bool logOn = qEnvironmentVariableIsSet("TR_B1B_LOG");
+        static QSet<int> sLogged;
+        if (logOn && !sLogged.contains(pageIndex)) {
+            if (sLogged.size() > 256) sLogged.clear();
+            sLogged.insert(pageIndex);
+            qDebug().noquote() << "[b1b] chan ban do dang de len lop da co hinh page=" << pageIndex
+                               << "full=" << m_pageImages.contains(pageIndex)
+                               << "tho=" << m_pageLowRes.contains(pageIndex);
+        }
+        return;
+    }
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     if (now - m_pagePreviewMs.value(pageIndex, 0) < 400) return;   // toi da ~2 ban/giay: tu nho + tao pixmap tren UI
     // Ban do dang ban dau con trang tron (chua ve duoc net nao) ⇒ de nguyen "Loading..." (trang trang
@@ -979,6 +2002,20 @@ struct DownscaleMemo {
     QList<Entry> items;   // cuoi = moi nhat
     qint64 total = 0;
 
+    // DE 20/12 (đuôi zoom-out): ảnh thu nhỏ đã nhớ RỘNG HƠN w nhưng nhỏ nhất ⇒ nguồn rẻ cho w.
+    bool getWiderSource(quint64 docGen, int page, qint64 key, int w, QImage& src) {
+        QMutexLocker lk(&mu);
+        int best = -1;
+        for (int i = 0; i < items.size(); ++i) {
+            const Entry& e = items.at(i);
+            if (e.docGen == docGen && e.page == page && e.srcKey == key && e.w > w
+                && (best < 0 || e.w < items.at(best).w))
+                best = i;
+        }
+        if (best < 0) return false;
+        src = items.at(best).out.first;
+        return !src.isNull();
+    }
     bool get(quint64 docGen, int page, qint64 key, int w, QPair<QImage,QImage>& out) {
         QMutexLocker lk(&mu);
         for (int i = items.size() - 1; i >= 0; --i) {
@@ -1022,7 +2059,7 @@ bool downscaleMemoEnabled() {
 }
 }
 
-void ContinuousView::acceptContinuousImage(int idx, QImage img, double renderedScale)
+void ContinuousView::acceptContinuousImage(int idx, QImage img, double renderedScale, quint64 contentHash, quint64 annotRev)
 {
     m_cacheProbed.remove(idx);
     m_pendingRenderScale.remove(idx);
@@ -1066,6 +2103,10 @@ void ContinuousView::acceptContinuousImage(int idx, QImage img, double renderedS
     // doc no de quyet "alreadyFullQuality" — nhan som = anh 357px mang nhan 4000px
     // ⇒ bo ve lai ⇒ KET MO (chinh cai bẫy 31b). Nhan chi ghi khi ANH THAT da nam trong store.
     if (!phaiNho && !nang) m_pageImageZoom[idx] = renderedScale;
+    // DE 24/12 14h45 (WD_B): nho tỉ lệ vẽ mở đầu (nguồn lớn) để vá sau sửa/Undo vẽ đúng tỉ lệ đó.
+    m_pageSrcScale[idx] = qMakePair(renderedScale, m_zoom);
+    // DE 24/12 12h35: nho tỉ lệ vẽ LON (da thu nho mượt) de lan xin lai sau sua/Undo di cung duong.
+    if (phaiNho) m_contBigScale[idx] = qMakePair(renderedScale / qMax(devicePixelRatioF(), 1e-9), m_zoom);
     qDebug() << "[perf] cont ACCEPT continuousPageReady idx=" << idx
              << "imgW=" << img.width() << "renderedScale=" << renderedScale
              << (phaiNho ? "nhoNen=background" : nang ? "nang=background" : "");
@@ -1090,7 +2131,20 @@ void ContinuousView::acceptContinuousImage(int idx, QImage img, double renderedS
     m_contConversions.remove(idx);
     if (!phaiNho && !nang) {
         m_pageImages[idx] = QPixmap::fromImage(img);
+        m_tempText.remove(idx);   // DE 12h05 muc 3: anh that da ve ⇒ go lop chu tam
+        m_pageImageStale.remove(idx);   // DE 24/12 11h15: anh trang moi ve ⇒ khong con cu
         m_pageImageViewZoom[idx] = m_zoom;
+        m_pageImageContentHash[idx] = contentHash;
+        m_pageImageAnnotRev[idx] = annotRev;
+        // DE 24/12 18h50: anh trang nay DU DIEM ⇒ lop net 0,39x cu (cai khi anh trang con nho) phai go, neu khong
+        // no de len anh trang va lam net dam (probe D: sharpRegion 0,0 934x659 van con sau khi anh lon ve).
+        // DE 25/12 17h40 (N1): chi go lop net khi no KHONG con dung (m_zoom/dpr/phien ban). Go xong ma trang
+        // dang nhin thi hen ve lai ngay, khong cho nhu truoc (khung mau cu het han "mat net").
+        if (m_sharpPage == idx && !sharpCurrentFor(idx)) {
+            m_sharpPage = -1;
+            m_sharpTemp = false; m_sharpPixmap = {};
+            if (pageVisible(idx) && m_primaryPage == idx) m_sharpTimer->start();
+        }
         setPageLowRes(idx, img);
         if (idx == 0) trstartup::mark("page-zero-raster-installed");
         if (pageVisible(idx))
@@ -1108,11 +2162,15 @@ void ContinuousView::acceptContinuousImage(int idx, QImage img, double renderedS
     progress->docGen = docGen;
     progress->storeGen = gen;
     progress->elapsed.start();
+    // DE 22/12 (muc 2): job cu cung trang da bi gen moi thay the ⇒ danh dau, worker queued se bo qua
+    // (pool 1 luong: job thu nho cu chay truoc lam tre ca vung net 1–5 s; ket qua cu van bi bo o luong xong).
+    for (const auto& old : m_contConversionJobs)
+        if (old->page == idx) old->superseded.store(true, std::memory_order_relaxed);
     m_contConversionJobs.append(progress);
     m_contConversions.insert(idx, {img.cacheKey(), outputWidth, renderedScale, docGen, gen});
     ++m_contDownscaleInFlight;   // LƯỢT 37 bước O: probe biết có thu nhỏ đang bay để đổi tab ĐÚNG LÚC
     const double viewZoom = m_zoom;
-    connect(w, &QFutureWatcher<QPair<QImage,QImage>>::finished, this, [this, w, idx, gen, docGen, renderedScale, viewZoom, progress] {
+    connect(w, &QFutureWatcher<QPair<QImage,QImage>>::finished, this, [this, w, idx, gen, docGen, renderedScale, viewZoom, contentHash, annotRev, progress] {
         const QPair<QImage,QImage> res = w->result();
         w->deleteLater();
         --m_contDownscaleInFlight;
@@ -1128,14 +2186,37 @@ void ContinuousView::acceptContinuousImage(int idx, QImage img, double renderedS
             ++m_contStaleDrops;
             return;
         }
-        if (!res.first.isNull()) {
+        // DE 25/12 16h27 (luat chung): anh co chi la anh tam. Neu anh dang giu da dung ti le hien thi
+        // (viewZoom) va cung phien ban noi dung/chu thich thi KHONG thay bang ban co.
+        const bool giuAnhDungTiLe = m_pageImages.contains(idx) && !m_pageImages.value(idx).isNull()
+            && contentHash != 0 && m_pageImageViewZoom.value(idx, -1.0) == viewZoom
+            && m_pageImageContentHash.value(idx, 0) == contentHash
+            && m_pageImageAnnotRev.value(idx, 0) == annotRev;
+        // DE 25/12 (muc 2): trang dang nhin co anh lot dang hien ma CHUA co lop net dung m_zoom ⇒ giu anh dang
+        // hien (da dung noi dung) va xin net truoc; net ve roi moi thay anh lot. Khong de nhip nhat.
+        const bool giuAnhCho = !res.first.isNull() && !giuAnhDungTiLe && pageVisible(idx) && m_primaryPage == idx
+            && m_pageImages.contains(idx) && !m_pageImages.value(idx).isNull() && !sharpCurrentFor(idx);
+        if (giuAnhCho) {
+            qDebug().noquote() << "[cont] downscale-giu page=" << idx << "(cho lop net dung m_zoom truoc khi thay anh lot)";
+            m_sharpTimer->start();
+        } else if (!res.first.isNull() && !giuAnhDungTiLe) {
             m_pageImages[idx] = QPixmap::fromImage(res.first);
+            m_tempText.remove(idx);   // DE 12h05 muc 3: anh that da ve ⇒ go lop chu tam
+            m_pageImageStale.remove(idx);   // DE 24/12 11h15: anh trang moi ve ⇒ khong con cu
             const auto size = pageSizePt(idx);
             m_pageImageZoom[idx] = size.width() > 0 && size.height() > 0
                 ? qMin(renderedScale, qMin(res.first.width() / size.width(),
                                           res.first.height() / size.height()))
                 : renderedScale;
             m_pageImageViewZoom[idx] = viewZoom;
+            m_pageImageContentHash[idx] = contentHash;
+            m_pageImageAnnotRev[idx] = annotRev;
+            // DE 24/12 18h50: anh nguon lon da thu nho xong ⇒ lop net cu cua trang go (xem nhanh tren).
+            // DE 25/12 16h27: KHONG xoa lop net da ve dung m_zoom (cung phien ban): anh co chi la anh tam.
+            if (m_sharpPage == idx && (qAbs(m_sharpScale - m_zoom) >= 1e-9 || m_sharpPixmap.isNull())) {
+                m_sharpPage = -1;
+                m_sharpTemp = false; m_sharpPixmap = {};
+            }
             // The view owns its display pixels; release the oversized source bitmap.
             // DE 09h00+: TRONG LUC ZOOM (chua net) giu anh nguon: bo di ⇒ nấc zoom ke tiep phai VE LAI trang
             // tu PDFium (~240 ms, giu khoa PDFium) truoc khi thu nho lai (log: render 0.978 roi downscale).
@@ -1146,13 +2227,18 @@ void ContinuousView::acceptContinuousImage(int idx, QImage img, double renderedS
             m_pageLowRes.insert(idx, QPixmap::fromImage(res.second));
         m_pagePreview.remove(idx); m_pagePreviewMs.remove(idx); m_pagePreviewInk.remove(idx);
         // DE 09h00+: thoi gian chuyen doi nen (tu luc xep viec toi khi xong) de tach khoi do (a).
+        // DE 22/12 (muc 2): tach thoi gian CHO trong hang doi pool va THOI GIAN TINH de biet nut that.
+        const qint64 tStart = progress->workerStartedMs.load(std::memory_order_acquire);
+        const qint64 tEnd = progress->workerFinishedMs.load(std::memory_order_acquire);
         qDebug().noquote() << "[cont] downscale-xong page=" << idx
-                           << "to=" << res.first.width() << "ms=" << progress->elapsed.elapsed();
+                           << "to=" << res.first.width() << "ms=" << progress->elapsed.elapsed()
+                           << "queueMs=" << tStart << "computeMs=" << (tEnd >= 0 && tStart >= 0 ? tEnd - tStart : -1);
         if (idx == 0 && !res.first.isNull()) trstartup::mark("page-zero-raster-installed");
         if (!pageImageMatchesZoom(idx)) m_contSettleTimer->start();
         // DE 09h00+: khi zoom dang cho ret net, anh trang vua thu nho xong phai DAT LAI hen vung net. Truoc
         // day khong ai hen lai ⇒ vung net cho ~4,4 s (log: blur tiles=1 roi khong co moc nao den sharp request).
-        if (s_zoomPending && pageVisible(idx) && m_primaryPage == idx) m_sharpTimer->start();
+        // DE 25/12 17h40: khong con dieu kien s_zoomPending; chi can trang dang nhin chua co lop net dung.
+        if (pageVisible(idx) && m_primaryPage == idx && !sharpCurrentFor(idx)) m_sharpTimer->start();
         if (pageVisible(idx))
             viewport()->update();
     });
@@ -1168,10 +2254,16 @@ void ContinuousView::acceptContinuousImage(int idx, QImage img, double renderedS
     const qint64 memoKey = img.cacheKey();
     const int memoW = int(needW);
     const bool memoOn = phaiNho && downscaleMemoEnabled();
+    auto startDown = [w, img, needW, phaiNho, idx, progress, memoDocGen, memoKey, memoW, memoOn]() {
     w->setFuture(QtConcurrent::run(continuousConversionPool(), [img, needW, phaiNho, idx, progress, memoDocGen, memoKey, memoW, memoOn]() -> QPair<QImage,QImage> {
         progress->workerThreadId.store(reinterpret_cast<quintptr>(QThread::currentThreadId()), std::memory_order_relaxed);
         progress->workerPriority.store(int(QThread::currentThread()->priority()), std::memory_order_relaxed);
         progress->workerStartedMs.store(progress->elapsed.elapsed(), std::memory_order_release);
+        // DE 22/12 (muc 2): da bi thay the khi con dang xep hang ⇒ khong thu nho (ket qua se bi bo o luong UI).
+        if (progress->superseded.load(std::memory_order_relaxed)) {
+            progress->workerFinishedMs.store(progress->elapsed.elapsed(), std::memory_order_release);
+            return QPair<QImage,QImage>();
+        }
         if (idx == 0) trstartup::mark("page-zero-conversion-run");
         if (idx == 0 && trstartup::enabled())
             qDebug() << "[startup-conversion] workerPriority=" << int(QThread::currentThread()->priority());
@@ -1210,11 +2302,38 @@ void ContinuousView::acceptContinuousImage(int idx, QImage img, double renderedS
                     for (int x = 0; x < img.width(); x += 8) { if (qAlpha(row[x]) != 255) { allOpaque = false; break; } }
                 }
             }
-            const QImage src = (useRgb && allOpaque && img.format() == QImage::Format_ARGB32) ? img.convertToFormat(QImage::Format_RGB32) : img;
+            QImage src = (useRgb && allOpaque && img.format() == QImage::Format_ARGB32) ? img.convertToFormat(QImage::Format_RGB32) : img;
+            // DE 20/12: nguồn là ảnh đã thu nhỏ (rộng hơn đích, nhỏ nhất đã nhớ) thay vì ảnh 3090 px.
+            QImage chained;
+            if (memoOn && downscaleMemo().getWiderSource(memoDocGen, idx, memoKey, memoW, chained)
+                && chained.format() == src.format()) {
+                src = chained;
+                qDebug().noquote() << "[cont] downscale-chain page=" << idx << "src=" << src.width() << "dst=" << memoW;
+            }
             // Chan doan (TR_DOWNSCALE_PHASE, khong doi hanh vi): ket qua chot alpha cho tung anh nguon ARGB32.
             if (qEnvironmentVariableIsSet("TR_DOWNSCALE_PHASE") && img.format() == QImage::Format_ARGB32)
                 qDebug().noquote() << "[cont] downscale-alpha page=" << idx << "allOpaque=" << allOpaque << "src=" << img.width() << "x" << img.height();
-            const QImage main = src.scaledToWidth(int(needW), Qt::SmoothTransformation);
+            // DE 26/12 14h20 (muc 2): vung 30-70 % thu nho net manh bang pixel toi (khong pha loang net mong thanh xam).
+            QImage main;
+            {
+                const double ratio = src.width() > 0 ? double(needW) / double(src.width()) : 1.0;
+                // Mac dinh (TR_DOWNSCALE_RGB tat) nguon van la ARGB32 nen nhanh nay truoc day khong bao gio chay.
+                // Neu mau luoi thua deu dac (alpha 255) thi doi sang RGB32 rieng cho nhanh nay, khong doi useRgb.
+                QImage thinSrc = src;
+                if (ratio >= 0.3 && ratio <= 0.7 && thinSrc.format() == QImage::Format_ARGB32) {
+                    bool opaque = true;
+                    for (int y = 0; y < thinSrc.height() && opaque; y += 8) {
+                        const QRgb* row = reinterpret_cast<const QRgb*>(thinSrc.constScanLine(y));
+                        for (int x = 0; x < thinSrc.width(); x += 8) { if (qAlpha(row[x]) != 255) { opaque = false; break; } }
+                    }
+                    if (opaque) thinSrc = thinSrc.convertToFormat(QImage::Format_RGB32);
+                }
+                if (ratio >= 0.3 && ratio <= 0.7 && thinSrc.format() == QImage::Format_RGB32) {
+                    const int dh = qMax(1, qRound(thinSrc.height() * ratio));
+                    main = tr::core::thinStrokeDownscale(thinSrc, int(needW), dh);
+                }
+                if (main.isNull()) main = src.scaledToWidth(int(needW), Qt::SmoothTransformation);
+            }
             const qint64 scaleMs = tScale.elapsed();
             QElapsedTimer tLow; tLow.start();
             QImage lowres = (main.width() >= main.height())
@@ -1233,6 +2352,26 @@ void ContinuousView::acceptContinuousImage(int idx, QImage img, double renderedS
         progress->workerFinishedMs.store(progress->elapsed.elapsed(), std::memory_order_release);
         return result;
     }));
+    };
+    // DE 25/12 19h28 (4): anh thu nho CHAY SAU vung net. Dang co vung net bay thi hen lai (moi 20 ms, toi da
+    // 1 s); khong bay thi chay ngay, khong tre them.
+    const auto sharpFlying = [this] {
+        return m_sharpFlightPage >= 0 && QDateTime::currentMSecsSinceEpoch() - m_sharpFlightMs < 2000;
+    };
+    if (!sharpFlying()) {
+        startDown();
+    } else {
+        auto* hen = new QTimer(this);
+        hen->setInterval(20);
+        auto dem = std::make_shared<int>(0);
+        connect(hen, &QTimer::timeout, this, [this, hen, dem, startDown, sharpFlying] {
+            if (sharpFlying() && ++*dem < 50) return;
+            hen->stop();
+            hen->deleteLater();
+            startDown();
+        });
+        hen->start();
+    }
 }
 
 // Neo zoom theo TOA DO TAI LIEU (dung chung setZoom + Ctrl+wheel).
@@ -1291,6 +2430,9 @@ void ContinuousView::zoomAnchored(double newZoom, const QPointF& anchorVp)
     // 2) Doi zoom + dung lai bo cuc.
     m_zoom = newZoom;
     rebuildLayout();
+    syncTileView();   // TileView L2 (chi khi TR_TILEVIEW=1): zoom moi => setView scale moi
+    // DE 26/12 11h50 (b): doi zoom ⇒ bo viec ve san trong hang doi cua tien trinh phu; tra token ve TileView.
+    if (m_thumbPool && m_tv) for (quint64 t : m_thumbPool->dropPrewarm()) m_tv->onPoolTileDropped(t);
 
     // 3) SAU rebuild: tinh lai vi tri canvas cua DUNG diem tai lieu do.
     const double newCanvasX = pageLeftX(pg) + fx * pwPt * m_zoom;
@@ -1305,17 +2447,29 @@ void ContinuousView::setZoom(double scale)
 {
     double newZoom = qBound(0.1, scale, 10.0);
     if (qAbs(newZoom - m_zoom) < 1e-9) return;
+    m_imgDebt.clear();   // DE 24/12 19h40: doi zoom ⇒ anh lon con no bo (ti le cu)
+    m_tempText.clear();  // DE 20h15: doi zoom ⇒ go lop chu tam (toa do cu)
     m_zooming = true;
         qDebug().noquote() << "[zoomms] setZoom ENTER from=" << m_zoom << " to=" << newZoom;
+    // DE 23/12 (zoomedHeaderPixels, chan doan, chi khi TR_EDIT_PHASE_AUDIT): anh trang giu lai luc doi zoom
+    // (zoom anh goc). Khong doi hanh vi.
+    static const bool auditZoomRetain=qEnvironmentVariableIsSet("TR_EDIT_PHASE_AUDIT");
+    if(auditZoomRetain) {
+        for(auto it=m_pageImageZoom.cbegin(); it!=m_pageImageZoom.cend(); ++it)
+            qInfo().noquote()<<"[zoomretain] page="<<it.key()<<" imageZoom="<<it.value()<<" to="<<newZoom<<" from="<<m_zoom;
+    }
 
     // Giu diem tai lieu o TAM KHUNG NHIN (cung goc neo voi Ctrl+wheel; cong thuc
     // ti le cu lam nhay vi kGap/kHPad khong no theo zoom).
     // Keep old images as blurry placeholders; paintEvent scales them until
     // new renders arrive. Clearing here would cause a blank-page flash.
     zoomAnchored(newZoom, QPointF(viewport()->width() / 2.0, viewport()->height() / 2.0));
+    // DE 25/12 19h42 (1a): doi zoom cung hen lai prewarm (dung yen 200 ms roi ve vung nhin trang ke).
+    m_prewarmRetries = 0;
+    if (m_prewarmTimer) m_prewarmTimer->start();
 
     // L4: Khong xoa m_sharpPixmap ngay de giu ban mo phong to trong luc cho render vung net moi
-    clearForeignAnnotRegion();   // zoom moi => vung sac net cu het hieu luc
+    // DE 25/12 17h40 (loi 2): KHONG xoa vung sac net chu thich khi doi zoom — paint() ve no gian theo ti le.
     m_primaryPage = -1;
     // 🔴 DB-ZOOMNET (A): xem chu thich o wheelEvent — huy render zoom cu ngay, KHONG de -1 lai.
     if (m_renderer) m_renderer->cancelContinuous();
@@ -1344,10 +2498,95 @@ void ContinuousView::setZoom(double scale)
 viewport()->update();
  m_zoomTimer->start();
         m_sharpTimer->start();
+        requestHeavyPrimaryNow();   // DE 21/12: TR_HEAVY_ZOOM_NOW=1 ⇒ khong cho debounce
         if (m_vecBuildTimer) m_vecBuildTimer->start();
         m_zooming = false;
-        qDebug().noquote() << "[zoomms] setZoom DONE";
+        qDebug().noquote() << "[zoomms] setZoom DONE ms=" << QDateTime::currentMSecsSinceEpoch();
     }
+
+// DE 21/12 (thu nghiem, mac dinh TAT): trang nang dang o giua + vung nhin ghep duoc tu cache
+// kim tu thap ⇒ xin ngay (requestRegionOrCache) thay vi doi zoomTimer/sharpTimer.
+// DE 23/12 22h42 (muc 2): xin vung dang xem cua trang chinh o zoom hien tai (khong phu thuoc trang nang).
+void ContinuousView::requestVisibleSharpRegion()
+{
+    if (!m_renderer || !m_doc || m_pageCount == 0 || m_zoom <= 0.0) return;
+    const int pg = pageAtCenter();
+    if (pg < 0) return;
+    const int pL = pageLeftX(pg), pT = pageTopY(pg);
+    const int sx = horizontalScrollBar()->value(), sy = verticalScrollBar()->value();
+    const int vx0 = qMax(sx, pL), vy0 = qMax(sy, pT);
+    const int vx1 = qMin(sx + viewport()->width(), pL + pageW(pg));
+    const int vy1 = qMin(sy + viewport()->height(), pT + pageH(pg));
+    if (vx1 <= vx0 || vy1 <= vy0) return;
+    requestRegionOrCache(pg, m_zoom, QRect(vx0 - pL, vy0 - pT, vx1 - vx0, vy1 - vy0));
+}
+
+// DE 25/12 B1 (N3): xin vung net cho MOI trang dang thay (tru trang giua, da xin o duong chinh).
+// Lop cua trang khong con thay thi bo (N4: viec da ra khoi man hinh thi huy).
+// DE 25/12 19h42 (1a): trang ke center±1 ⇒ ve san vung nhin o DAU TRANG (nhu luc bam sang trang), ke ca khi
+// trang do chua hien trong khung (sang trang dung vi tri nay, khong phai vi tri cuon hien tai).
+void ContinuousView::prewarmNeighborRegions()
+{
+    if (tileViewFlagOn()) return;   // TileView: khong prewarm vung cu
+    if (!m_renderer || !m_doc || m_pageCount == 0 || m_zoom <= 0.0) return;
+    // Vung net con ban ⇒ hen lai (toi da 10 lan ~2 s) thay vi bo luon (log: prewarm chi chay 1 lan o zoom 1,1).
+    if (!m_renderer->regionIdle()) {
+        if (m_prewarmRetries++ < 10 && m_prewarmTimer) m_prewarmTimer->start();
+        return;
+    }
+    m_prewarmRetries = 0;
+    const int center = pageAtCenter();
+    if (center < 0) return;
+    const int vpW = viewport()->width(), vpH = viewport()->height();
+    for (int p : {center - 1, center + 1}) {
+        if (p < 0 || p >= m_pageCount) continue;
+        const QRect top(0, 0, qMin(vpW, pageW(p)), qMin(vpH, pageH(p)));
+        if (top.isEmpty()) continue;
+        const QRect regionPx = tr::ui::sharpRenderRegion(top, QSize(pageW(p), pageH(p)));
+        m_renderer->prewarmRegion(p, m_zoom, regionPx);
+    }
+}
+
+
+void ContinuousView::requestSideSharpRegions()
+{
+    if (!m_renderer || !m_doc || m_pageCount == 0 || m_zoom <= 0.0) return;
+    for (auto it = m_sharpSide.begin(); it != m_sharpSide.end();) {
+        if (!pageVisible(it.key())) it = m_sharpSide.erase(it); else ++it;
+    }
+    const int center = pageAtCenter();
+    const int sx = horizontalScrollBar()->value(), sy = verticalScrollBar()->value();
+    const int vpW = viewport()->width(), vpH = viewport()->height();
+    for (int p = 0; p < m_pageCount; ++p) {
+        if (p == center || !pageVisible(p) || pageImageDpiOk(p)) continue;
+        const int pL = pageLeftX(p), pT = pageTopY(p);
+        const int vx0 = qMax(sx, pL), vy0 = qMax(sy, pT);
+        const int vx1 = qMin(sx + vpW, pL + pageW(p)), vy1 = qMin(sy + vpH, pT + pageH(p));
+        if (vx1 <= vx0 || vy1 <= vy0) continue;
+        const QRect regionPx = tr::ui::sharpRenderRegion(QRect(vx0 - pL, vy0 - pT, vx1 - vx0, vy1 - vy0),
+                                                         QSize(pageW(p), pageH(p)));
+        const auto sit = m_sharpSide.constFind(p);
+        if (sit != m_sharpSide.constEnd() && qAbs(sit->scale - m_zoom) < 1e-9 && sit->region.contains(regionPx))
+            continue;
+        requestRegionOrCache(p, m_zoom, regionPx);
+    }
+}
+
+void ContinuousView::requestHeavyPrimaryNow()
+{
+    static const bool on = qEnvironmentVariableIntValue("TR_HEAVY_ZOOM_NOW") > 0;
+    if (!on || !m_renderer || !m_doc || m_pageCount == 0) return;
+    const int pg = pageAtCenter();
+    if (pg < 0 || !m_renderer->pageIsHeavy(pg) || m_zoom <= 0.0) return;
+    const int pL = pageLeftX(pg), pT = pageTopY(pg);
+    const int sx = horizontalScrollBar()->value(), sy = verticalScrollBar()->value();
+    const int vx0 = qMax(sx, pL), vy0 = qMax(sy, pT);
+    const int vx1 = qMin(sx + viewport()->width(), pL + pageW(pg));
+    const int vy1 = qMin(sy + viewport()->height(), pT + pageH(pg));
+    if (vx1 <= vx0 || vy1 <= vy0) return;
+    const QRect regionPx(vx0 - pL, vy0 - pT, vx1 - vx0, vy1 - vy0);
+    requestRegionOrCache(pg, m_zoom, regionPx);
+}
 
 void ContinuousView::setDarkMode(bool dark)
 {
@@ -1388,6 +2627,7 @@ void ContinuousView::scrollToPage(int pageIndex, const char* via)
 {
     if (m_pageCount == 0) return;
     pageIndex = qBound(0, pageIndex, m_pageCount - 1);
+    m_tempText.clear();   // DE 20h15: doi trang ⇒ go lop chu tam
     // 🔴 LƯỢT 33f (mục 5 — L tab đang load hiện trang 2 thay vì 0): nghi AI CUỘN LẠI
     // offset sau restore. `via` = caller tự khai ở từng chỗ gọi. Đo, không đoán.
     qDebug().noquote() << "[cont-scroll] scrollToPage" << pageIndex
@@ -1488,6 +2728,16 @@ QPointF ContinuousView::probeRectCenterInViewport(int page, const QRectF& rectPd
     double rectCy = pageTopY(page) + (nr.y() + nr.height() / 2.0) / (phPt > 0 ? phPt : 1.0) * ph;
     return QPointF(rectCx - horizontalScrollBar()->value(),
                    rectCy - verticalScrollBar()->value());
+}
+
+QPointF ContinuousView::probeCharCenterInViewport(int page, const QRectF& rectPdf) const
+{
+    if (!m_doc || !m_doc->isOpen() || page < 0 || page >= m_pageCount) return QPointF(1e9, 1e9);
+    const TextSelection::PageInfo info = TextSelection::pageFor(m_doc->raw(), page);
+    if (!info.tp) return QPointF(1e9, 1e9);
+    const QPointF c = TextSelection::pageRectToDispPt(info, rectPdf.normalized()).center();
+    return QPointF(pageLeftX(page) + c.x() * m_zoom - horizontalScrollBar()->value(),
+                   pageTopY(page) + c.y() * m_zoom - verticalScrollBar()->value());
 }
 
 QTransform ContinuousView::contentEditTransform(int page) const {
@@ -1838,6 +3088,30 @@ QImage ContinuousView::probeSnapshotViewport(int* pagesDrawn, int* pagesWithPixm
         if (!px.isNull() && !px.size().isEmpty()) {
             p.drawPixmap(QRect(vx, vy, cw, ch), px, px.rect());
             ++withPix;
+        }
+        // Lop net vung nhin (cold region, DE 22/12): paintEvent ve no tren trang chinh; probe cung phai
+        // thay no, neu khong trang chi co vung net se hien trang trong snapshot du man hinh da dung.
+        if (i == m_sharpPage && !m_sharpPixmap.isNull() && qAbs(m_sharpScale - m_zoom) < 1e-9)
+            p.drawPixmap(QPoint(vx + m_sharpRegion.x(), vy + m_sharpRegion.y()), m_sharpPixmap);
+        // DE 29/12 (probe z200): chu tam cua lenh sua phai co trong anh chup (giong paintEvent).
+        if (auto tt = m_tempText.constFind(i); tt != m_tempText.constEnd()) {
+            const QSizeF tpt = pageSizePt(i);
+            const double sx = tpt.width() > 0 ? cw / tpt.width() : 0.0, sy = tpt.height() > 0 ? ch / tpt.height() : 0.0;
+            const QRect cell = (sx > 0 && sy > 0) ? QRectF(tt->boundsPt.left() * sx, tt->boundsPt.top() * sy,
+                                      tt->boundsPt.width() * sx, tt->boundsPt.height() * sy)
+                                   .toAlignedRect().intersected(QRect(0, 0, cw, ch)) : QRect();
+            if (!cell.isEmpty()) {
+                const QRect dst = cell.translated(vx, vy).adjusted(-1, -1, 1, 1);
+                p.fillRect(dst, QColor::fromRgb(tt->bg));
+                QFont f(tt->family);
+                f.setPixelSize(qMax(1, qRound(tt->sizePt * sx)));
+                f.setHintingPreference(QFont::PreferNoHinting);
+                p.save();
+                p.setFont(f);
+                p.setPen(QColor::fromRgba(tt->color));
+                p.drawText(QPointF(dst.left(), dst.top() + QFontMetrics(f).ascent()), tt->text);
+                p.restore();
+            }
         }
         p.setPen(m_darkMode ? QColor(255, 255, 255, 46) : QColor(15, 30, 60, 28));  // bb-ok: vien
         p.setBrush(Qt::NoBrush);
@@ -2236,6 +3510,11 @@ if (primaryChanged) {
                       m_pendingRenderScale.clear();
                       qDebug() << "[perf] cont primary=" << primary << "zoom=" << m_zoom;
                       m_primaryPage = primary;
+                      {   // DE 25/12 18h28 (B): do thoi gian dung yen truoc lan doi trang nay
+                          const qint64 nowPrim = QDateTime::currentMSecsSinceEpoch();
+                          m_primaryIdleMs = m_primarySetMs ? nowPrim - m_primarySetMs : 1000000;
+                          m_primarySetMs = nowPrim;
+                      }
                      m_lastRequestZoom = m_zoom;
                       m_primaryRequested = false;
                       m_retryTimer->setProperty("tries", 0);   // V2: luot xem trang moi = ngan sach thu lai moi
@@ -2320,6 +3599,11 @@ if (primaryChanged) {
                         m_freshDocument = false;
                         qDebug() << "[perf] cont settle NON ly do=doc-moi page=" << primary;
                         m_contSettleTimer->start(1);
+                    } else if (m_primaryIdleMs >= 400) {
+                        // DE 25/12 18h28 (B): trang dung yen >= 400 ms truoc khi chuyen toi ⇒ ve ngay, khong cho settle 400 ms.
+                        // Chuyen trang lien tiep (< 400 ms) van settle nhu cu.
+                        qDebug() << "[perf] cont settle NON ly do=dung-yen page=" << primary;
+                        m_contSettleTimer->start(0);
                     } else
                         m_contSettleTimer->start();
                 }
@@ -2353,9 +3637,13 @@ if (primaryChanged) {
                         m_pendingRenderScale.remove(it.key());
                         m_pageImageZoom.remove(it.key());
                         m_pageImageViewZoom.remove(it.key());
+                        m_pageImageContentHash.remove(it.key());
+                        m_pageImageAnnotRev.remove(it.key());
                         ++m_contStoreGen[it.key()];   // LƯỢT 37: trang bi don kho ⇒ thu nhỏ nền đang
                                                       // bay cho no khong duoc ghi nguoc lai (cung
                                                       // nguyên nhân như doi tai lieu).
+                        m_pageImageStale.remove(it.key());
+                        if (tr::editphase::enabled()) tr::editphase::mark("cont-sweep-drop-image",0,0,it.key(),0);
                         it = m_pageImages.erase(it);
                     } else {
                         ++it;
@@ -2382,7 +3670,8 @@ if (primaryChanged) {
                                 hasLow = true;
                             }
                         }
-                        if (!hasLow)
+                        // DE 25/12 (muc 3): trang cho noi dung moi ⇒ khong thumbnail.
+                        if (!hasLow && !m_contentAwait.contains(i) && !tileViewFlagOn())   // TileView: khong thumbnail ca trang
                             emit needThumbnail(i);
                     }
                 }
@@ -2395,6 +3684,7 @@ const qint64 _m=_e.elapsed(); if(_m>20) qDebug().noquote()<<"[scrollms] requestV
 
 void ContinuousView::requestNeighborPages()
 {
+    if (tileViewOn()) return;   // DE 26/12 11h25: TileView bat ⇒ khong xin trang ke can bang duong cu (PDFium ve ca trang)
     if (m_zooming) {
         qDebug() << "[cont] SKIP requestNeighborPages — dang zoom";
         return;
@@ -2486,8 +3776,13 @@ void ContinuousView::syncUrgentPrimary()
     auto& g = g_pdfiumUrgentPage();
     // vectorWillRender: trang do lop vector ve, raster KHONG bao gio ve => khong duoc
     // gi thumbnail mai mai (bang 5 s o worker chi la phep bua, day moi la dung).
-    const bool waiting = m_primaryPage >= 0 && !m_pageImages.contains(m_primaryPage)
+    const bool waiting0 = m_primaryPage >= 0 && !m_pageImages.contains(m_primaryPage)
                          && !vectorWillRender(m_primaryPage);
+    // CEO 25/12 19h28 (2): vùng nét của trang chính đang bay ⇒ không đặt cờ khẩn (vùng nét không bị
+    // ngủ chờ ảnh cả trang). Về rồi onRegionReady gọi lại hàm này.
+    const bool sharpFlying = m_sharpFlightPage == m_primaryPage
+                             && QDateTime::currentMSecsSinceEpoch() - m_sharpFlightMs < 2000;
+    const bool waiting = waiting0 && !sharpFlying;
     if (isVisible()) {
         if (waiting)
             g_pdfiumUrgentPageDeadline().store(QDateTime::currentMSecsSinceEpoch() + 5000,
@@ -2513,9 +3808,106 @@ bool ContinuousView::pageImageMatchesZoom(int page) const
     return qAbs(m_pageImageViewZoom.value(page, -1.0) - m_zoom) < 1e-9;
 }
 
+bool ContinuousView::imageAtViewScale(int page) const
+{
+    return pageImageMatchesZoom(page);
+}
+
+void ContinuousView::serviceImgDebt()
+{
+    if (tileViewOn()) return;   // DE 26/12 00h58 (muc 1): TileView lo hinh, khong xin lai anh lon bang duong cu
+    // DE 24/12 19h40: xin lai anh lon cho trang con no. Moi trang: xong (co anh lon o zoom hien tai) ⇒ go;
+    // khong con nhin thay ⇒ go (trang tu xin khi cuon toi); dang co yeu cau cho ⇒ cho; het 3 lan ⇒ go.
+    if (m_imgDebt.isEmpty() || !m_renderer || !m_doc) return;
+    // DE 24/12 22h10 b: Edit con cho khoa ⇒ chua xin lai, cho timer ke tiep (no khong bi mat).
+    if (editPendingNow()) { if (!m_imgDebtTimer->isActive()) m_imgDebtTimer->start(); return; }
+    const int vy0 = verticalScrollBar()->value(), vy1 = vy0 + viewport()->height();
+    const QList<int> pages = m_imgDebt.keys();
+    for (int page : pages) {
+        ImgDebt d = m_imgDebt.value(page);
+        const auto src = m_pageSrcScale.value(page);
+        const bool got = m_pageImages.contains(page) && !m_pageImageStale.contains(page)
+                         && src.first >= d.targetScale - 1e-9 && qAbs(src.second - m_zoom) < 1e-9
+                         && qAbs(m_pageImageViewZoom.value(page, -1.0) - m_zoom) < 1e-9;
+        if (qAbs(d.zoom - m_zoom) > 1e-9 || got) { m_imgDebt.remove(page); continue; }
+        const int pT = pageTopY(page), pB = pT + pageH(page);
+        if (pB < vy0 || pT > vy1 || d.tries >= 3) { m_imgDebt.remove(page); continue; }
+        if (m_continuousRequested.contains(page) || m_pendingRenderScale.contains(page)) continue;
+        d.tries++;
+        m_imgDebt[page] = d;
+        qDebug().noquote() << "[debt] xin lai anh lon page=" << page << "lan=" << d.tries << "scale=" << d.targetScale;
+        // Ve CA TRANG o ti le nguon, KHONG qua duong vung nhin (vung o ti le khac zoom bi onRegionReady bo: zoomMismatch).
+        m_pendingRenderScale.insert(page, d.targetScale);
+        m_renderer->requestPageForContinuous(page, d.targetScale * devicePixelRatioF(), 0);
+    }
+    if (!m_imgDebt.isEmpty() && !m_imgDebtTimer->isActive()) m_imgDebtTimer->start();
+}
+
 void ContinuousView::requestContinuousRender(int page, double scale)
 {
+    if (tileViewOn()) return;   // DE 26/12 00h58: TileView dang bat ⇒ khong ve ca trang bang duong cu
+    if (tileDiagOn())
+        qInfo().noquote()<<"[zoomreq] requestContinuousRender page="<<page<<"scale="<<scale<<"renderer="<<(m_renderer!=nullptr)<<"doc="<<(m_doc!=nullptr);
     if (!m_renderer || !m_doc) return;
+    // DE 24/12 12h35: trang da duoc ve LON roi thu nho (phaiNho) o cung zoom ⇒ xin lai o dung tỉ lệ lon do,
+    // de ảnh về đúng đường thu nho mượt như lần mở đầu (không vẽ thẳng ở tỉ lệ nhỏ ⇒ không đậm).
+    // DE 24/12 20h50 (A): da nang len ti le lon ⇒ di THANG duong ca trang (khong vao nhanh vung nhin: vung o ti le
+    // khac zoom bi onRegionReady bo, zoomMismatch).
+    bool bigUpgraded = false;
+    // DE 25/12 16h27 (N1): lop net DUNG m_zoom×dpr cung phien ban noi dung thi KHONG keo anh lon 4000 px
+    // (no co xuong va ghi de len lop net ⇒ nét thành xám sau xoá/hoàn tác).
+    const bool sharpCurrent = sharpCurrentFor(page);
+    if (auto bit = m_contBigScale.constFind(page); bit != m_contBigScale.constEnd() && !sharpCurrent
+        && qAbs(bit->second - m_zoom) <= 1e-9 && qAbs(scale - m_zoom) <= 1e-9 && bit->first > scale * 1.5) {
+        qDebug().noquote() << "[perf] cont re-request at big scale page=" << page << "scale=" << bit->first << "was=" << scale;
+        scale = bit->first;
+        bigUpgraded = true;
+    }
+    // DE 20/12 (YEU_CAU_ZOOM_1220 buoc a): dem theo trang moi lan xin ve ca trang khi zoom. Chi log, khong doi hanh vi.
+    if (tileDiagOn()) {
+        qDebug().noquote() << "[zoomcnt] requestContinuousRender page=" << page << "scale=" << scale
+                           << "objs=" << m_renderer->pageObjectCount(page) << "heavy=" << m_renderer->pageIsHeavy(page);
+        // DE 21/12: lan dau chua biet so object trang ⇒ trang nang bi coi la nhe, di duong ve ca trang (~3-4 s).
+        if (!m_renderer->pageObjectCountKnown(page))
+            qDebug().noquote() << "[coldcount] page=" << page << "chua biet so object (lan dau)";
+    }
+    // DE 20/12 (thu nghiem TR_HEAVY_VIEW_ONLY=1, mac dinh TAT): trang nang khong xin ve CA TRANG (~1,4 s PDFium)
+    // ma chi xin VUNG NHIN qua requestRegionOrCache (ghep o kim tu thap neu co). Vung = giao viewport voi trang.
+    // DE 20/12 17h (do HV warm/cold, BAO_CAO_ZOOM_1220): mac dinh BAT (trang nang di duong vung nhin,
+    // o thieu di tile-server). TR_HEAVY_VIEW_ONLY=0 de tat.
+    static const bool heavyViewOnly = qEnvironmentVariableIsSet("TR_HEAVY_VIEW_ONLY")
+        ? qEnvironmentVariableIntValue("TR_HEAVY_VIEW_ONLY") > 0 : true;
+    // DE 21/12 (TR_COLD_REGION): trang CHUA biet so object (lan dau sau mo tep) coi la nang
+    // ⇒ di duong vung nhin, khong ve ca trang (PdfRenderer::isHeavyPage cung mac dinh "nang").
+    // DE 22/12: mac dinh BAT (gốc khung max: pageIsHeavy=false khi objs=0 ⇒ ve ca trang 8-13 s). TR_COLD_REGION=0 de tat.
+    static const bool coldRegion = !qEnvironmentVariableIsSet("TR_COLD_REGION")
+        || qEnvironmentVariableIntValue("TR_COLD_REGION") > 0;
+    const bool unknownCount = coldRegion && page >= 0 && !m_renderer->pageObjectCountKnown(page);
+    // DE 20/12 18h10: trang nang co DU o cache cho ca trang o muc scale nay ⇒ ghep vung nhin tu cache,
+    // KHONG xin PDFium ve ca trang (ProgressiveRenderTask giu s_pdfiumMutex 10+ s khi mo tep).
+    // Chi doc dia; cache chua du thi giu nguyen duong cu.
+    const bool wholeCached = page >= 0 && scale > 0.0 && wholePageCachedAt(page, scale);
+    if (!bigUpgraded && (heavyViewOnly || unknownCount || wholeCached) && page >= 0
+        && (m_renderer->pageIsHeavy(page) || unknownCount || wholeCached) && scale > 0.0) {
+        const int pL = pageLeftX(page), pT = pageTopY(page);
+        const int sx = horizontalScrollBar()->value(), sy = verticalScrollBar()->value();
+        const int vx0 = qMax(sx, pL), vy0 = qMax(sy, pT);
+        const int vx1 = qMin(sx + viewport()->width(), pL + pageW(page));
+        const int vy1 = qMin(sy + viewport()->height(), pT + pageH(page));
+        if (vx1 > vx0 && vy1 > vy0) {
+            const QRect regionPx(vx0 - pL, vy0 - pT, vx1 - vx0, vy1 - vy0);
+            requestRegionOrCache(page, scale, regionPx);
+            return;
+        }
+    }
+    // DE 20/12 16h58 (chan doan, khong doi hanh vi): trang nang roi xuong duong ve CA TRANG tren UI
+    // (requestPageForContinuous) ⇒ ghi ly do (scale, zoom, trang chinh, dem object) de khoanh nguon net cham.
+    if (tileDiagOn() && m_renderer->pageIsHeavy(page))
+        qDebug().noquote() << "[heavyfall] page=" << page << "scale=" << scale << "zoom=" << m_zoom
+                           << "primary=" << m_primaryPage << "objs=" << m_renderer->pageObjectCount(page)
+                           << "hasImg=" << m_pageImages.contains(page);
+    // DE 25/12 19h28 (B3 gay "hai ben cho nhau"): KHONG hoan ca trang de cho vung net bay. Vung net
+    // khong con ngu cho anh ca trang (PdfRenderer RegionRenderTask), nen anh ca trang chay ngay.
     m_renderer->setPrimaryPageHint(m_primaryPage);   // DE 09h00+: trang dang xem khong bi day sang worker khi chua dem
     // [zoomms] TR_DEFER_HEAVY_ZOOM=1: dang zoom thi KHONG xin ve lai trang nang DA CO anh (anh cu van hien,
     // mo nhung khong trang). Trang nang giu s_pdfiumMutex vai giay; hoan toi khi zoom xong, roi hen lai.
@@ -2628,6 +4020,7 @@ bool ContinuousView::rasterOnlyApplies(int pg) const
 
 void ContinuousView::ensureVectorLayers()
 {
+    if (tileViewFlagOn()) return;   // TileView: khong dung lop vector
     if (contRasterOnlyEnv()) return;   // raster-only: khong dung lop vector nao ca
     // 🔴 GO BO 2026-08-31: dong `if (m_fastMode) return;` chan CHINH duong lam View Fast nhanh.
     // Owner hoi dung cho: "sao khong xem Single xu ly trang quai vat the nao ma nhanh vay".
@@ -2863,6 +4256,7 @@ for (auto it = m_vecStore->begin(); it != m_vecStore->end(); ) {
 
 void ContinuousView::buildPrimaryVectorLayer()
 {
+    if (tileViewOn()) return;   // DE 26/12 00h58: TileView lo ve, khong dung lop vector cua duong cu
     if (m_fastMode) return;
     if (!m_doc || m_pageCount == 0) return;
     const int pg = m_primaryPage;
@@ -3187,6 +4581,83 @@ void ContinuousView::datLaiLenhVeTrang(int page) {
     if (!m_renderer || page < 0 || page >= m_pageCount) return;
     qDebug().noquote() << "[markup] dat lai lenh ve trang" << page;
     requestContinuousRender(page, m_zoom);
+    // DE 24/12 12h05 (2): vung da hoan vi byte ⇒ xin lai dung vung do o ti le anh khi noi dung da ap.
+    if (m_staleWaitPage == page && !m_renderer->contentBytesPending(page) && !m_renderer->pageContentStale(page)) {
+        const int wp = m_staleWaitPage;
+        const QRect wr = m_staleWaitRegion;
+        const double ws = m_staleWaitScale;
+        m_staleWaitPage = -1;
+        m_staleWaitRegion = QRect();
+        const auto pit = m_pageImages.constFind(wp);
+        if (pit != m_pageImages.constEnd() && !pit->isNull() && ws > 0) {
+            qDebug().noquote() << "[patch] cont stale re-request page=" << wp << "region=" << wr;
+            queueImagePatchRender(wp, m_zoom, wr, *pit);
+        }
+    }
+}
+
+// DE 24/12 09h55 (a): anh trang co du diem cho zoom hien tai (cung dieu kien dpiOk o paint).
+bool ContinuousView::pageImageDpiOk(int page) const
+{
+    const auto imIt = m_pageImages.constFind(page);
+    if (imIt == m_pageImages.constEnd() || imIt->isNull()) return false;
+    const QSizeF ps = pageSizePt(page);
+    const double needPx = qMax(ps.width(), ps.height()) * m_zoom * devicePixelRatioF() * 0.98;
+    return qreal(qMax(imIt->width(), imIt->height())) >= needPx;
+}
+
+// DE 24/12 09h55 (a): anh trang o ti le s (px/pt) khac luoi view m_zoom. Xin PDFium render DUNG vung (quy ve ti le
+// anh, nới 2 px) roi onRegionReady dan vao anh trang. Tra false neu khong ap dung duoc (duong cu).
+bool ContinuousView::queueImagePatchRender(int page, double scale, const QRect& regionPx, const QPixmap& pageImage)
+{
+    // DE 24/12 10h45 muc 1: ly do tu choi xin ve lai vung (chi de chan doan trong log).
+    auto why=[&](const char* w){ qInfo().noquote()<<QStringLiteral("[patch-why] queueImagePatch reject=%1 page=%2 zoom=%3 scale=%4 img=%5x%6").arg(QLatin1String(w)).arg(page).arg(m_zoom,0,'g',6).arg(scale,0,'g',6).arg(pageImage.width()).arg(pageImage.height()); return false; };
+    if (!m_renderer) return why("no-renderer");
+    if (m_fgnRegPage == page) return why("fgn-page");
+    if (pageImage.isNull()) return why("img-null");
+    if (!pageImageMatchesZoom(page)) return why("zoom-mismatch-cache");
+    if (qAbs(scale - m_zoom) > 1e-3 * qMax(m_zoom, 1e-9)) return why("scale-ne-zoom");
+    const QSizeF ps = pageSizePt(page);
+    if (ps.width() <= 0 || ps.height() <= 0) return why("page-size");
+    const double sImg = pageImage.width() / ps.width();          // px anh / pt
+    const double sImgH = pageImage.height() / ps.height();
+    if (sImg <= 0 || qAbs(sImg - sImgH) > 0.02 * sImg) return why("aspect");
+    const double k = sImg / qMax(m_zoom, 1e-9);                  // ti le anh / view
+    if (k < 0.25 || k > 8.0) return why("ratio-range");
+    const int x0 = qFloor(regionPx.left() * k) - 2, y0 = qFloor(regionPx.top() * k) - 2;
+    const int x1 = qCeil((regionPx.right() + 1) * k) + 2, y1 = qCeil((regionPx.bottom() + 1) * k) + 2;
+    const QRect imgR = QRect(QPoint(x0, y0), QPoint(x1, y1)).intersected(QRect(QPoint(0, 0), pageImage.size()));
+    if (imgR.isEmpty()) return why("empty-region");
+    // DE 24/12 12h05 (2): vung o ti le F lan ti le anh roi thu nho SmoothTransformation ve imgR truoc khi dan (nhu ngoi tren dia).
+    // DE 24/12 (muc 1): thu anh trang tu ngoi 72 dpi (TR_PATCH_LEVEL=1). Probe WD_B cho xau hon (203 trong khung, max 62),
+    // nen MAC DINH giu F=4 (cach cu). Khong bat mac dinh.
+    const bool legacy = qEnvironmentVariableIntValue("TR_PATCH_LEVEL") <= 0;
+    int dpiLvl = 72;
+    if (!legacy) for (int d : {72, 144, 288}) { dpiLvl = d; if (d / 72.0 + 1e-9 >= sImg) break; }
+    // DE 24/12 14h45 (WD_B): neu anh trang lay tu nguon LON hon (lan mo dau, cung zoom) thi vá o DUNG tỉ lệ vẽ
+    // nguon do (rồi thu nho mượt ve ti le anh), giong duong tao ra anh trang. Khong thi giu 4x nhu cu.
+    // DE 25/12 MOT KIEU VE: anh trang DUNG ti le view (k≈1) ⇒ ve THANG o m_zoom, khong 4x/nguon lon roi thu nho.
+    const bool directOne = imageAtViewScale(page);
+    const auto srcIt = m_pageSrcScale.constFind(page);
+    const bool useSrc = !directOne && srcIt != m_pageSrcScale.cend() && qAbs(srcIt->second - m_zoom) <= 1e-9
+                        && srcIt->first > sImg * 1.5;
+    const bool plainLegacy = legacy && !useSrc && !directOne;
+    const double kk = directOne ? 1.0 : useSrc ? srcIt->first / sImg : (legacy ? 4.0 : (dpiLvl / 72.0) / sImg);   // px o muc ngoi / px anh trang
+    const int F = plainLegacy ? qMax(1, qEnvironmentVariableIntValue("TR_PATCH_F") > 0 ? qEnvironmentVariableIntValue("TR_PATCH_F") : 4) : 0;
+    const QRect hiR = plainLegacy ? QRect(imgR.topLeft() * F, imgR.size() * F)
+                                  : QRect(QPoint(qFloor(imgR.left() * kk), qFloor(imgR.top() * kk)),
+                                          QPoint(qCeil((imgR.right() + 1) * kk), qCeil((imgR.bottom() + 1) * kk)) - QPoint(1, 1));
+    m_pendingImgPatchPage = page;
+    m_pendingImgPatch = hiR;
+    m_pendingImgPatchScale = directOne ? m_zoom : useSrc ? srcIt->first : (plainLegacy ? sImg * F : (dpiLvl / 72.0));
+    m_pendingImgPatchDst = imgR;
+    m_pendingImgPatchRetry = 0;
+    ++m_contStoreGen[page];
+    m_continuousRequested.remove(page);
+    m_pendingRenderScale.remove(page);
+    qDebug().noquote() << "[patch] cont image patch render page=" << page << "imgRegion=" << imgR << "hi=" << hiR << "scale=" << m_pendingImgPatchScale;
+    emitRegionNeeded(page, m_pendingImgPatchScale, hiR);
+    return true;
 }
 
 // DE 16/12 muc 2: dan patch vao anh nen cua trang khi khong co anh net. Chi khi anh khop tuyet doi voi
@@ -3199,15 +4670,19 @@ bool ContinuousView::applyDirtyPatchToPageImage(int page, double scale, const QR
     };
     const auto it=m_pageImages.find(page);
     if (it==m_pageImages.end() || it->isNull()) return reject("view-patch-reject-no-page-image");
-    // DE 16/12 muc 2: dieu kien khop luoi pixel nam trong tr::ui::pageImagePatchFits (co test tr_edit_patch_fit).
+    // DE 16/12 muc 2: dieu kien khop luoi pixel nam trong tr::ui::pageImagePatchFits (co test the Edit module).
     if (tr::editphase::enabled())
         qInfo().noquote() << QStringLiteral("[e6-fit] page=%1 pageW=%2 pageH=%3 img=%4x%5 cacheScale=%6 cacheViewZoom=%7 zoom=%8 patchScale=%9 region=%10 patchPx=%11x%12 fgn=%13")
             .arg(page).arg(pageW(page)).arg(pageH(page)).arg(it->width()).arg(it->height())
             .arg(m_pageImageZoom.value(page,-1.0),0,'g',9).arg(m_pageImageViewZoom.value(page,-1.0),0,'g',9).arg(m_zoom,0,'g',9).arg(scale,0,'g',9)
             .arg(QStringLiteral("%1,%2 %3x%4").arg(regionPx.x()).arg(regionPx.y()).arg(regionPx.width()).arg(regionPx.height())).arg(img.width()).arg(img.height()).arg(m_fgnRegPage==page);
     if (!tr::ui::pageImagePatchFits(QSize(pageW(page),pageH(page)), it->size(), regionPx, img.size(),
-            m_pageImageZoom.value(page,-1.0), m_pageImageViewZoom.value(page,-1.0), m_zoom, scale, m_fgnRegPage==page))
+            m_pageImageZoom.value(page,-1.0), m_pageImageViewZoom.value(page,-1.0), m_zoom, scale, m_fgnRegPage==page)) {
+        // DE 24/12 09h55 (a): anh trang giu o ti le khac luoi view (vd 1,68x) ⇒ khong dan thang duoc. Xin PDFium
+        // dung LAI DUNG VUNG do o ti le cua anh trang roi dan khi ve (onRegionReady); khong dung lai ca trang.
+        if (queueImagePatchRender(page, scale, regionPx, *it)) return true;
         return reject("view-patch-reject-page-fit");
+    }
     {
         QImage canvas=it->toImage();
         if (canvas.isNull() || (canvas.format()!=QImage::Format_ARGB32_Premultiplied && canvas.format()!=QImage::Format_RGB32 && canvas.format()!=QImage::Format_ARGB32))
@@ -3221,6 +4696,7 @@ bool ContinuousView::applyDirtyPatchToPageImage(int page, double scale, const QR
     ++m_contStoreGen[page];
     m_continuousRequested.remove(page);
     m_pendingRenderScale.remove(page);
+    m_tempText.remove(page);   // DE 12h05 muc 3: anh that da dan ⇒ go lop chu tam
     qDebug().noquote() << "[patch] cont dirty pasted page-image page=" << page << "region=" << regionPx;
     const QRect onViewport = tr::ui::viewportPatchRect(regionPx, QPoint(pageLeftX(page), pageTopY(page)),
         QPoint(horizontalScrollBar()->value(), verticalScrollBar()->value()), viewport()->size(), 2);
@@ -3238,41 +4714,117 @@ bool ContinuousView::applyDirtyPatch(int page, double scale, const QRect& region
         return false;
     };
     if (img.isNull()) return reject("view-patch-reject-img-null");
-    // DE 16/12 muc 2: khong co anh net cua trang (anh nen da du, sharp bi bo) ⇒ dan vao anh nen cua trang.
+    // DE 25/12 18h28 (A): LUON dan vao anh trang nam duoi (khong con bo qua vi pageImageDpiOk).
+    // Khong co lop net cua trang ⇒ chi anh trang.
     if (page != m_sharpPage || m_sharpPixmap.isNull()) return applyDirtyPatchToPageImage(page, scale, regionPx, img);
     // Vung ban ve theo luoi pixel that cua trang (pageW/ptW), anh net theo m_zoom: hai luoi lech
-    // <0,1 % (≈<1 px o mep trang). Chap nhan trong 0,1 %; lech lon hon thi duong cu.
+    // <0,1 % (≈<1 px o mep trang). Chap nhan trong 0,1 %.
     const double tol = 1e-3 * qMax(m_zoom, 1e-9);
-    if (qAbs(scale - m_sharpScale) > tol) return reject("view-patch-reject-scale-sharp");
-    if (qAbs(scale - m_zoom) > tol) return reject("view-patch-reject-scale-zoom");
-    // Dan thang vao pixmap (khong toImage/fromImage ca anh net): chi ghi vung patch.
-    if (img.size() != regionPx.size()) return reject("view-patch-reject-img-size");
-    if (m_sharpPixmap.size() != m_sharpRegion.size()) return reject("view-patch-reject-pixmap-size");
-    if (!m_sharpRegion.contains(regionPx)) return reject("view-patch-reject-outside-region");
-    {
+    const char* sharpWhy = nullptr;
+    if (qAbs(scale - m_sharpScale) > tol) sharpWhy = "view-patch-reject-scale-sharp";
+    else if (qAbs(scale - m_zoom) > tol) sharpWhy = "view-patch-reject-scale-zoom";
+    else if (img.size() != regionPx.size()) sharpWhy = "view-patch-reject-img-size";
+    else if (m_sharpPixmap.size() != m_sharpRegion.size()) sharpWhy = "view-patch-reject-pixmap-size";
+    if (sharpWhy) {
+        // Lop net cu khong con dung ti le/kich thuoc: bo no (anh trang da dan ben duoi) va xin lai net.
+        reject(sharpWhy);
+        m_sharpPage = -1; m_sharpTemp = false; m_sharpPixmap = {};
+        if (pageVisible(page) && m_primaryPage == page) m_sharpTimer->start();
+        return applyDirtyPatchToPageImage(page, scale, regionPx, img);
+    }
+    // Lop net: chi dan phan GIAO voi vung dirty (khong dan ra ngoai m_sharpRegion).
+    const QRect g = regionPx & m_sharpRegion;
+    if (!g.isEmpty()) {
         QPainter pp(&m_sharpPixmap);
         pp.setCompositionMode(QPainter::CompositionMode_Source);
-        pp.drawImage(regionPx.topLeft() - m_sharpRegion.topLeft(), img);
+        pp.drawImage(g.topLeft() - m_sharpRegion.topLeft(), img, QRect(g.topLeft() - regionPx.topLeft(), g.size()));
     }
-    // Yeu cau render cu cua trang (co the mang noi dung truoc khi sua) bi bo, nhu patchPageBounds.
-    ++m_contStoreGen[page];
-    m_continuousRequested.remove(page);
-    m_pendingRenderScale.remove(page);
-    qDebug().noquote() << "[patch] cont dirty pasted page=" << page << "region=" << regionPx;
-    // DE 15/12 (muc 3): chi ve lai vung vua dan (doi sang toa do viewport + 2 px mep), khong repaint ca view.
-    // E6 (DE 16/12 muc 2 UI): mapping shared with tests/edit/TestEditViewRect (margin 2 px, clipped to the viewport).
-    const QRect onViewport = tr::ui::viewportPatchRect(regionPx, QPoint(pageLeftX(page), pageTopY(page)),
-        QPoint(horizontalScrollBar()->value(), verticalScrollBar()->value()), viewport()->size(), 2);
-    // E6 (DE 16/12 muc 1, diagnostic): thoi diem xin ve lai vung dan (de do tre toi view-paint).
-    tr::editphase::mark("view-update-req-patch",0,0,page,0);
-    viewport()->update(onViewport);
-    return true;
+    // Anh trang nam duoi LUON duoc dan (phan ngoai lop net cung can), khong de anh cu che sau lop net.
+    return applyDirtyPatchToPageImage(page, scale, regionPx, img);
 }
 
 bool ContinuousView::patchPageBounds(int page, const QVector<QRectF>& boundsPt)
 {
     // BETA-95: chi vá khi trang dang co anh net cung zoom. Khong co thi tra false (goi invalidatePage).
     if (!m_renderer || !m_doc || page < 0 || page >= m_pageCount || boundsPt.isEmpty()) return false;
+    // DE 24/12 09h55 (a/b): trang co anh du diem ⇒ KHONG giu lop net 0,39x (lech do dam). Ve lai bbox o ti le anh
+    // trang va dan vao anh trang; khong dung lop net cu.
+    if (pageImageDpiOk(page) && pageImageMatchesZoom(page)) {
+        const QSizeF pt = pageSizePt(page);
+        const QSize pagePx(pageW(page), pageH(page));
+        const double marginPt = 2.0 / qMax(m_zoom, 1e-6);
+        QRect patch;
+        for (const QRectF& b : boundsPt) {
+            const QRect r = tr::ui::displayBoundsToPixels(b.adjusted(-marginPt, -marginPt, marginPt, marginPt),
+                                                          pt, pagePx);
+            if (!r.isEmpty()) patch = patch.isNull() ? r : patch.united(r);
+        }
+        // DE 25/12 muc 1 B.1: KHONG bo hinh net khi chua co hinh thay. Chi ve lai phan bbox nam trong anh net.
+        auto keepSharpAndPatch = [this, page, patch]() {
+            if (m_sharpPage != page || m_sharpPixmap.isNull() || qAbs(m_sharpScale - m_zoom) > 1e-9) return;
+            const QRect sp = patch.intersected(m_sharpRegion);
+            if (sp.isEmpty()) return;
+            m_pendingSharpPatch = sp;
+            m_pendingSharpPatchPage = page;
+            // DE 25/12 17h40 (chan doan xoa cham, TR_N1_DIAG>0): moc thoi gian dat yeu cau va dan vung net.
+            static const bool n1DiagXoa = qEnvironmentVariableIntValue("TR_N1_DIAG") > 0;
+            if (n1DiagXoa)
+                qDebug().noquote() << "[n1xoa] pending-sharp page=" << page << "region=" << sp
+                                   << "ms=" << QDateTime::currentMSecsSinceEpoch();
+            emitRegionNeeded(page, m_zoom, sp);
+        };
+        // DE 24/12 14h45 (WD_B): anh trang lay tu nguon LON (lan mo dau). Vung va thu nho tu 1 khung KHONG trung
+        // pha voi lan thu nho ca trang ⇒ lech net. Trang nay xin lai CA TRANG o dung ti le lon, thu nho nhu lan mo dau.
+        const auto srcIt = m_pageSrcScale.constFind(page);
+        const auto pit0 = m_pageImages.constFind(page);
+        if (srcIt != m_pageSrcScale.cend() && qAbs(srcIt->second - m_zoom) <= 1e-9 && pit0 != m_pageImages.cend()
+            && srcIt->first > (pageSizePt(page).width() > 0 ? pit0->width() / pageSizePt(page).width() : 0.0) * 1.5
+            && !patch.isEmpty()) {
+            // DE 25/12 (muc 1, HIEN TRUOC DEP SAU): dan vung dirty o zoom dang xem len anh dang co, coi la da hien.
+            // Anh lon (ca trang o ti le nguon) KHONG phat ngay: xin lai sau 1,5 s yen qua m_imgDebt (khong dung
+            // PDFium giu khoa khi dang sua/Undo/Redo).
+            if (queueImagePatchRender(page, m_zoom, patch, *pit0)) {
+                m_imgDebt[page] = ImgDebt{srcIt->first, m_zoom, 0};
+                m_imgDebtTimer->start(1500);
+                keepSharpAndPatch();
+                qDebug().noquote() << "[patch] cont dan vung truoc, anh lon sau 1,5 s yen page=" << page << "scale=" << srcIt->first;
+                return true;
+            }
+            ++m_contStoreGen[page];
+            m_imagePatchedPages.remove(page);
+            m_pageImageStale.insert(page);
+            m_continuousRequested.remove(page);
+            m_pendingRenderScale.remove(page);
+            // Vung va dang cho (xin truoc do) se dan len anh MOI ⇒ lech pha. Bo han.
+            if (m_pendingImgPatchPage == page) { m_pendingImgPatchPage = -1; m_pendingImgPatch = QRect(); m_pendingImgPatchDst = QRect(); }
+            keepSharpAndPatch();
+            qDebug().noquote() << "[patch] cont full-page at src scale page=" << page << "scale=" << srcIt->first;
+            // DE 24/12 19h40: anh lon co the bi bo (genMismatch) ⇒ ghi "con no", xin lai khi hang doi ranh (toi da 3 lan).
+            m_imgDebt[page] = ImgDebt{srcIt->first, m_zoom, 0};
+            if (!m_imgDebtTimer->isActive()) m_imgDebtTimer->start();
+            requestContinuousRender(page, m_zoom);
+            return true;
+        }
+        const auto pit = m_pageImages.find(page);
+        if (!patch.isEmpty() && pit != m_pageImages.end() && queueImagePatchRender(page, m_zoom, patch, *pit)) {
+            keepSharpAndPatch();
+            return true;
+        }
+    }
+    // DE 24/12 21h50 muc 2: moi nhanh xoa yeu cau ca trang / tang gen ma trang chua du anh lon ⇒ ghi no ve lai
+    // (ti le lay tu m_contBigScale, roi m_pageSrcScale), bat timer; khong de lượt vẽ bị bỏ im lặng.
+    auto noteImgDebt = [this, page]() {
+        const bool dangCho = m_continuousRequested.contains(page) || m_pendingRenderScale.contains(page);
+        if (!dangCho && pageImageDpiOk(page)) return;
+        double tgt = m_zoom;
+        if (auto b = m_contBigScale.constFind(page); b != m_contBigScale.constEnd() && qAbs(b->second - m_zoom) < 1e-9)
+            tgt = b->first;
+        else if (auto s = m_pageSrcScale.constFind(page); s != m_pageSrcScale.constEnd() && qAbs(s->second - m_zoom) < 1e-9)
+            tgt = s->first / qMax(devicePixelRatioF(), 1e-9);
+        m_imgDebt[page] = ImgDebt{tgt, m_zoom, 0};
+        qDebug().noquote() << "[debt] patch ghi no anh lon page=" << page << "scale=" << tgt;
+        if (!m_imgDebtTimer->isActive()) m_imgDebtTimer->start();
+    };
     if (m_sharpPage != page || m_sharpPixmap.isNull() || qAbs(m_sharpScale - m_zoom) > 1e-9) return false;
     const QSizeF pt = pageSizePt(page);
     if (pt.isEmpty()) return false;
@@ -3280,13 +4832,14 @@ bool ContinuousView::patchPageBounds(int page, const QVector<QRectF>& boundsPt)
     const double marginPt = 2.0 / qMax(m_zoom, 1e-6);   // le net ~2 px
     QRect patch;
     for (const QRectF& b : boundsPt) {
-        const QRect r = tr::ui::pdfBoundsToPixels(b.adjusted(-marginPt, -marginPt, marginPt, marginPt),
-                                                  pt.height(), m_zoom, pagePx);
+        const QRect r = tr::ui::displayBoundsToPixels(b.adjusted(-marginPt, -marginPt, marginPt, marginPt),
+                                                      pt, pagePx);
         if (!r.isEmpty()) patch = patch.isNull() ? r : patch.united(r);
     }
     if (patch.isEmpty() || !m_sharpRegion.intersects(patch)) {
         // DE 13/12 16h55 muc 1: bbox nam ngoai anh net ⇒ anh net KHONG co noi dung cu can thay;
         // giu nguyen anh net (khong ha xuong ban mo), chi bo yeu cau cu cua trang.
+        noteImgDebt();
         ++m_contStoreGen[page];
         m_continuousRequested.remove(page);
         m_pendingRenderScale.remove(page);
@@ -3296,22 +4849,279 @@ bool ContinuousView::patchPageBounds(int page, const QVector<QRectF>& boundsPt)
     // Chi ve lai phan bbox nam trong anh net; phan con lai cua anh net khong doi.
     patch = patch.intersected(m_sharpRegion);
     // Bo cac yeu cau cu cua trang (co the mang noi dung truoc Delete); anh trang/anh net GIU NGUYEN.
+    noteImgDebt();
     ++m_contStoreGen[page];
+
     m_continuousRequested.remove(page);
     m_pendingRenderScale.remove(page);
     m_pendingSharpPatch = patch;
     m_pendingSharpPatchPage = page;
     qDebug() << "[patch] cont sharp patch page=" << page << "region=" << patch;
-    emit regionNeeded(page, m_zoom, patch);
+    emitRegionNeeded(page, m_zoom, patch);
     return true;
 }
 
+// DE 24/12 12h05 muc 3: lop chu tam. Chu moi ve bang font duoc nhung trong tai lieu (fallbackFont), cung co chu va mau
+// voi lenh sua; nen giay phu khung chu cu. Chi hien thi tren man hinh: khong ghi vao PDF. Anh that se go lop nay.
+// DE 28/12 20h15 (vung trang): trang chi co lop vector, khong co anh raster trong dem ⇒ render DONG BO
+// ca trang o kich thuoc hien thi (cw x ch) de lay nen. Chi doc, giu s_pdfiumMutex, khong dong vao cache view.
+// Chi ve VUNG `area` (toa do pixel cua trang cw x ch), khong ve ca trang: anh tra ve co kich thuoc area.
+// DE 29/12 (VIEC 1): luong UI KHONG cho khoa PDFium. Chi tryLock(0); trang chua co trong dem thi KHONG nap
+// (FPDF_LoadPage trang nang ~1,5 s). Khong lay duoc khoa hoac khong co trang ⇒ tra ve null ngay.
+static QImage sampleBackgroundSync(FPDF_DOCUMENT doc, int page, int cw, int ch, const QRect& area, bool* lockBusy)
+{
+    if (lockBusy) *lockBusy = false;
+    if (!doc || cw <= 0 || ch <= 0 || area.isEmpty()) return {};
+    if (!s_pdfiumMutex.tryLock(0)) {
+        if (lockBusy) *lockBusy = true;
+        return {};
+    }
+    struct PdfiumUnlock { ~PdfiumUnlock() { s_pdfiumMutex.unlock(); } } unlockGuard;
+    TR_HOLDER_TAG();
+    // DE 28/12 muc A: do thoi gian giu khoa cua lay mau nen (so voi nguong 60 ms).
+    QElapsedTimer tSample; tSample.start();
+    FPDF_PAGE h = PageCache::tryAcquire(doc, page, true);
+    if (!h) return {};
+    PageCache::PageBorrow borrow(doc, page, h);
+    QImage im(area.width(), area.height(), QImage::Format_ARGB32);
+    im.fill(Qt::white);
+    FPDF_BITMAP bmp = FPDFBitmap_CreateEx(area.width(), area.height(), FPDFBitmap_BGRA, im.bits(), im.bytesPerLine());
+    if (!bmp) return {};
+    FPDFBitmap_FillRect(bmp, 0, 0, area.width(), area.height(), 0xFFFFFFFF);
+    // Toa do goc trang (cw x ch) dich sao cho vung area nam o goc bitmap.
+    FPDF_RenderPageBitmap(bmp, h, -area.left(), -area.top(), cw, ch, 0, FPDF_ANNOT);
+    FPDFBitmap_Destroy(bmp);
+    qDebug().noquote() << "[sampleBG] ms=" << tSample.elapsed() << "page" << page << "area" << area.size();
+    return im;
+}
+
+void ContinuousView::setTempTextLayer(int page, const QRectF& oldBoundsPt, const QString& text, const QByteArray& fontData,
+                                      double sizePt, QRgb color)
+{
+    if (page < 0 || page >= m_pageCount || oldBoundsPt.isNull() || text.isEmpty() || !(sizePt > 0)) return;
+    static QHash<QByteArray, QString> s_families;   // font noi bo da nap ⇒ ten ho chu
+    QString family = s_families.value(fontData);
+    if (family.isEmpty() && !fontData.isEmpty()) {
+        const int id = QFontDatabase::addApplicationFontFromData(fontData);
+        const QStringList fams = QFontDatabase::applicationFontFamilies(id);
+        if (!fams.isEmpty()) { family = fams.first(); s_families.insert(fontData, family); }
+    }
+    if (family.isEmpty()) family = QStringLiteral("Arial");
+    // Lay nen that: bo lop chu tam cu cua trang (neu co) de khung khong con chu tam cu, roi doc vien quanh o.
+    m_tempText.remove(page);
+    const QSizeF tpt = pageSizePt(page);
+    const int cw = pageW(page), ch = pageH(page);
+    const double sx = tpt.width() > 0 ? cw / tpt.width() : 0.0, sy = tpt.height() > 0 ? ch / tpt.height() : 0.0;
+    if (!(sx > 0 && sy > 0)) return;
+    const QRect cell = QRectF(oldBoundsPt.left() * sx, oldBoundsPt.top() * sy,
+                              oldBoundsPt.width() * sx, oldBoundsPt.height() * sy)
+                           .toAlignedRect().intersected(QRect(0, 0, cw, ch));
+    if (cell.isEmpty()) return;
+    // Mau nen lay tu ANH TRANG DA CO TRONG DEM (m_pageImages, roi low-res/preview), KHONG chup viewport:
+    // khung chon/con tro/tay nam cua Edit khong lot vao mau. Diem vien 3 px quanh o (toa do trang, khong
+    // cuon) gom theo mau (sai 8/kenh); nhom lon nhat >= 60 % thi lam nen, duoi 60 % giu trang cu.
+    const QRect localDst = cell.adjusted(-1, -1, 1, 1);                 // dung y het khung ve trong paint
+    const QRect localOuter = localDst.adjusted(-3, -3, 3, 3).intersected(QRect(0, 0, cw, ch));
+    QImage img;
+    // Hai nguon anh cache co kich thuoc ca trang (goc (0,0)); anh lay mau tu sampleBackgroundSync chi co vung localOuter.
+    int ox = 0, oy = 0;
+    bool sampled = false;   // true: img la vung localOuter lay mau tu PDFium (toa do 1:1 voi trang)
+    if (auto it = m_pageImages.constFind(page); it != m_pageImages.constEnd()) img = it->toImage();
+    else if (auto lo = m_pageLowRes.constFind(page); lo != m_pageLowRes.constEnd()) img = lo->toImage();
+    else if (auto pv = m_pagePreview.constFind(page); pv != m_pagePreview.constEnd()) img = pv->toImage();
+    // Trang chua co ban raster trong ContinuousView (dang ve bang lop vector): lay anh cache cua renderer, chi doc.
+    if (img.isNull() && m_renderer) img = m_renderer->bestCachedForPage(page);
+    bool lockBusy = false;
+    // DE 29/12 (VIEC 1a): uu tien o anh dang co trong dem TileView (dung phien ban noi dung, ti le khop zoom).
+    if (img.isNull() && m_tv && m_zoom > 0) {
+        QImage tiled;
+        if (m_tv->regionFromTiles(page, qRound(m_zoom * 10000), localOuter, tiled)) {
+            img = tiled;
+            ox = localOuter.left();
+            oy = localOuter.top();
+            sampled = true;
+        }
+    }
+    if (img.isNull() && m_doc && m_doc->isOpen()) {
+        img = sampleBackgroundSync(m_doc->raw(), page, cw, ch, localOuter, &lockBusy);
+        ox = localOuter.left();
+        oy = localOuter.top();
+        sampled = !img.isNull();
+    }
+    // DE 28/12 20h15 chan doan: nguon nen nao co, o nam dau (chi khi TR_EDIT_PHASE_AUDIT).
+    if (tr::editphase::enabled())
+        qDebug().noquote() << "[tempText-src] page=" << page << "pageImg=" << m_pageImages.contains(page)
+                           << "low=" << m_pageLowRes.contains(page) << "preview=" << m_pagePreview.contains(page)
+                           << "renderer=" << (!img.isNull()) << "cell=" << cell << "cw=" << cw << "ch=" << ch
+                           << "sampled=" << localOuter;
+    // DE 29/12 (VIEC 1): khong co nguon nen (khoa PDFium dang ban, trang chua dem) ⇒ ve chu tam voi nen TRANG,
+    // KHONG cho khoa. Ghi lai de do.
+    if (img.isNull()) {
+        qDebug().noquote() << "[tempText] NEN TRANG page=" << page << "lockBusy=" << lockBusy;
+        TempTextLayer layer;
+        layer.boundsPt = oldBoundsPt;
+        layer.text = text;
+        layer.family = family;
+        layer.sizePt = sizePt;
+        layer.color = color;
+        layer.bg = qRgb(255, 255, 255);
+        m_tempText.insert(page, layer);
+        viewport()->update();
+        return;
+    }
+    // Anh cache: ti le cw->img.width(); anh lay mau: 1:1 voi toa do trang, lech theo (ox,oy).
+    const double kx = sampled ? 1.0 : double(img.width()) / cw, ky = sampled ? 1.0 : double(img.height()) / ch;
+    struct Cluster { long long s[3]; int n; int mean[3]; };
+    QList<Cluster> clusters;
+    int total = 0;
+    for (int y = localOuter.top(); y <= localOuter.bottom(); ++y) {
+        for (int x = localOuter.left(); x <= localOuter.right(); ++x) {
+            if (localDst.contains(QPoint(x, y))) continue;
+            const int u = sampled ? qBound(0, x - ox, img.width() - 1) : qBound(0, qFloor((x + 0.5) * kx), img.width() - 1);
+            const int v = sampled ? qBound(0, y - oy, img.height() - 1) : qBound(0, qFloor((y + 0.5) * ky), img.height() - 1);
+            const QRgb c = img.pixel(u, v);
+            const int c3[3] = {qRed(c), qGreen(c), qBlue(c)};
+            ++total;
+            int hit = -1;
+            for (int ci = 0; ci < clusters.size() && hit < 0; ++ci) {
+                const Cluster& cl = clusters[ci];
+                if (qAbs(cl.mean[0] - c3[0]) <= 8 && qAbs(cl.mean[1] - c3[1]) <= 8 && qAbs(cl.mean[2] - c3[2]) <= 8)
+                    hit = ci;
+            }
+            if (hit < 0) {
+                Cluster nc{{0, 0, 0}, 0, {c3[0], c3[1], c3[2]}};
+                clusters.append(nc);
+                hit = clusters.size() - 1;
+            }
+            Cluster& cl = clusters[hit];
+            for (int k = 0; k < 3; ++k) cl.s[k] += c3[k];
+            ++cl.n;
+            for (int k = 0; k < 3; ++k) cl.mean[k] = int(cl.s[k] / cl.n);
+        }
+    }
+    if (total == 0 || clusters.isEmpty()) return;
+    int best = 0;
+    for (int ci = 1; ci < clusters.size(); ++ci)
+        if (clusters[ci].n > clusters[best].n) best = ci;
+    if (clusters[best].n * 10 < total * 6) {                           // < 60 %: giu trang cu
+        qDebug().noquote() << "[tempText] BO page=" << page << "nhom lon nhat=" << clusters[best].n << "/" << total;
+        return;
+    }
+    qDebug().noquote() << "[tempText] DA SO page=" << page << "nen=" << clusters[best].n << "/" << total;
+    TempTextLayer layer;
+    layer.boundsPt = oldBoundsPt;
+    layer.text = text;
+    layer.family = family;
+    layer.sizePt = sizePt;
+    layer.color = color;
+    layer.bg = qRgb(clusters[best].mean[0], clusters[best].mean[1], clusters[best].mean[2]);
+    m_tempText.insert(page, layer);
+    viewport()->update();
+}
+
+void ContinuousView::clearTempTextLayers()
+{
+    if (m_tempText.isEmpty()) return;
+    m_tempText.clear();
+    viewport()->update();
+}
+
+bool ContinuousView::sharpCurrentFor(int page) const
+{
+    return page >= 0 && m_sharpPage == page && qAbs(m_sharpScale - m_zoom) < 1e-9 && !m_sharpTemp
+           && qAbs(m_sharpDpr - devicePixelRatioF()) < 1e-9 && !m_sharpPixmap.isNull()
+           && m_renderer && m_sharpContentHash == m_renderer->pageContentHash(page)
+           && m_sharpAnnotRev == m_renderer->annotRevision(page);
+}
+
+// DE 25/12 (muc 3): vector chi dung khi dang phong/cuon. Dung yen ma lop net PDFium da dung m_zoom va
+// trang co anh ⇒ ve PDFium thang (ca lop bu chu thich da nam trong lop net), khong ve lop vector.
+bool ContinuousView::restingPdfiumOverVector(int page) const
+{
+    if (s_zoomPending || (m_scrollTimer && m_scrollTimer->isActive())) return false;
+    // DE 25/12 18h58 (B): KHONG yeu cau anh ca trang. Lop net phu phan dang nhin du de ve PDFium thang;
+    // nhanh raster tu lo nen (thumb/anh tho) roi ve paint-sharp-1to1 de len.
+    // Chi nhuong khi lop net phu PHAN TRANG DANG NHIN (lop loi giua chi phu vung giua ⇒ phan con lai se nhat).
+    // Trang cao hon khung nhin: lop net chi can phu phan nhin duoc, khong phai ca trang (DE 25/12 muc 3).
+    const int pL = pageLeftX(page), pT = pageTopY(page);
+    const int visL = qMax(horizontalScrollBar()->value(), pL), visT = qMax(verticalScrollBar()->value(), pT);
+    const int visR = qMin(horizontalScrollBar()->value() + viewport()->width(), pL + pageW(page));
+    const int visB = qMin(verticalScrollBar()->value() + viewport()->height(), pT + pageH(page));
+    if (visR <= visL || visB <= visT) return false;
+    const QRect visPage(visL - pL, visT - pT, visR - visL, visB - visT);
+    // DE 25/12 19h05 B4: anh TAM (m_sharpTemp, cung noi dung/zoom/dpr) cung GIU khung: khong nhay sang vector
+    // trong khi ve thang dang bay (nhat → rang cua → net la hai lan giat).
+    const bool giuTam = m_sharpTemp && m_sharpPage == page && !m_sharpPixmap.isNull()
+                        && qAbs(m_sharpScale - m_zoom) < 1e-9 && qAbs(m_sharpDpr - devicePixelRatioF()) < 1e-9
+                        && m_renderer && m_sharpContentHash == m_renderer->pageContentHash(page)
+                        && m_sharpAnnotRev == m_renderer->annotRevision(page);
+    return (sharpCurrentFor(page) || giuTam) && m_sharpRegion.contains(visPage);
+}
+
+void ContinuousView::invalidatePageKeepSharp(int pageIndex) {
+    m_keepSharpOnInvalidate = true;
+    invalidatePage(pageIndex);
+    m_keepSharpOnInvalidate = false;
+}
+
 void ContinuousView::invalidatePage(int pageIndex) {
+    if (tr::editphase::enabled()) tr::editphase::mark("cont-invalidate-page-state",0,0,pageIndex,m_pageImages.contains(pageIndex)?1:0);
+    // DE 24/12 14h45: noi dung trang doi (sua/Undo/Redo) ⇒ tho hien co het han, thumbnail moi phai thay no.
+    if (m_pageLowRes.contains(pageIndex)) m_pageLowResStale.insert(pageIndex);
     // E6 chan doan (chi khi TR_EDIT_PHASE_AUDIT): ai bo anh nen cua trang => paint sau do roi vao nhanh thumbnail.
     tr::editphase::mark("cont-invalidate-page",0,0,pageIndex,0);
-    m_pageImages.remove(pageIndex);
-    m_pageImageZoom.remove(pageIndex);
-    m_pageImageViewZoom.remove(pageIndex);
+    // DE 24/12 09h55 (a): co vung dang duoc PDFium render de va anh trang ⇒ giu anh trang (khong xoa) de mieng va
+    // con cho dung noi. Anh trang khong con la anh cu cua noi dung do (chi mieng do thay doi) nen giu duoc.
+    if (m_pendingImgPatchPage == pageIndex && m_pageImages.contains(pageIndex)) {
+        ++m_contStoreGen[pageIndex];   // anh render cu cua trang (truoc sua) khong duoc ghi de anh dang va
+        m_pageImageStale.insert(pageIndex);
+        qDebug().noquote() << "[markup] invalidatePage page=" << pageIndex << "giu anh trang (dang va vung sua)";
+        return;
+    }
+    // DE 24/12 09h55 (a): anh trang du diem (dpiOk) cua zoom hien tai GIU toi khi anh moi ve (khong xoa ⇒ khong
+    // roi xuong o thu nho/o vuong, khong can lop net). Anh cu chi bi thay boi anh render day du ke tiep.
+    const bool giuAnhTrang = pageImageDpiOk(pageIndex) && pageImageMatchesZoom(pageIndex);
+    // B2 (N5/N6, sau TR_B2_STASH=1): anh bi bo ⇒ cat vao kho theo KHOA CUA CHINH ANH (bam + annotRev luc render +
+    // zoom hien thi), khong theo noi dung hien tai. Ctrl+Z ve noi dung cu ⇒ khoa khop ⇒ lay lai duoc.
+    static const bool b2Stash = qEnvironmentVariableIsSet("TR_B2_STASH");
+    if (!giuAnhTrang) {
+        if (b2Stash && m_pageImages.contains(pageIndex) && !m_pageImages.value(pageIndex).isNull()) {
+            const quint64 h = m_pageImageContentHash.value(pageIndex, 0);
+            if (h != 0) {
+                const tr::ContentRevisionStore::Key k{pageIndex, h, m_pageImageViewZoom.value(pageIndex, -1.0),
+                                                  m_pageImageAnnotRev.value(pageIndex, 0)};
+                m_contentStash.put(k, m_pageImages.value(pageIndex).toImage());
+            }
+        }
+        m_pageImages.remove(pageIndex);
+        m_pageImageZoom.remove(pageIndex);
+        m_pageImageViewZoom.remove(pageIndex);
+        m_pageImageContentHash.remove(pageIndex);
+        m_pageImageAnnotRev.remove(pageIndex);
+    }
+    m_imagePatchedPages.remove(pageIndex);
+    // DE 24/12 11h15: anh trang giu lai ⇒ danh dau "chua va" (region moi se dan vao); anh bi bo ⇒ xoa dau.
+    if (giuAnhTrang) m_pageImageStale.insert(pageIndex);
+    else m_pageImageStale.remove(pageIndex);
+    // B2: khoa noi dung HIEN TAI khop anh trong kho ⇒ khoi phuc lam anh tam (da danh dau stale ⇒ ve net lai theo N1).
+    if (b2Stash && !m_pageImages.contains(pageIndex) && m_renderer) {
+        // Trang goc (khong co noi dung sua) ⇒ pageContentHash = 0 ⇒ dung khoa kOriginalContentHash (xem ContentRevisionStore.h).
+        const quint64 h = m_renderer->pageContentHash(pageIndex) != 0 ? m_renderer->pageContentHash(pageIndex) : tr::kOriginalContentHash;
+        if (h != 0) {
+            const tr::ContentRevisionStore::Key k{pageIndex, h, m_zoom, m_renderer->annotRevision(pageIndex)};
+            const QImage back = m_contentStash.get(k);
+            if (!back.isNull()) {
+                m_pageImages.insert(pageIndex, QPixmap::fromImage(back));
+                m_pageImageZoom.insert(pageIndex, m_zoom * devicePixelRatioF());
+                m_pageImageViewZoom.insert(pageIndex, m_zoom);
+                m_pageImageContentHash.insert(pageIndex, h);
+                m_pageImageAnnotRev.insert(pageIndex, k.annotRevision);
+                m_pageImageStale.insert(pageIndex);
+                qDebug().noquote() << "[b2] khoi phuc o kho page=" << pageIndex
+                                   << "hash=" << QString::number(h, 16) << "zoom=" << m_zoom;
+            }
+        }
+    }
     m_continuousRequested.remove(pageIndex);
     m_pendingRenderScale.remove(pageIndex);
     ++m_contStoreGen[pageIndex];   // LƯỢT 37: trang bi vo hieu hoa (noi dung doi) ⇒ thu nhỏ nen
@@ -3322,11 +5132,25 @@ void ContinuousView::invalidatePage(int pageIndex) {
     // lo anh chap cua luc CHUA co chu thich — va no nam vay cho toi khi ai do zoom
     // ("chờ" chính là đây). Khac voi truong hop 01/09 (giu lop phu khi doi tab —
     // noi dung KHONG doi): o day noi dung trang DA DOI thi lop phu ay that su CU.
-    if (m_sharpPage == pageIndex) {
+    // DE 25/12 muc 1 B.1 (tiep): khong bo lop net khi chua co hinh thay. Giu m_sharpPixmap, xin lai dung vung
+    // net (m_sharpRegion) qua duong dan vá (emitRegionNeeded + m_pendingSharpPatch) de dan de len.
+    // Anh net loi/huy ⇒ nhanh img.isNull() o onRegionReady bo lop net cu va xin lai binh thuong.
+    const bool giuNetVaVa = m_sharpPage == pageIndex && !m_sharpPixmap.isNull() && !m_sharpRegion.isEmpty()
+                            && !m_keepSharpOnInvalidate && qAbs(m_sharpScale - m_zoom) < 1e-9;
+    if (m_sharpPage == pageIndex && !m_keepSharpOnInvalidate && !giuNetVaVa) {
         m_sharpPage = -1;
+        m_sharpTemp = false;
         m_sharpPixmap = {};
     }
+    if (!m_keepSharpOnInvalidate) m_sharpSide.remove(pageIndex);
     if (m_pendingSharpPatchPage == pageIndex) { m_pendingSharpPatchPage = -1; m_pendingSharpPatch = QRect(); }
+    if (giuNetVaVa) {
+        m_pendingSharpPatch = m_sharpRegion;
+        m_pendingSharpPatchPage = pageIndex;
+        emitRegionNeeded(pageIndex, m_zoom, m_sharpRegion);
+        qDebug().noquote() << "[patch] invalidate giu net page=" << pageIndex << "region=" << m_sharpRegion;
+    }
+    m_editTempSharpPages.insert(pageIndex);   // DE 23/12 muc 1: anh net cua trang nay se duoc render lai o scale that
     if (m_pendFullPage == pageIndex) {
         m_fullRegionTimer->stop();
         m_pendFullPage = -1;
@@ -3337,6 +5161,9 @@ void ContinuousView::invalidatePage(int pageIndex) {
     // restart sharpening. Rebuild the visible region for the new revision too;
     // the full-page raster is capped and cannot supply 400% display pixels.
     tr::editphase::mark("view-update-req-invalidate",0,0,pageIndex,0);
+    // DE 25/12 16h35: sau sua/Undo goi duong vung net NGAY. Bo dem hoan con sot tu lan truoc khong duoc giu
+    // yeu cau nét them nhieu nhip (moi nhip ~60 ms) khi noi dung vua doi.
+    m_sharpDefer = 0;
     if (isVisible() && contentEditPageVisible(pageIndex)) m_sharpTimer->start();
     // Lop chu thich ngoai cua trang nay da doi => vung sac net cu het hieu luc.
     if (m_fgnRegPage == pageIndex) clearForeignAnnotRegion();
@@ -3349,6 +5176,14 @@ void ContinuousView::invalidatePage(int pageIndex) {
     // Single khong co dong tac xoa nay nen Single van hien — dung nhu owner quan sat.
     // LÁT A 09/02: khong con kho rieng de xoa — ca hai view doc DocTab::visualsCache.
     qDebug() << "[markup] invalidatePage page=" << pageIndex << "(giu nguyen lop markup)";
+    // B2 (N5/N6, chan doan, sau TR_B2_STASH=1, mac dinh tat): ghi khoa noi dung + phien ban chu thich
+    // luc invalidate de do Ctrl+Z co dua khoa ve gia tri cu hay khong. Khong doi hanh vi ve.
+    static const bool b2Log = qEnvironmentVariableIsSet("TR_B2_STASH");
+    if (b2Log && m_renderer)
+        qDebug().noquote() << "[b2] invalidate page=" << pageIndex
+                           << "hash=" << QString::number(m_renderer->pageContentHash(pageIndex), 16)
+                           << "annotRev=" << m_renderer->annotRevision(pageIndex) << "anhAnnotRev=" << m_pageImageAnnotRev.value(pageIndex, 0)
+                           << "anhHash=" << QString::number(m_pageImageContentHash.value(pageIndex, 0), 16);
 }
 
 // ── Chon/keo markup (SPEC_CONTINUOUS_MARKUP_EDIT_2026-08-16) ────────────────
@@ -3535,10 +5370,12 @@ void ContinuousView::prewarmGl()
 void ContinuousView::scrollContentsBy(int /*dx*/, int /*dy*/)
 {
     QElapsedTimer _e; _e.start();
+    syncTileView();   // TileView L2 (chi khi TR_TILEVIEW=1)
     viewport()->update();
     requestVisiblePages();
     m_scrollTimer->start();
     m_sharpTimer->start();
+    if (m_prewarmTimer) m_prewarmTimer->start();   // dung yen >= 200 ms moi ve san
     const qint64 _m = _e.elapsed();
     if (_m > 20) qDebug().noquote() << "[scrollms] scrollContentsBy ms=" << _m;
 }
@@ -3547,6 +5384,7 @@ void ContinuousView::resizeEvent(QResizeEvent* event)
 {
     QAbstractScrollArea::resizeEvent(event);
     updateScrollBars();
+    syncTileView();   // TileView L2 (chi khi TR_TILEVIEW=1)
     requestVisiblePages();
     ensureVectorLayers();
     m_sharpTimer->start();
@@ -3556,6 +5394,7 @@ void ContinuousView::resizeEvent(QResizeEvent* event)
 
 void ContinuousView::paintEvent(QPaintEvent* event)
 {
+    tlMark("paint", QStringLiteral("sharpPage=%1 sharpEmpty=%2").arg(m_sharpPage).arg(m_sharpPixmap.isNull() ? 1 : 0));
     // E6 (17h35 15/12): pha paint de tach khoang "job xong -> anh len man hinh" (chi khi TR_EDIT_PHASE_AUDIT).
     tr::editphase::Scope paintPhase("view-paint");
     QElapsedTimer _pt;
@@ -3570,7 +5409,7 @@ void ContinuousView::paintEvent(QPaintEvent* event)
 
     QElapsedTimer paintTimer;
     paintTimer.start();
-    qint64 pfShadow = 0, pfVec = 0, pfFgn = 0, pfPix = 0, pfRest = 0, pfT = 0; int pfPages = 0;   // DB-ZOOMNET: do paint
+    qint64 pfShadow = 0, pfVec = 0, pfFgn = 0, pfPix = 0, pfRest = 0, pfT = 0; int pfPages = 0; qint64 pfOverlay = 0;   // DE 21/12: lop phu (highlight/chon/flash) sau anh, do rieng de tach restLoop   // DB-ZOOMNET: do paint
     int blurVisible = 0;   // [zoomms] trang trong vung nhin chua co anh dung muc zoom hien tai (sau khi tru vung net phu)
     int blurRaw = 0;       // [zoomms] nhu tren nhung KHONG tru vung net (do de doi chieu voi ban cu)
     int shownVisible = 0;  // [zoomms] trang trong vung nhin da co ANH CU (co gian) de ve ngay
@@ -3605,14 +5444,6 @@ void ContinuousView::paintEvent(QPaintEvent* event)
     int vpW     = viewport()->width();
     int vpH     = viewport()->height();
     const QRect paintRect = event ? event->rect() : viewport()->rect();
-
-    // 🔍 Z2-TAMTHOI: do CV thuc su ve voi zoom/viewport nao (chan 200ms/lan).
-    { static QElapsedTimer sTh; if (!sTh.isValid() || sTh.elapsed() > 200) {
-        sTh.start();
-        qDebug().noquote() << "[z2dbg] CV paint zoom=" << m_zoom << "vp=" << vpW << "x" << vpH
-                           << "canvasW=" << m_canvasW << "pages=" << m_pageCount
-                           << "pageW0=" << pageW(0);
-    } }
 
     // Nghiem thu bang so (SPEC_SEARCH_STATE_R3): dem highlight duoc ve.
     int hlTotalPages = 0;
@@ -3715,13 +5546,24 @@ void ContinuousView::paintEvent(QPaintEvent* event)
         p.fillRect(vx, vy, cw, ch, Qt::white);  // bb-ok: mau du lieu/overlay/test
 
         pfShadow += pfClock.nsecsElapsed() - pfT; pfT = pfClock.nsecsElapsed();
+        // TileView L2 (TR_TILEVIEW=1): nen trang = cac o TileView; bo qua vector/raster/anh cu.
+        // Khong co co => m_tv == nullptr, khoi duoi chay y nhu cu.
+        const bool tvOn = m_tv != nullptr;
+        if (tvOn) {
+            QElapsedTimer tvT; tvT.start();
+            m_tv->paint(p, i, QPointF(vx, vy), devicePixelRatioF());
+            static int tvPaints = 0; static qint64 tvMs = 0;   // chan doan do: so lan ve va tong ms
+            tvMs += tvT.elapsed();
+            if (++tvPaints % 50 == 0) qDebug().noquote() << "[tvpaint] lan=" << tvPaints << "tongMs=" << tvMs;
+        }
+        if (!tvOn) {
         tr::editphase::Scope vecSectionPhase("paint-vector-section");   // E6 diagnostic
         // Vector overlay
         bool drewVector = false;
         tr::editphase::Scope vectorPhase("paint-vector-stage");   // E6 diagnostic
         auto vit = m_vecStore->constFind(i);
         if (vit != m_vecStore->constEnd() && *vit && (*vit)->isReady() && (*vit)->isComplete()
-            && !rasterOnlyApplies(i)) {
+            && !rasterOnlyApplies(i) && !restingPdfiumOverVector(i)) {
             const QSizeF vpSize = (*vit)->pageSizePt();
             if (vpSize.width() > 0 && vpSize.height() > 0) {
                 const int rot = (*vit)->rotation() & 3;
@@ -3820,10 +5662,20 @@ QElapsedTimer _dt; _dt.start();
             // PdfGpuView::drawForeignAnnotLayers. Lop bu toan trang duoc dung o mot muc zoom
             // (maxPx=900/1103) nen bi keo gian khi zoom len => chu thich doi tac nhoe; vung
             // nay thay dung pixel o 1:1. Anh trong suot: chi pixel chu thich duoc ghi.
-            if (m_fgnRegPage == i && qAbs(m_fgnRegScale - m_zoom) < 1e-6 && !m_fgnRegImg.isNull()) {
+            // DE 25/12 17h40 (loi 2): khi zoom doi, vung cu KHONG duoc bo (khung may do bien mat tới ~1 s). Ve vung cu
+            // co gian theo ti le cho toi khi vung moi cung zoom duoc dat; vung moi thay the ngay khi san sang.
+            if (m_fgnRegPage == i && m_fgnRegScale > 1e-6 && !m_fgnRegImg.isNull()) {
                 p.save();
-                p.setRenderHint(QPainter::SmoothPixmapTransform, false);
-                p.drawImage(QPoint(vx + m_fgnRegRect.x(), vy + m_fgnRegRect.y()), m_fgnRegImg);
+                if (qAbs(m_fgnRegScale - m_zoom) < 1e-6) {
+                    p.setRenderHint(QPainter::SmoothPixmapTransform, false);
+                    p.drawImage(QPoint(vx + m_fgnRegRect.x(), vy + m_fgnRegRect.y()), m_fgnRegImg);
+                } else {
+                    const double ratio = m_zoom / m_fgnRegScale;
+                    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+                    p.drawImage(QRectF(vx + m_fgnRegRect.x() * ratio, vy + m_fgnRegRect.y() * ratio,
+                                       m_fgnRegRect.width() * ratio, m_fgnRegRect.height() * ratio),
+                                m_fgnRegImg);
+                }
                 p.restore();
             }
         }
@@ -3848,25 +5700,9 @@ QElapsedTimer _dt; _dt.start();
                     tr::editphase::Scope pageImagePhase("paint-page-image");
                     QElapsedTimer dt; dt.start();
                     p.drawPixmap(QRect(vx, vy, cw, ch), px, px.rect());
-                    if (dt.elapsed() > 30)
+                    if (dt.elapsed() > 15)
                         qDebug().noquote() << "[paintprof] drawPixmap nen page=" << i << "px=" << px.width() << "x" << px.height()
-                                           << "ms=" << dt.elapsed() << (lanDau ? "LAN-DAU" : "lai");
-                }
-                if (i == m_sharpPage && !m_sharpPixmap.isNull()) {
-                    if (qAbs(m_sharpScale - m_zoom) < 1e-9) {
-                        tr::editphase::Scope sharpPhase("paint-sharp-1to1");
-                        QElapsedTimer dt2; dt2.start();
-                        p.drawPixmap(QPoint(vx + m_sharpRegion.x(), vy + m_sharpRegion.y()), m_sharpPixmap);
-                        if (dt2.elapsed() > 30)
-                            qDebug().noquote() << "[paintprof] drawPixmap vungnet ms=" << dt2.elapsed() << m_sharpPixmap.size();
-                    } else if (m_sharpScale > 1e-6) {
-                        const double ratio = m_zoom / m_sharpScale;
-                        const QRect targetR(vx + qRound(m_sharpRegion.x() * ratio),
-                                            vy + qRound(m_sharpRegion.y() * ratio),
-                                            qMax(1, qRound(m_sharpPixmap.width() * ratio)),
-                                            qMax(1, qRound(m_sharpPixmap.height() * ratio)));
-                        p.drawPixmap(targetR, m_sharpPixmap, m_sharpPixmap.rect());
-                    }
+                                           << "dest=" << cw << "x" << ch << "ms=" << dt.elapsed() << (lanDau ? "LAN-DAU" : "lai");
                 }
             } else if (m_pageLowRes.contains(i)) {
                 // Chua co anh full va chua co lop vector: ve ban THO keo gian ra,
@@ -3874,21 +5710,11 @@ QElapsedTimer _dt; _dt.start();
                 // tuyet doi khong de trang trang.
                 p.fillRect(vx, vy, cw, ch, m_darkMode ? QColor(45, 45, 45) : Qt::white);  // bb-ok: mau du lieu/overlay/test
                 const QPixmap& lo = m_pageLowRes[i];
+                // Anh tho la placeholder phong to tam: khong can smooth (smooth tren dich lon ton ~20–30 ms/lenh tren UI).
+                p.save();
+                p.setRenderHint(QPainter::SmoothPixmapTransform, false);
                 p.drawPixmap(QRect(vx, vy, cw, ch), lo, lo.rect());
-                // 🔴 DB-ZOOMNET (D): chua co anh nen toan trang ⇒ de VUNG NET (dung do phan giai
-                // man hinh, ve nhanh) len thumbnail — vung dang nhin nét ngay thay vi cho ca to 4000 px.
-                if (i == m_sharpPage && !m_sharpPixmap.isNull()) {
-                    if (qAbs(m_sharpScale - m_zoom) < 1e-9) {
-                        p.drawPixmap(QPoint(vx + m_sharpRegion.x(), vy + m_sharpRegion.y()), m_sharpPixmap);
-                    } else if (m_sharpScale > 1e-6) {
-                        const double ratio = m_zoom / m_sharpScale;
-                        const QRect targetR(vx + qRound(m_sharpRegion.x() * ratio),
-                                            vy + qRound(m_sharpRegion.y() * ratio),
-                                            qMax(1, qRound(m_sharpPixmap.width() * ratio)),
-                                            qMax(1, qRound(m_sharpPixmap.height() * ratio)));
-                        p.drawPixmap(targetR, m_sharpPixmap, m_sharpPixmap.rect());
-                    }
-                }
+                p.restore();
                 // Log chi 1 lan moi trang: moi lan paint in mot dong stderr lam cham khung dau sau job (E6).
                 { static QSet<int> sBac2Logged; if (sBac2Logged.size() > 256) sBac2Logged.clear();
                   tr::editphase::mark("paint-thumb-branch",0,0,i,0);
@@ -3929,10 +5755,72 @@ QElapsedTimer _dt; _dt.start();
                     drawLoadingBadge(p, QRectF(vx, vy, cw, ch * 0.9), badge);
                 }
             }
+            // CEO 25/12: VUNG NET la LOP TREN CUNG, ve cho MOI nhanh nen (anh trang / tho / preview / chua co gi).
+            // Truoc day chi ve khi da co anh nen ⇒ vung net nap xong (~20 ms) ma man hinh van trang.
+            if (i == m_sharpPage && !m_sharpPixmap.isNull()) {
+                tr::editphase::Scope sharpPhase("paint-sharp-1to1");
+                // DE 25/12 16h27 (chan doan N1, env TR_N1_DIAG=1): lop net dang ve o ti le nao, co khop zoom khong.
+                static const bool n1Diag = qEnvironmentVariableIntValue("TR_N1_DIAG") > 0;
+                if (n1Diag)
+                    qDebug().noquote() << "[n1diag] paint-sharp page=" << i << "sharpScale=" << m_sharpScale
+                                       << "zoom=" << m_zoom << "pix=" << m_sharpPixmap.size()
+                                       << "region=" << m_sharpRegion;
+                QElapsedTimer dt2; dt2.start();
+                if (qAbs(m_sharpScale - m_zoom) < 1e-9) {
+                    p.drawPixmap(QPoint(vx + m_sharpRegion.x(), vy + m_sharpRegion.y()), m_sharpPixmap);
+                } else if (m_sharpScale > 1e-6) {
+                    const double ratio = m_zoom / m_sharpScale;
+                    p.drawPixmap(QRect(vx + qRound(m_sharpRegion.x() * ratio), vy + qRound(m_sharpRegion.y() * ratio),
+                                       qMax(1, qRound(m_sharpPixmap.width() * ratio)),
+                                       qMax(1, qRound(m_sharpPixmap.height() * ratio))),
+                                 m_sharpPixmap, m_sharpPixmap.rect());
+                }
+                if (dt2.elapsed() > 30)
+                    qDebug().noquote() << "[paintprof] drawPixmap vungnet ms=" << dt2.elapsed() << m_sharpPixmap.size();
+            }
+            // DE 25/12 B1 (N3): lop net cua trang khac trang giua (cung cach ve, theo ti le cua no).
+            if (auto sit = m_sharpSide.constFind(i); sit != m_sharpSide.constEnd() && !sit->pix.isNull() && sit->scale > 1e-6) {
+                const double ratio = m_zoom / sit->scale;
+                p.drawPixmap(QRect(vx + qRound(sit->region.x() * ratio), vy + qRound(sit->region.y() * ratio),
+                                   qMax(1, qRound(sit->pix.width() * ratio)),
+                                   qMax(1, qRound(sit->pix.height() * ratio))),
+                             sit->pix, sit->pix.rect());
+            }
         }
+        }
+        }   // het if (!tvOn)
+        // DE 24/12 12h05 muc 3: lop chu tam ve SAU moi nhanh, ngoai moi nhanh ve trang (ke ca vector/tvOn).
+        if (auto tt = m_tempText.constFind(i); tt != m_tempText.constEnd()) {
+            // DE 24/12 13h25: boundsPt la toa do HIEN THI (pdfToDisplay: pt, y xuong) ⇒ chi nhan ti le trang
+            // dang ve (cw/ch = kich thuoc trang tren man hinh). Khong dung bbox PDF tho (sai khi trang lech goc).
+            const QSizeF tpt = pageSizePt(i);
+            const double sx = tpt.width() > 0 ? cw / tpt.width() : 0.0, sy = tpt.height() > 0 ? ch / tpt.height() : 0.0;
+            const QRect cell = (sx > 0 && sy > 0) ? QRectF(tt->boundsPt.left() * sx, tt->boundsPt.top() * sy,
+                                      tt->boundsPt.width() * sx, tt->boundsPt.height() * sy)
+                                   .toAlignedRect().intersected(QRect(0, 0, cw, ch)) : QRect();
+            // DE 28/12 22h55 muc 2 (chan doan 400 %): gate TR_TEST_INSTANCE=1, khong spam ban thuong.
+            static const bool tempTextDbg = qgetenv("TR_TEST_INSTANCE") == QByteArray("1");
+            if (tempTextDbg)
+                qDebug().noquote() << "[tempText-paint] page=" << i << "zoom=" << m_zoom
+                                   << "cell=" << cell << "cw=" << cw << "ch=" << ch;
+            if (!cell.isEmpty()) {
+                const QRect dst = cell.translated(vx, vy).adjusted(-1, -1, 1, 1);
+                // Nen = mau that quanh o chu cu (lay luc dat lop, setTempTextLayer), khong phai trang.
+                p.fillRect(dst, QColor::fromRgb(tt->bg));
+                QFont f(tt->family);
+                f.setPixelSize(qMax(1, qRound(tt->sizePt * sx)));
+                // Tat hinting: hinting o co chu nho lam net chu tam dam hon ban PDFium (4 s).
+                f.setHintingPreference(QFont::PreferNoHinting);
+                p.save();
+                p.setFont(f);
+                p.setPen(QColor::fromRgba(tt->color));
+                p.drawText(QPointF(dst.left(), dst.top() + QFontMetrics(f).ascent()), tt->text);
+                p.restore();
+            }
         }
 
         pfPix += pfClock.nsecsElapsed() - pfT; pfT = pfClock.nsecsElapsed();
+        const qint64 pfOv0 = pfClock.nsecsElapsed();
         tr::editphase::Scope postPhase("paint-after-pixels");   // E6 diagnostic
         // DB-01: che do Toi — ha do chay cua giay trang (~10%) de khong choi tren nen toi; net ve giu nguyen.
         if (m_darkMode) p.fillRect(vx, vy, cw, ch, QColor(0, 0, 0, 12));  // bb-ok: mau du lieu/overlay/test
@@ -3996,6 +5884,7 @@ QElapsedTimer _dt; _dt.start();
             p.setBrush(Qt::NoBrush);
             p.drawRect(QRectF(fx, fy, fw, fh));
         }
+        pfOverlay += pfClock.nsecsElapsed() - pfOv0;   // DE 21/12: thoi gian lop phu cua trang nay
     }
 
     }   // E6 diagnostic: end of paint-page-loop scope
@@ -4014,7 +5903,9 @@ QElapsedTimer _dt; _dt.start();
         bool hasLowRes = m_pageLowRes.contains(i);
         // Neu trang visible ma khong co noi dung (vector/raster/lowres) thi yeu cau thumbnail.
         // Chi yeu cau mot lan (m_thumbRequested) de tranh spam.
-        if (!hasVector && !hasRaster && !hasLowRes && !m_thumbRequested.contains(i)) {
+        // DE 25/12 (muc 3): trang dang cho noi dung moi (m_contentAwait) ⇒ khong thumbnail (anh cu se gay nham).
+        // TileView (TR_TILEVIEW=1): khong xin thumbnail ca trang (buoc 5).
+        if (!tileViewFlagOn() && !hasVector && !hasRaster && !hasLowRes && !m_thumbRequested.contains(i) && !m_contentAwait.contains(i)) {
             m_thumbRequested.insert(i);
             emit needThumbnail(i);
         }
@@ -4338,7 +6229,7 @@ QElapsedTimer _dt; _dt.start();
     if (kPaintLog && paintMs > 50)
         qDebug().noquote() << "[paintprof] total=" << paintMs << "pages=" << pfPages << "shadow/bg=" << pfShadow / 1000000
                            << "vec=" << pfVec / 1000000 << "fgn=" << pfFgn / 1000000 << "pix=" << pfPix / 1000000
-                           << "restLoop=" << (pfLoopEnd - pfShadow - pfVec - pfFgn - pfPix) / 1000000
+                           << "overlay=" << pfOverlay / 1000000 << "restLoop=" << (pfLoopEnd - pfShadow - pfVec - pfFgn - pfPix) / 1000000
                            << "postLoop=" << (pfClock.nsecsElapsed() - pfLoopEnd) / 1000000;
     if (kPaintLog && paintMs > 16)
         qDebug() << "[perf] cont paint ms=" << paintMs;
@@ -4348,6 +6239,7 @@ QElapsedTimer _dt; _dt.start();
 
 void ContinuousView::wheelEvent(QWheelEvent* event)
 {{ QElapsedTimer _e; _e.start(); 
+    tr::ui::TileView::noteUserInput();   // DE 29/12 VIEC 2
     { QElapsedTimer _e; _e.start(); 
         { QElapsedTimer _e; _e.start(); 
             
@@ -4376,11 +6268,14 @@ void ContinuousView::wheelEvent(QWheelEvent* event)
             
                     // Neo DIEM TAI LIEU duoi con tro (khong neo bang ti le pixel:
                     // kGap/kHPad/can-giua khong no theo zoom => hinh nhay).
+                    const int wholeCachePg = pageAtCenter();   // truoc khi doi trang chinh (m_primaryPage = -1 ben duoi)
                     zoomAnchored(newZoom, event->position());
             
                     m_sharpPage = -1;
+            
+                    m_sharpTemp = false;
                     m_sharpPixmap = {};
-                    clearForeignAnnotRegion();   // zoom moi => vung sac net cu het hieu luc
+                    // DE 25/12 17h40 (loi 2): giu vung sac net chu thich cu, paint() ve no gian theo ti le.
                     m_primaryPage = -1;
                     // 🔴 DB-ZOOMNET (A): TRUOC day dat m_lastRequestZoom=-1 o day ⇒ 350 ms sau nac cuoi,
                     // m_zoomTimer goi requestVisiblePages thay "zoom doi" GIA ⇒ cancelContinuous() giet
@@ -4401,6 +6296,9 @@ void ContinuousView::wheelEvent(QWheelEvent* event)
                     // blurry placeholders; paintEvent scales them via QPainter.
                     m_cacheProbed.clear();
                     viewport()->update();
+                    // DE 20/12 17h30: trang nang da co du o cache cho ca trang o muc zoom moi ⇒ nhip cho
+                    // (debounce) ngan 60 ms thay 350 ms; ve bang o cache, khong phai cho PDFium.
+                    m_zoomTimer->setInterval(wholePageCachedAt(wholeCachePg, newZoom, /*allowDisk=*/false) ? 60 : m_zoomDebounceMs);
                     m_zoomTimer->start();
                     // 🔴 DB-ZOOMNET (C): cache miss sau zoom ⇒ ve ngay khi nguoi dung dung lan (120 ms
                     // yen), khong cho settle 400 ms + retry 300 ms. Lan dang chay thi timer bi dat lai.
@@ -4439,6 +6337,7 @@ QPointF ContinuousView::drawingPoint(const QPointF& position) const {
 
 void ContinuousView::mousePressEvent(QMouseEvent* event)
 {
+    tr::ui::TileView::noteUserInput();   // DE 29/12 VIEC 2
     const auto cursorGuard = qScopeGuard([this, event] { updateViewCursor(event->pos()); });
     if (event->button() == Qt::LeftButton && m_tool != PdfGpuView::ViewTool::Pan
         && m_tool != PdfGpuView::ViewTool::SelectText && !(event->modifiers() & Qt::ControlModifier)) {
@@ -4535,6 +6434,7 @@ void ContinuousView::mousePressEvent(QMouseEvent* event)
 
 void ContinuousView::mouseMoveEvent(QMouseEvent* event)
 {
+    tr::ui::TileView::noteUserInput();   // DE 29/12 VIEC 2
     const auto cursorGuard = qScopeGuard([this, event] { updateViewCursor(event->pos()); });
     if (m_drawPage >= 0) {
         QPointF point = drawingPoint(event->position());
@@ -4621,6 +6521,12 @@ void ContinuousView::mouseMoveEvent(QMouseEvent* event)
         updateLinkHover(event->pos());
         QAbstractScrollArea::mouseMoveEvent(event);
     }
+}
+
+void ContinuousView::keyPressEvent(QKeyEvent* event)
+{
+    tr::ui::TileView::noteUserInput();   // DE 29/12 VIEC 2
+    QAbstractScrollArea::keyPressEvent(event);
 }
 
 void ContinuousView::mouseReleaseEvent(QMouseEvent* event)
@@ -4749,12 +6655,30 @@ void ContinuousView::mouseReleaseEvent(QMouseEvent* event)
             // lop vector giu hang chuc giay (do duoc: lockwait 35.973 ms main=1).
             // Goc hop trang lay tu ban CACHE (khong can khoa). Goc xoay lay tu bo nho dem
             // rieng; chua co thi thu lay bang tryLock ngan, that bai thi dung 0.
-            int rot = m_pageRot.value(foundPage, -1);
-            QPointF box = (m_doc ? m_doc->pageBoxOriginCached(foundPage) : QPointF(0.0, 0.0));
-            if (rot < 0) {
-                rot = 0;
-                if (m_doc && m_doc->raw() && s_pdfiumMutex.tryLock(50)) {
+            const QPointF box = (m_doc ? m_doc->pageBoxOriginCached(foundPage) : QPointF(0.0, 0.0));
+            const QPoint gpos = event->globalPosition().toPoint();
+            // DE 21/12 (muc 2): luong UI khong cho khoa PDFium va khong LoadPage trang nang (vai giay).
+            // Goc xoay chua nho + trang nhe + chua lay duoc khoa ngay ⇒ HEN LAI (khong phat tin hieu voi goc 0,
+            // tranh chon sai vung tren trang xoay). Trang nang chua nho ⇒ goc 0 (khong nap tren UI).
+            auto emitSel = [this, foundPage, disp, dsp, box, gpos](int rot) {
+                const double Wd = dsp.width(), Hd = dsp.height();
+                const QPointF tl = dispToPdf(disp.left(),  disp.top(),    Wd, Hd, rot, box.x(), box.y());
+                const QPointF br = dispToPdf(disp.right(), disp.bottom(), Wd, Hd, rot, box.x(), box.y());
+                emit textRegionSelected(foundPage, QRectF(tl, br).normalized(), gpos);
+            };
+            const int cachedRot = m_pageRot.value(foundPage, -1);
+            if (cachedRot >= 0) {
+                emitSel(cachedRot);
+            } else {
+                // DE 21/12 (muc 2) + DE 22/12: trang CHUA dem object coi nhu nang ⇒ luong UI khong FPDF_LoadPage
+                // (pageIsHeavy tra false khi chua dem nen truoc day roi UI nap trang 840k object).
+                const bool heavyP = m_renderer && (m_renderer->pageIsHeavy(foundPage)
+                                                   || !m_renderer->pageObjectCountKnown(foundPage));
+                if (heavyP || !m_doc || !m_doc->raw()) {
+                    emitSel(0);
+                } else if (s_pdfiumMutex.tryLock(0)) {
                     TR_HOLDER_TAG();
+                    int rot = 0;
                     FPDF_PAGE pg = FPDF_LoadPage(m_doc->raw(), foundPage);
                     if (pg) {
                         rot = FPDFPage_GetRotation(pg) & 3;
@@ -4762,14 +6686,33 @@ void ContinuousView::mouseReleaseEvent(QMouseEvent* event)
                         m_pageRot.insert(foundPage, rot);
                     }
                     s_pdfiumMutex.unlock();
+                    emitSel(rot);
+                } else {
+                    // Khoa dang ban: hen lai 20 ms (toi da ~1 s), khong chan UI va khong dung goc gia.
+                    QPointer<ContinuousView> self(this);
+                    auto retry = std::make_shared<std::function<void(int)>>();
+                    *retry = [self, retry, emitSel, foundPage](int left) {
+                        if (!self) return;
+                        const int r = self->m_pageRot.value(foundPage, -1);
+                        if (r >= 0) { emitSel(r); return; }
+                        if (left <= 0) { emitSel(0); return; }   // het luot: goc 0 (hiem)
+                        if (s_pdfiumMutex.tryLock(0)) {
+                            TR_HOLDER_TAG();
+                            int rot = 0;
+                            if (FPDF_PAGE pg = FPDF_LoadPage(self->m_doc->raw(), foundPage)) {
+                                rot = FPDFPage_GetRotation(pg) & 3;
+                                FPDF_ClosePage(pg);
+                                self->m_pageRot.insert(foundPage, rot);
+                            }
+                            s_pdfiumMutex.unlock();
+                            emitSel(rot);
+                            return;
+                        }
+                        QTimer::singleShot(20, self, [retry, left]() { (*retry)(left - 1); });
+                    };
+                    QTimer::singleShot(20, this, [retry]() { (*retry)(50); });
                 }
             }
-            const double Wd = dsp.width(), Hd = dsp.height();
-            const QPointF tl = dispToPdf(disp.left(),  disp.top(),    Wd, Hd, rot, box.x(), box.y());
-            const QPointF br = dispToPdf(disp.right(), disp.bottom(), Wd, Hd, rot, box.x(), box.y());
-            const QRectF pageRect = QRectF(tl, br).normalized();
-            emit textRegionSelected(foundPage, pageRect,
-                                    event->globalPosition().toPoint());
         }
 
         viewport()->update();
@@ -4888,6 +6831,10 @@ void ContinuousView::beginTextSelection(const QPoint& widgetPos, int clickCount)
     int idx = TextSelection::charIndexAt(info.tp, pagePt.x(), pagePt.y(), tolX, tolY);
     if (idx < 0)
         idx = TextSelection::nearestCharAt(info.tp, pagePt.x(), pagePt.y(), tolY);
+    // DE 23/12 chan doan textsel (chi log khi TR_EDIT_PHASE_AUDIT): nhanh nao xu ly nut nhan, khong doi hanh vi.
+    static const bool textselAudit = qEnvironmentVariableIsSet("TR_EDIT_PHASE_AUDIT");
+    if (textselAudit)
+        qInfo().noquote() << QStringLiteral("[textsel-begin] page=%1 idx=%2 clickCount=%3").arg(page).arg(idx).arg(clickCount);
     if (idx < 0) {
         // Khong co ky tu/dong nao gan: vung rong => keo = chon khung markup.
         clearTextSelectionInternal();
@@ -4965,8 +6912,10 @@ bool ContinuousView::hasSelectableTextAt(const QPoint& widgetPos) {
 
 bool ContinuousView::eventFilter(QObject* watched, QEvent* event) {
     if (watched == viewport() && event->type() == QEvent::DynamicPropertyChange
-        && static_cast<QDynamicPropertyChangeEvent*>(event)->propertyName() == "contentEditActive")
+        && static_cast<QDynamicPropertyChangeEvent*>(event)->propertyName() == "contentEditActive") {
+        setEditModeOn(viewport()->property("contentEditActive").toBool());   // DE 29/12 20h17 (muc 1)
         updateViewCursor(m_lastHoverPos);
+    }
     return QAbstractScrollArea::eventFilter(watched, event);
 }
 
@@ -5097,3 +7046,28 @@ bool ContinuousView::tryActivateLink(QMouseEvent* event)
     }
     return false;
 }
+
+quint64 ContinuousView::probeContentRevision(int page) const { return m_renderer ? m_renderer->contentRevision(page) : 0; }
+
+// DE 29/12: chup trang dang xem tu cac o TileView (dung revision hien tai, co trang da sua).
+bool ContinuousView::probeRevTilesReady() const {
+    if (!m_tv || !tileViewOn()) return false;
+    QImage tmp;
+    for (int p = 0; p < m_tv->pageCount(); ++p)
+        if (m_tv->revision(p) > 0 && m_tv->pageRegionFromTiles(p, tmp)) return true;
+    return false;
+}
+
+// DE 30/12 (muc 1): duong chup du phong = DUNG thu man hinh ve (TileView::paint), khong ghep o rieng.
+// Uu tien trang da sua (rev>0), roi trang dang xem.
+QImage ContinuousView::grabPageFromTiles() const {
+    if (!m_tv || !tileViewOn()) return QImage();
+    QImage out;
+    for (int p = 0; p < m_tv->pageCount(); ++p)
+        if (m_tv->revision(p) > 0 && m_tv->paintPageImage(p, out)) return out;
+    const int page = currentPage();
+    if (page < 0) return QImage();
+    if (!m_tv->paintPageImage(page, out)) return QImage();
+    return out;
+}
+

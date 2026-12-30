@@ -104,6 +104,8 @@ public:
     void clearAnnotVisuals();
     void addPendingMarkup(AnnotTool tool, const AnnotStyle& style, QPointF a, QPointF b, const QVector<QPointF>& freehand = {});
     void clearPendingMarkups();
+    int pendingMarkupCount() const { return m_pendingMarkups.size(); }   // selftest markup-lat: overlay dang hien
+    quint64 paintSerial() const { return m_paintSerial; }
     void setSelectedAnnot(const QRectF& rectPdf);
     void clearSelectedAnnot();
     // Chon khung (lead 02/11): nhom markup dang chon -> ve khung net dut tung cai; uid de keo ca nhom theo chuot.
@@ -133,6 +135,8 @@ public:
     // Accept a sharp region overlay rendered at true zoom (reuses PdfRenderer::requestRegion path).
     void setRegion(int page, double scale, QRect regionPx, const QImage& img);
     void invalidateSharp();
+    // DE 24/12 06h45 muc 1: sua noi dung ma KHONG bo khung net cu; khung moi thay the khi render xong.
+    void refreshKeepingSharp();
     bool renderPending() const;
     void probeReleaseGl();   // probe-only (bang ke RAM 7.4): tra FBO/texture/VBO cua view de do RIENG tut = bo nho phia driver GL
     void invalidateTiles();
@@ -236,7 +240,8 @@ private:
     float      m_vecCovFloor = []{
                    bool ok = false;
                    const float v = qEnvironmentVariable("TORREADER_VEC_COV_FLOOR").toFloat(&ok);
-                   return (ok && v >= 0.0f && v <= 1.0f) ? v : 0.85f;
+                   // DE 24/12 04h41 muc 3: mac dinh 1.0 (hairline dac nhu PDFium), truoc 0.85 lam net xam khi Edit.
+                   return (ok && v >= 0.0f && v <= 1.0f) ? v : 1.0f;
                }();
     QMatrix4x4 vectorTransform() const;
     QMatrix4x4 vectorTransform(int vpW, int vpH, double zoom, QPointF orig) const;
@@ -483,6 +488,7 @@ private:
     QList<QRectF>           m_highlights;
     int                     m_currentHighlightIdx = -1;
     QVector<PendingMarkup>  m_pendingMarkups;
+    quint64 m_paintSerial = 0;
 
     QTimer* m_zoomTimer     = nullptr;
 

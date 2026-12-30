@@ -8,6 +8,7 @@
 #include <QByteArray>
 #include <fpdfview.h>
 #include <atomic>
+#include "core/SharedPdfFile.h"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -65,13 +66,13 @@ public:
 
     // Goc hop trang (CropBox.left, CropBox.bottom) trong he PDF CHUA xoay.
     // Trang CAD/Revit thuong lay TAM trang lam goc => KHONG phai (0,0).
-    // Lazy: chi LoadPage lan dau cho moi trang roi cache (LoadPage tren trang CAD ton ~1,3s).
-    QPointF pageBoxOrigin(int pageIndex) const;
-
+    // DE 22/12 (muc 2): ban chan (FPDF_LoadPage duoi khoa chung ~1,3 s/trang) da go, khong con caller.
     // Read cache only — NEVER locks pdfium, NEVER LoadPage.
     // Returns (0,0) if unknown; render thread fills via updatePageBoxOrigin().
-    // Use THIS on the UI thread — pageBoxOrigin() can block and freeze the GUI.
     QPointF pageBoxOriginCached(int pageIndex) const;
+    // Goc xoay trang (FPDFPage_GetRotation, 0..3), -1 neu chua biet. CHI cache, khong khoa PDFium.
+    int pageRotationCached(int pageIndex) const;
+    void updatePageRotation(int pageIndex, int rot);
 
     FPDF_DOCUMENT raw() const { return m_doc; }
     QString filePath() const { return m_filePath; }
@@ -113,12 +114,16 @@ private:
     QVector<QSizeF> m_pageSizes;
     mutable QVector<QPointF> m_pageBoxOrigins;   // song song m_pageSizes
     mutable QVector<bool>    m_pageBoxKnown;     // da tinh chua
+    mutable QVector<int>     m_pageRot;          // /Rotate trang (0..3 quarter), -1 = chua biet; song song m_pageBoxKnown
     mutable QMutex  m_sizesMutex;
 
     // ── Cross-platform mmap state ──────────────────────────────────────────────
     void*           m_mapView    = nullptr;
     unsigned long   m_fileSize   = 0;
     FPDF_FILEACCESS m_fileAccess = {}; // callback struct for FPDF_LoadCustomDocument
+    // DE 28/12 muc 3: nhanh du phong (mmap that bai) mo tep bang FILE_SHARE_DELETE; handle
+    // giu toi FPDF_CloseDocument trong close(). Khong dung cho duong mmap.
+    tr::core::SharedPdfFile m_sharedFile;
 
 #ifdef _WIN32
     HANDLE          m_fileHandle = INVALID_HANDLE_VALUE;

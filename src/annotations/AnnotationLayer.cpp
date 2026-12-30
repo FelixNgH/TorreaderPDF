@@ -1,3 +1,4 @@
+#include "../core/PdfiumLock.h"
 #include "AnnotationLayer.h"
 #include "AnnotationManager.h"
 #include "../core/PdfCoords.h"
@@ -72,6 +73,9 @@ void AnnotationLayer::commitAnnotation(int pageIndex, AnnotTool tool, const Anno
         qDebug().noquote() << "[lockwait] ms=" << wait.elapsed()
             << "at" << __FILE__ << ":" << __LINE__ << "main="
             << (QThread::currentThread() == QCoreApplication::instance()->thread() ? 1 : 0);
+    // DE 26/12 07h16 muc 1e: do thoi gian cho khoa PDFium tren luong GUI (nguong 100 ms, chi log, khong doi hanh vi).
+    if (wait.elapsed() >= 100 && QThread::currentThread() == QCoreApplication::instance()->thread())
+        qInfo().noquote() << "[gui-lock-wait] site=commitAnnotation ms=" << wait.elapsed() << "page=" << pageIndex;
     commitAnnotationLocked(pageIndex, tool, style, start, end, freehand);
 }
 
@@ -87,7 +91,7 @@ bool AnnotationLayer::tryCommitAnnotation(int pageIndex, AnnotTool tool, const A
     if (m_doc && pageIndex >= 0 && pageIndex < FPDF_GetPageCount(m_doc)
         && !PageCache::tryAcquire(m_doc, pageIndex)) {
         s_pdfiumMutex.unlock();
-        PageCache::prefetch(m_doc, pageIndex);
+        PageCache::prefetch(m_doc, pageIndex, "AnnotationLayer::tryCommit");
         return false;
     }
     commitAnnotationLocked(pageIndex, tool, style, start, end, freehand);
@@ -98,6 +102,7 @@ void AnnotationLayer::commitAnnotationLocked(int pageIndex, AnnotTool tool, cons
                                              QPointF start, QPointF end,
                                              const QVector<QPointF>& freehand) {
     AdoptedPdfiumLock lock(&s_pdfiumMutex);
+    TR_HOLDER_TAG();   // DE 23/12 muc 1: ten nguoi giu khoa (chi chan doan, khong doi hanh vi)
     m_lastCreatedUid.clear();
     m_lastCreatedIndex = -1;
     m_lastCreatedSnapshot = {};

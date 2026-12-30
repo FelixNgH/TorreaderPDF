@@ -1,0 +1,50 @@
+TorReader PDF Edit / Pro — End User License Agreement
+Version 1 — 4 December 2026
+Copyright (c) 2026 B&B Creations. Author: Loc Nguyen Huy.
+
+1. Application license
+TorReader PDF is licensed, not sold. A valid Pro license permits you to
+install and use the paid Edit / Pro features within the users, devices and
+term stated in your license or purchase record. Keep your license details
+private. You may keep backup copies. Edit / Pro access unlocked without payment
+is temporary and does not grant a paid Pro license.
+These terms do not change the scope of any separately purchased license.
+
+2. Your documents and authorization
+You retain your rights in your documents. You are responsible for obtaining
+permission to edit them and for checking the resulting copies before use.
+Edit only documents you own or are allowed to change. Edited copies are not the original document.
+Do not use the application to misrepresent a document's origin or to evade
+document access restrictions. Editing a signed PDF can invalidate its
+digital signatures. Keep the signed original and save an edited copy.
+The application license grants no rights in someone else's documents.
+
+3. Third-party components and Qt
+Third-party components are licensed under their own terms (see THIRD-PARTY-LICENSES.txt); nothing in this EULA restricts your rights under those licenses, including modifying and reverse-engineering the LGPL Qt libraries for debugging such modifications.
+Qt is dynamically linked. You may replace its separate DLLs and plugins
+with compatible versions, including versions you modify or build yourself.
+Application license checks must not prevent that replacement. Download
+checksums identify the supplied package; they do not restrict your Qt rights.
+The notices, licenses and Qt source location are supplied with the application.
+
+4. Application ownership and redistribution
+The application and its original assets remain the property of their
+respective rights holders. A Pro license does not grant a right to resell
+the proprietary application or transfer another person's license key.
+This clause does not restrict redistribution, modification or other rights
+granted by the licenses of third-party components or by applicable law.
+
+5. No warranty; responsibility for results
+To the extent permitted by applicable law, the application, including all
+versions, is provided "AS IS", without warranties of merchantability,
+fitness for a particular purpose or non-infringement. PDF editing may not
+preserve every feature of every document. Review and retain your originals.
+To the extent permitted by law, the application rights holders are not
+liable for loss of data, lost profits or indirect or consequential damages
+arising from its use. These exclusions do not limit rights or liabilities
+that applicable law does not allow the parties to exclude.
+
+6. Versions and mandatory rights
+An accompanying Vietnamese translation is available in the app (About > Licenses).
+Mandatory consumer rights and the licenses of third-party components apply
+regardless of this agreement. Contact: https://torreader.cloud .

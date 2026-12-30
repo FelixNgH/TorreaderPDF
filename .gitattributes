@@ -1,0 +1,26 @@
+# Preserve upstream license bytes, including their original EOL and whitespace.
+dist-release/TorReaderPDF-2.5.0/licenses/* -text -whitespace
+dist-release-rc/TorReaderPDF-2.5.0/licenses/* -text -whitespace
+# Authored notices use Windows line endings in these distribution trees.
+dist-release/TorReaderPDF-2.5.0/THIRD-PARTY-LICENSES.txt text eol=crlf whitespace=cr-at-eol
+dist-release-rc/TorReaderPDF-2.5.0/THIRD-PARTY-LICENSES.txt text eol=crlf whitespace=cr-at-eol
+# Preserve measured evidence bytes, including original Windows line endings.
+docs/evidence/edit-beta38-20261213/**/*.json -text whitespace=cr-at-eol
+docs/evidence/edit-beta39-20261213/**/*.json -text whitespace=cr-at-eol
+docs/evidence/edit-beta40-20261213/**/*.json -text whitespace=cr-at-eol
+docs/evidence/edit-beta41-20261213/**/*.json -text whitespace=cr-at-eol
+docs/evidence/edit-beta42-20261213/**/*.json -text whitespace=cr-at-eol
+docs/evidence/edit-beta43-20261213/**/*.json -text whitespace=cr-at-eol
+docs/evidence/edit-beta44-20261213/**/*.json -text whitespace=cr-at-eol
+docs/evidence/edit-beta45-20261213/**/*.json -text whitespace=cr-at-eol
+docs/evidence/edit-beta46-20261213/**/*.json -text whitespace=cr-at-eol
+docs/evidence/edit-beta47-20261213/**/*.json -text whitespace=cr-at-eol
+docs/evidence/edit-beta48-20261213/**/*.json -text whitespace=cr-at-eol
+docs/evidence/edit-beta49-20261213/**/*.json -text whitespace=cr-at-eol
+docs/evidence/edit-beta52-20261213/**/*.json -text whitespace=cr-at-eol
+docs/evidence/edit-beta53-20261213/**/*.json -text whitespace=cr-at-eol
+docs/evidence/edit-beta54-20261213/**/*.json -text whitespace=cr-at-eol
+docs/evidence/edit-beta55-20261213/**/*.json -text whitespace=cr-at-eol
+docs/evidence/edit-beta56-20261213/**/*.json -text whitespace=cr-at-eol
+docs/evidence/edit-beta57-20261213/**/*.json -text whitespace=cr-at-eol
+docs/evidence/edit-beta59-20261213/**/*.json -text whitespace=cr-at-eol

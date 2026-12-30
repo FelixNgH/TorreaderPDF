@@ -5,6 +5,7 @@
 #include <QPointer>
 #include <QMainWindow>
 
+namespace tr::edit { struct EditedTileSlot; }
 class SpoolWatcher;
 class QMenu;
 #include <QTabWidget>
@@ -161,8 +162,14 @@ struct DocTab {
         QPointF start, end;
         QVector<QPointF> points;
         std::function<bool()> tryRun;
+        // DE 28/12 do tre: thoi diem xep hang va so lan tryRun tra false (Busy) - chi de log.
+        qint64 enqueuedMs = 0;
+        int busyTries = 0;
     };
     QList<MarkupCommit> markupCommits;
+    // DE 26/12 10h34 (Ctrl+Z hien ngay): uid da hoan tac nhung CHUA ghi xoa vao PDFium (dang cho tryRun).
+    // refreshAnnotVisuals / applyAnnotVisuals loc bo cac uid nay ⇒ hinh khong quay lai trong luc cho khoa.
+    QHash<int, QSet<QString>> pendingRemoveUids;
     std::shared_ptr<UrgentPdfiumScope> markupUrgency;
     // 🔴 LƯỢT 40b: retry counters cho lock-busy detection
     int pickRetryAttempt = 0;    // onAnnotPick retry counter
@@ -184,6 +191,9 @@ struct DocTab {
     bool     contentWrittenStale = false;
     // T3 (DE 19/12): luu ghi nen dang chay tren tab nay ⇒ luu moi phai doi (chong lan tep tam, xem KET).
     bool     bgSaveBusy = false;
+    // DE 24/12 20h22 (1): luu dang chay (ca duong bat dong bo, chua toi saveCommit/saveFileFail).
+    // Probe va closeEvent chi duoc coi "da luu xong" khi co nay tat va tab het dirty.
+    bool     saveInFlight = false;
     // T1b (DE 19/12 03h20, lối 2): chú thích còn dirty SAU khi nội dung Edit đã ghi xong ⇒ chờ nạp lại tệp
     // rồi mới ghi chú thích. Bật ở bindings.saved (MainWindowEdit.cpp), tắt ở loadTabFileNow.
     bool     annotPendingAfterSave = false;
@@ -218,6 +228,8 @@ struct DocTab {
     // Trang da HOAN lop bu 1 lan vi chua co noi dung de ve (chot C3 2026-08-30).
     // Xoa khi doi trang (moi lan hien duoc hoan lai toi da 1 lan — lan goi sau phai DUNG).
     QSet<int> fgnDeferred;
+    // DE 21/12 05h50 (cold_first_zoom): trang dang duoc dem object o luong nen (khong dem tren luong UI).
+    QSet<int> fgnCountInFlight;
     bool fgnRegionBuilding = false;
     // 🔴 VIEc CHONG CRASH (30/08): fgnPending giu lop bu DANG BUILD (de goi cancel()),
     //    fgnFuture la future cua tac vu lop bu. TRUOC khi dong/giai phong t->doc phai
@@ -239,6 +251,9 @@ struct DocTab {
     // hàng/chạy (future vec KHÔNG được chờ — build CAD tới 14 s). shared_ptr sống
     // cùng lambda, tab chết không kéo theo nó.
     std::shared_ptr<std::atomic<quint32>> vecGen = std::make_shared<std::atomic<quint32>>(0);
+    // DE 29/12 E12 (a): tab ĐANG ĐÓNG (bật trong shutdownTab TRƯỚC khi chờ). Riêng biệt với
+    // trdoc::cancelAll: cờ huỷ theo tài liệu là "sticky" và các đường không đóng tab cũng bật nó.
+    std::shared_ptr<std::atomic<bool>> closing = std::make_shared<std::atomic<bool>>(false);
     // 🔴 Trang DA BI SUA trong phien nay (markup/di chuyen note...). Cache .torvec khoa theo
     //    HASH FILE TREN DIA, ma sua trong bo nho thi hash KHONG doi => cache se tra ve hinh
     //    CU va nuot moi chinh sua (loi 2026-08-19: keo comment, o chon di nhung hinh o lai).
@@ -312,6 +327,8 @@ struct DocTab {
 
 class ToastChip;
 
+namespace tr::core { class PyramidTileClient; }
+
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
@@ -382,6 +399,7 @@ public:
     // bang GPU (QOpenGLWidget) — do duoc: so pixel giong het nhau qua moi luot, ke ca khi
     // app that su co doi. Phai dung grabFramebuffer() cua chinh widget GL.
     QImage probeGrabView();
+    QImage probeGrabViewRaw();   // duong chup goc (GL framebuffer, roi widget)
     // 🔴 TR-RC1 — ẢNH CHỤP VÙNG XEM TRANG. Vùng xem là QOpenGLWidget; `QWidget::grab()`
     // của cửa sổ KHÔNG lấy được nội dung GL nên ảnh chụp ra TRẮNG TRƠN dù màn hình
     // vẫn vẽ bình thường. Hàm này lấy thẳng framebuffer của GL.
@@ -396,18 +414,27 @@ public:
     QString probeAnnotState();                        // đếm + nội dung annot trang hiện tại
     QString probeUndoRedoCounts(int nUndo, int nRedo); // Undo/Redo bằng đúng doUndo/doRedo
     QAction* probeUndoAction() const { return m_undoAct; }   // T12 probe: nut hoan tac tren thanh cong cu
+    int probeMarkupPending() const { auto* t = currentTab(); return t ? int(t->markupCommits.size()) : -1; }   // DE 28/12: so lenh markup con xep hang
     QString probeSavePagePng(int page1, const QString& pngPath);  // vẽ trang qua render_page của app
     QString probeAddMarkup(int page, const QString& kind, const QRectF& rect, const QColor& color);
     int  probePageCount() const { return currentTab() ? currentTab()->doc->pageCount() : 0; }
+    // DE 25/12 (sua phep do): kich thuoc trang (pt) de probe chon tam vung ve nhieu net.
+    QSizeF probePageSizePt(int p) const { auto* t = currentTab(); return (t && t->doc && t->doc->isOpen()) ? QSizeF(t->doc->pageSize(p)) : QSizeF(); }
     // Probe-only (--viewfast-probe): navigate to a page (0-based) via onPageChanged.
     Q_INVOKABLE void probeSetPage(int page0Based);
+    // Edit workflow gotoPage: so trang cua tai lieu dang mo (0 neu chua co), de bao loi ngay thay vi cho het gio.
+    Q_INVOKABLE int probeDocPageCount() const { return probePageCount(); }
     // E6 harness: set the display zoom through the same path the zoom control uses (workflow op setZoom).
     Q_INVOKABLE void probeSetEditZoom(double zoom) { probeSetZoom(zoom); }
+    // E6 harness: center the view on a PDF point (page-space, as scrollToPageRect expects). Zoom unchanged.
+    Q_INVOKABLE void probeScrollToPdfPoint(int page0Based, double xPt, double yPt);
     // E6 harness: the grabbed view (same path as probeGrabView) for the edit workflow.
     Q_INVOKABLE QImage probeGrabEditView() { return probeGrabView(); }
     // Probe-only (--viewfast-probe): trang dang xem o che do hien tai.
     int probeCurrentPage() const;
     ContinuousView* continuousViewForProbe() const { return m_continuousView; }
+    // DE 22/12 (textsel-probe): hop chu that tren trang (PDF pt, goc Y-up) lay tu PageCache::textPage.
+    QVector<QRectF> probeCharBoxesPdf(int page, int maxCount) const;
     bool probeIsFastMode() const { return m_fastMode; }
     // 1027 (7.4): bang ke cuoi cung, doi chieu voi RIENG. `r0`/`r1` = RIENG truoc/sau khi dong `nPoolClosed`
     // pool doc ranh (quy khoan bo nho noi bo PDFium). Tra ve nhieu dong "BANGKE | ..." + dong CON LAI/ket luan.
@@ -668,10 +695,17 @@ signals:
  private:
      void setupActionBar();
      void setupContentEditing();
+     void showEditProLocked();
+     void unlockEditPro();
      // E6 step 2n: lazy page-bytes builder for a tab's renderer (asks the edit worker through the Edit UI).
      void installPageBytesBuilder(quint64 serial, PdfRenderer* renderer);
+     // DE 24/12 10h45 muc 2: khung (pt) can va lai cho tung (tab, trang) cua Continuous. Gop dan khi sua/hoan tac,
+     // pageContentApplied moi noi ap khung va xoa.
+     QHash<QPair<quint64,int>,QVector<QRectF>> m_contPendingBounds;
      std::function<bool(quint64)> m_contentEditCloseGuard;
      std::function<bool(quint64,bool)> m_contentEditSaveHandler;
+    std::function<bool()> m_contentEditBusyQuery;
+    std::shared_ptr<tr::edit::EditedTileSlot> m_editedTiles;   // DE 25/12 22h12: ve o trang da sua   // DE 24/12 20h22 (1)
      std::function<bool(quint64)> m_contentEditRedactHandler;
      void setupCommentBar();
      void syncCommentBar(int toolId);
@@ -721,13 +755,19 @@ public:
     void setInsertPagesPickerForTest(std::function<QString()> picker) { m_insertPickerForTest = std::move(picker); }
     // CEO 14/12 18h15 muc 3: seam cho co tu thu --tr-selftest-note-delete (duong that, khong hop thoai).
     int     selftestAnnotCount(int page);                     // -1: chua co tab / annot
+    int     selftestPendingOverlay();                          // so markup overlay app dang hien (selftest)
+    quint64 selftestPaintSerial();
     QWidget* selftestCommentsList() const;                    // QListWidget "commentsList" cua sidebar (cho co tu thu)
     void    selftestOpenComments() { if (m_commentToggleAct && !m_commentToggleAct->isChecked()) m_commentToggleAct->trigger(); }   // duong nut Comments that
     QMenu*  selftestBuildCommentRowMenu(int row);   // menu chuot phai hang Comments (ham san pham, chua exec)
     void    selftestSaveAs(const QString& dest) { if (auto* t = currentTab()) saveAsContinue(t, dest); }   // hop thoai Save As bo qua, cung ham
     QString selftestFilePath() const { auto* t = const_cast<MainWindow*>(this)->currentTab(); return (t && t->doc) ? t->doc->filePath() : QString(); }
     bool    selftestAddComment(int page, QPointF pdfPoint);   // TextComment qua hang doi markup (nhu cong cu)
+    bool    selftestAddRect(int page, QPointF a, QPointF b);   // Rectangle qua hang doi markup (duong nha chuot)
+    void    selftestWarmNow(int page);                       // goi the Edit module nhu sau khi cuon (DE 26/12 07h58 muc 2)
     QString selftestAnnotUid(int page, int idx);
+    QString selftestAnnotType(int page, int idx);     // loai annot (Rectangle/Line/...), rong neu khong co
+
     bool    selftestPick(int page, QPointF pdfPoint);         // onAnnotPick (duong chon that)
     int     selftestSelIdx() const { return m_selIdx; }
     void    selftestSetViewMode(bool fastMode) { setViewMode(fastMode); }   // true=Continuous, false=Single
@@ -738,6 +778,9 @@ public:
     void     selftestSetTool(int sidebarId);         // dat cong cu bang duong that (nhu bam nut sidebar)
     bool     selftestPageReady(int page) const;      // trang san sang nhan net (Continuous: co noi dung)
     int      selftestPageAt(const QPoint& p) const;  // trang nhan diem chuot (-1: khong trung trang)
+    double   selftestZoomPct() const;                // zoom THAT dang ap dung cua tab (%), -1 neu khong co view
+    // DE 27/12 muc 7 (bam comment nhay toi): tam khung comment (page, idx) trong viewport Continuous.
+    QPointF  selftestCmtCenterInViewport(int page, int idx) const;
     void pageInsertFromFile(int insertBefore);   // cung ham menu "Insert Pages from File" goi
 private:
     std::function<QString()> m_insertPickerForTest;
@@ -796,6 +839,10 @@ private:
     // T3 (DE 19/12, buoc tach saveFile 2): phan sau ghi tmp (cong chan input + ghi /AP), khong doi hanh vi.
     void saveFileAfterWrite(DocTab* t, const QString& original, const QString& prevFile, const QString& tmp, const QSet<int>& dirtyPages);
     bool m_saveSync = false;   // probe dong bo: khong tach nhip
+    // DE 24/12 20h22 (1): closeEvent dang cho cac lan luu nen xong roi moi thoat.
+    bool m_exitSaveWait = false;
+    bool anySaveInFlight() const;
+    void scheduleCloseAfterSave();
     QList<DocTab*>   m_openDocs;
     // 🔴 0928 LƯỢT 16 — băng thumbnail khi `delete t` của tab đang đóng còn chạy
     // nền (MainWindow.cpp closeJob). syncThumbnailPoolsToActiveTab giữ ĐÓNG BĂNG
@@ -806,8 +853,20 @@ private:
     // bool sẽ mở băng giữa lúc `delete t` của B còn chạy nền — đúng cửa sổ tranh
     // khoá mà lượt 16 muốn chặn.
     int              m_thumbCloseJobs = 0;
+    // DE 29/12 E12 (c): cờ "cửa sổ còn sống" cho lời gọi về từ luồng nền. Lambda nền giữ
+    // BẢN SAO shared_ptr (không giữ `this` trần); ~MainWindow hạ cờ trước mọi thứ khác.
+    std::shared_ptr<std::atomic<bool>> m_uiAlive = std::make_shared<std::atomic<bool>>(true);
+    // DE 29/12 E12 (b): future các closeJob nền (đóng tab) còn chạy — ~MainWindow chờ hết.
+    QList<QFuture<void>> m_closeJobFutures;
     ThumbnailPanel*  m_thumbPanel    = nullptr;
     ContinuousView*  m_continuousView = nullptr;
+    // DE 20/12 16h58: tien trinh tile-server dung chung (xem tileClientFor)
+    tr::core::PyramidTileClient* m_tileCli = nullptr;
+    QString m_tileCliPdf;
+    quint64 m_tileCliSerial = 0;
+    tr::core::PyramidTileClient* tileClientFor(DocTab* tab, quint64 serial, const QString& pdf, const QString& md5);
+    // DE 21/12 (muc 1): ngay khi mo tep, nap am trang dang xem + ke (tien trinh tile-server, khong chan UI).
+    void warmPyramidAtOpen(DocTab* tab);
     QSplitter*       m_splitter      = nullptr;
 
      QAction*   m_viewQualityAct = nullptr;
@@ -957,6 +1016,7 @@ public:
     QTimer* m_warmTimer = nullptr;
     QTimer* m_preloadTimer = nullptr;   // hoan preload trang ke ben
     qint64  m_settleStartMs = 0;  // timestamp of first onPageChanged in scroll sequence
+    qint64  m_lastPageReqMs = 0;  // DE 25/12 18h28 (B): moc doi trang gan nhat (ket hop m_settleStartMs)
     qint64  m_lastNavMs = 0;      // last user nav timestamp — warm cache skips if < 5s idle
 
     // ── Nav instant (SPEC_NAV_INSTANT_2026-08-16): placeholder len dau, viec nang

@@ -20,13 +20,8 @@
 namespace extfeat {
 
 inline QSettings& userSettings() {
-#if defined(TR_EDIT_BETA) && TR_EDIT_BETA
-    static QSettings s(QSettings::IniFormat, QSettings::UserScope,
-                       QStringLiteral("TorReader-Edit-Beta"), QStringLiteral("ext"));
-#else
     static QSettings s(QSettings::IniFormat, QSettings::UserScope,
                        QStringLiteral("TorReader"), QStringLiteral("ext"));
-#endif
     return s;
 }
 

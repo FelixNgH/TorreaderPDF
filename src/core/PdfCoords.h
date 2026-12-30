@@ -48,6 +48,14 @@ inline QRectF pdfRectToDisp(const QRectF& r, double Wd, double Hd, int rot,
     return QRectF(tl, br).normalized();
 }
 
+// DE 26/12 (hien ngay redo/move/restyle): rect PDF (l,b,r,t) cua AnnotSnapshot ⇒ rect hien thi.
+// Cung cong thuc voi AnnotationManager::buildVisual (Wd/Hd = FPDF_GetPageWidth/Height, da tinh xoay).
+// Dung cache (pageSize, rot, boxOrigin) trong PdfDocument ⇒ KHONG can giu khoa PDFium.
+inline QRectF pdfSnapRectToDisp(double rl, double rt, double rr, double rb,
+                                double Wd, double Hd, int rot, double ox, double oy) {
+    return pdfRectToDisp(QRectF(rl, rb, rr - rl, rt - rb), Wd, Hd, rot, ox, oy);
+}
+
 // Display → unrotated PDF (inverse of pdfToDisp).
 inline QPointF dispToPdf(double xd, double yd, double Wd, double Hd, int rot,
                          double ox, double oy) {

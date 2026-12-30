@@ -75,10 +75,11 @@ static void trPrefaultMmap(const void* view, qint64 size) {
 // PDFium requires one-time library init. Guard with static + mutex.
 static QMutex s_initMutex;
 static int s_refCount = 0;
+static bool s_libInited = false;   // DE 28/12 muc 1: co the bo qua FPDF_DestroyLibrary ⇒ khong init lai
 
 static void ensureInit() {
     QMutexLocker lock(&s_initMutex);
-    if (s_refCount++ == 0) {
+    if (s_refCount++ == 0 && !s_libInited) {
         trstartup::Scope timing("pdfium-library-init");
         FPDF_LIBRARY_CONFIG config{};
         config.version          = 2;
@@ -86,6 +87,7 @@ static void ensureInit() {
         config.m_pIsolate       = nullptr;
         config.m_v8EmbedderSlot = 0;
         FPDF_InitLibraryWithConfig(&config);
+        s_libInited = true;
     }
 }
 
@@ -99,13 +101,25 @@ static void ensureDestroy() {
     // pool cùng buffer mmap bị bỏ rơi mỗi lần đóng tab, và thư viện không bao giờ được
     // hủy. Nay thứ tự teardown đã đúng (MainWindow::shutdownTab → ~PdfRenderer đóng doc
     // pool → ~PdfDocument đóng doc chính → unmap) nên tới đây phải luôn là 0.
+    // DE 28/12 (muc 1, sap pdfium.dll+0x252CF3): log cho thay FPDF_DestroyLibrary chay trong khi luong
+    // khac van goi pdfium (crash xay ra SAU LIB-DESTROY-DONE). Nen chi huy khi (a) khong con tai lieu song
+    // va (b) khong luong nao dang giu s_pdfiumMutex. Khong khoa cung: PdfT3 goi libRelease khi con giu
+    // s_pdfiumMutex, khoa cung se deadlock. Bo qua huy = thu vien song den khi thoat app (an toan).
     const int live = PdfCloseTrace::liveDocs();
-    if (live > 0)
+    if (live > 0) {
         PdfCloseTrace::note("LIB-DESTROY-CON",
-            QStringLiteral("conTaiLieuSong=%1 — xem POOL-SKIP / FORGET-DOC truoc do").arg(live));
-    PdfCloseTrace::note("LIB-DESTROY", QStringLiteral("bat dau FPDF_DestroyLibrary"));
-    FPDF_DestroyLibrary();
-    PdfCloseTrace::note("LIB-DESTROY-DONE", QStringLiteral("FPDF_DestroyLibrary finished"));
+            QStringLiteral("conTaiLieuSong=%1 — bo qua FPDF_DestroyLibrary").arg(live));
+        return;
+    }
+    if (!s_pdfiumMutex.tryLock(0)) {
+        PdfCloseTrace::note("LIB-DESTROY-SKIP", QStringLiteral("khoa PDFium dang ban — bo qua FPDF_DestroyLibrary"));
+        return;
+    }
+    // DE 28/12 muc 1: KHONG huy thu vien giua doi app. Sap pdfium.dll+0x252CF3 xay ra SAU
+    // LIB-DESTROY-DONE (luong nen van goi pdfium sau khi thu vien bi huy). Giu thu vien song
+    // den khi thoat app; ensureInit thay s_libInited=true nen khong init lai.
+    PdfCloseTrace::note("LIB-DESTROY-SKIP", QStringLiteral("refCount=0 — giu FPDF_DestroyLibrary den khi thoat app"));
+    s_pdfiumMutex.unlock();
 }
 
 void PdfDocument::libAddRef()  { ensureInit(); }
@@ -123,22 +137,9 @@ void PdfDocument::editUrgentEnd()   { g_pdfiumUrgentCounter().fetch_sub(1, std::
 // m_orphanPoolDocs (duoc ensureDestroy dong ho) — do la cung duong app thoat
 // van chay hang ngay, nay chi la chay som khi rảnh.
 bool PdfDocument::libReinitIdle() {
-    QMutexLocker pdfium(&s_pdfiumMutex);
-    TR_HOLDER_TAG();
-    QMutexLocker lock(&s_initMutex);
-    // refCount==0 => thu vien DA bi ensureDestroy huy (khong co gi de do).
-    // >0 => van con song (day la truong hop GUI: luon con 1 vo PdfDocument dong
-    // nen refCount khong bao gio ve 0, DestroyLibrary khong bao gio chay giua cac
-    // lap => state toan cuc phinh). Force destroy+init, GIU NGUYEN refCount.
-    if (s_refCount < 1) return false;
-    FPDF_DestroyLibrary();
-    FPDF_LIBRARY_CONFIG config{};
-    config.version          = 2;
-    config.m_pUserFontPaths = nullptr;
-    config.m_pIsolate       = nullptr;
-    config.m_v8EmbedderSlot = 0;
-    FPDF_InitLibraryWithConfig(&config);
-    return true;
+    // DE 28/12 muc 1: tat han — FPDF_DestroyLibrary khi tai lieu van song gay sap pdfium.
+    // Thu nghiem cu (huy + init lai) bi bo; khong con duong nao goi FPDF_DestroyLibrary giua doi app.
+    return false;
 }
 
 PdfDocument::PdfDocument() { ensureInit(); }
@@ -261,6 +262,7 @@ bool PdfDocument::openFrom(const QString& filePath, const QString& password) {
                             }
                             m_pageBoxOrigins.fill(QPointF(0.0, 0.0), m_pageCount);
                             m_pageBoxKnown.fill(false, m_pageCount);
+                            m_pageRot.fill(-1, m_pageCount);
                         }
                     }
                     if (m_doc) {
@@ -306,6 +308,7 @@ bool PdfDocument::openFrom(const QString& filePath, const QString& password) {
                         }
                         m_pageBoxOrigins.fill(QPointF(0.0, 0.0), m_pageCount);
                         m_pageBoxKnown.fill(false, m_pageCount);
+                        m_pageRot.fill(-1, m_pageCount);
                     }
                 }
                 if (m_doc) {
@@ -329,8 +332,13 @@ bool PdfDocument::openFrom(const QString& filePath, const QString& password) {
     QByteArray pathUtf8 = filePath.toUtf8();
     {
         BoundedPdfiumLock lock(__FILE__, __LINE__);
+#ifdef _WIN32
+        // DE 28/12 muc 3: FILE_SHARE_DELETE de Save (rename) khong bi win32=32 khi nhanh nay chay.
+        m_doc = m_sharedFile.load(filePath, pwd.isEmpty() ? nullptr : pwd.constData()); g_pdfiumDocOpen.fetchAndAddOrdered(1);
+#else
         m_doc = FPDF_LoadDocument(pathUtf8.constData(),
                                    pwd.isEmpty() ? nullptr : pwd.constData()); g_pdfiumDocOpen.fetchAndAddOrdered(1);
+#endif
         if (!m_doc) m_needPassword = (FPDF_GetLastError() == FPDF_ERR_PASSWORD);
         if (m_doc) PdfCloseTrace::docOpen(m_doc, "PdfDocument::open");
         if (m_doc) m_pageCount = FPDF_GetPageCount(m_doc);
@@ -351,6 +359,7 @@ bool PdfDocument::openFrom(const QString& filePath, const QString& password) {
         }
         m_pageBoxOrigins.fill(QPointF(0.0, 0.0), m_pageCount);
         m_pageBoxKnown.fill(false, m_pageCount);
+        m_pageRot.fill(-1, m_pageCount);
     }
     if (!m_doc) return false;
     m_filePath = filePath;
@@ -374,6 +383,7 @@ bool PdfDocument::adoptFrom(PdfDocument& src) {
     m_pageSizes = src.m_pageSizes;
     m_pageBoxOrigins = src.m_pageBoxOrigins;
     m_pageBoxKnown = src.m_pageBoxKnown;
+    m_pageRot = src.m_pageRot;
     m_mapView = src.m_mapView;
     m_fileSize = src.m_fileSize;
     m_fileAccess = src.m_fileAccess;
@@ -395,6 +405,7 @@ bool PdfDocument::adoptFrom(PdfDocument& src) {
     src.m_pageSizes.clear();
     src.m_pageBoxOrigins.clear();
     src.m_pageBoxKnown.clear();
+    src.m_pageRot.clear();
     return true;
 }
 
@@ -456,6 +467,7 @@ void PdfDocument::close() {
                                  << " texts=" << tLeft << " tai=PdfDocument::close";
         PdfViewRotate::clearRestore(m_doc);
         FPDF_CloseDocument(m_doc); g_pdfiumDocClose.fetchAndAddOrdered(1);
+        m_sharedFile.close();   // DE 28/12 muc 3: nhanh du phong — dong handle tep SAU FPDF_CloseDocument
         PdfCloseTrace::docCloseDone(m_doc, "PdfDocument::close");
         // 0928 LƯỢT 14: xoá sổ việc nền + CỜ HUỶ của doc vừa đóng. Bắt buộc: cùng
         // địa chỉ FPDF_DOCUMENT có thể được cấp lại ngay cho lần mở sau (open()
@@ -468,6 +480,7 @@ void PdfDocument::close() {
         m_pageSizes.clear();
         m_pageBoxOrigins.clear();
         m_pageBoxKnown.clear();
+        m_pageRot.clear();
     }
     // [closeorder] 0927: MMAP — bao nhieu FPDF_DOCUMENT con SONG (doc do pool cua
     // PdfRenderer mo bang FPDF_LoadMemDocument tren cung m_doc->mmapData()). Neu
@@ -506,36 +519,6 @@ QSizeF PdfDocument::pageSize(int pageIndex) const {
     return m_pageSizes[pageIndex];
 }
 
-QPointF PdfDocument::pageBoxOrigin(int pageIndex) const {
-    {
-        QMutexLocker lk(&m_sizesMutex);
-        if (pageIndex < 0 || pageIndex >= m_pageBoxKnown.size()) return QPointF(0.0, 0.0);
-        if (m_pageBoxKnown[pageIndex]) return m_pageBoxOrigins[pageIndex];
-    }
-    // 🔴 NHA m_sizesMutex TRUOC khi lay khoa PDFium — giu ca hai = khoa long nhau.
-    QPointF org(0.0, 0.0);
-    {
-        QMutexLocker lk(&pdfiumGlobalMutex());
-        if (!m_doc) return org;
-        FPDF_PAGE page = FPDF_LoadPage(m_doc, pageIndex);
-        if (page) {
-            float l = 0.f, b = 0.f, r = 0.f, t = 0.f;
-            bool ok = FPDFPage_GetCropBox(page, &l, &b, &r, &t) != 0;
-            if (!ok) ok = FPDFPage_GetMediaBox(page, &l, &b, &r, &t) != 0;
-            if (ok && r > l && t > b) org = QPointF(double(l), double(b));
-            FPDF_ClosePage(page);
-        }
-    }
-    {
-        QMutexLocker lk(&m_sizesMutex);
-        if (pageIndex >= 0 && pageIndex < m_pageBoxKnown.size()) {
-            m_pageBoxOrigins[pageIndex] = org;
-            m_pageBoxKnown[pageIndex]   = true;
-        }
-    }
-    return org;
-}
-
 QPointF PdfDocument::pageBoxOriginCached(int pageIndex) const {
     QMutexLocker lk(&m_sizesMutex);
     if (pageIndex < 0 || pageIndex >= m_pageBoxKnown.size()) return QPointF(0.0, 0.0);
@@ -570,4 +553,15 @@ bool PdfDocument::hasRasterPages() const {
         if (charCount == 0) return true;
     }
     return false;
+}
+
+int PdfDocument::pageRotationCached(int pageIndex) const {
+    QMutexLocker lk(&m_sizesMutex);
+    if (pageIndex < 0 || pageIndex >= m_pageRot.size()) return -1;
+    return m_pageRot[pageIndex];
+}
+
+void PdfDocument::updatePageRotation(int pageIndex, int rot) {
+    QMutexLocker lk(&m_sizesMutex);
+    if (pageIndex >= 0 && pageIndex < m_pageRot.size()) m_pageRot[pageIndex] = rot & 3;
 }

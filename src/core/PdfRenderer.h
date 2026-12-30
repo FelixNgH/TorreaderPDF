@@ -64,9 +64,12 @@ public:
     ~RenderPageContent();
     FPDF_PAGE page(); // Caller holds the global PDFium mutex and page render guard.
     FPDF_DOCUMENT document() const { return m_document; }
+    // B2 (N5): băm TOÀN BỘ bytes nội dung, tính một lần lúc tạo. Cùng nội dung ⇒ cùng băm (Ctrl+Z tìm lại được).
+    quint64 contentHash() const { return m_hash; }
 private:
     explicit RenderPageContent(QByteArray pdf);
     QByteArray m_pdf;
+    quint64 m_hash = 0;
     FPDF_DOCUMENT m_document=nullptr;
     FPDF_PAGE m_page=nullptr;
 };
@@ -136,6 +139,8 @@ signals:
     void pagePartial(int pageIndex, double scale, QImage image);
     void finished(int pageIndex, QImage image);
     void pageObjectCount(int pageIndex, int count);
+    // DE 22/12 (YEU_CAU_ZOOM_PROG): thoi gian Start thuc te (ms) giu s_pdfiumMutex, de danh dau trang cham.
+    void startMs(int pageIndex, int ms);
 private:
     PdfRenderer*                 m_renderer;
     PdfDocument*                 m_pdfDoc;
@@ -156,6 +161,13 @@ private:
     trdoc::Task                  m_task;
     double scaleFactor() const { return m_renderScale; }
 };
+
+// DE 24/12 21h50 muc 3: luot ve VUNG khong giu khoa PDFium khi Edit dang cho khoa (noi dung moi can khoa nay).
+// Tra true ngay o ranh gioi object de nha khoa; vong Continue thay co nay thi huy luot ve (anh cu vo ich).
+inline FPDF_BOOL RegionNeedToPauseNow(IFSDK_PAUSE* pThis) {
+    if (editPendingNow()) return true;
+    return ProgressiveNeedToPauseNow(pThis);
+}
 
 class RegionRenderTask : public QObject, public QRunnable {
     Q_OBJECT
@@ -242,6 +254,8 @@ public:
     ~PdfRenderer() override;
 
     void setDocument(PdfDocument* doc);
+    // DE 22/12 23h55 (muc 0): renderer da co tai lieu mo chua (requestRegion/requestPage bo qua khi chua co).
+    bool documentOpen() const { return m_doc && m_doc->isOpen(); }
     void requestPage(int pageIndex, double scale);
     void requestTiles(int page, double scale, QRect viewportPx);
     void preloadAdjacent(int pageIndex, double scale);
@@ -328,6 +342,8 @@ void cancelPending();
     // DE 22h45 item 1 (contract step 1): every setPageContent bumps the page's content revision.
     // Monotonic per page; a byte job carries the revision it was built for.
     quint64 contentRevision(int pageIndex) const { return m_contentRevisions.value(pageIndex); }
+    // B2 (N5): băm nội dung đang hiện của trang (0 = trang gốc chưa sửa). Khoá kho ô theo nội dung.
+    quint64 pageContentHash(int pageIndex) const { auto c=m_pageContents.value(pageIndex); return c?c->contentHash():0; }
     // Contract step 2: pending until a byte job built for the current revision is acknowledged.
     bool contentBytesPending(int pageIndex) const { return m_contentPending.contains(pageIndex); }
     void acknowledgeContentBytes(int pageIndex, quint64 revision) {
@@ -349,6 +365,13 @@ void cancelPending();
     int urgentPage() const { return m_urgentPage.load(std::memory_order_acquire); }
     void setTileCache(std::shared_ptr<TileCacheFile> cache);
     void requestRegion(int pageIndex, double scale, QRect regionPx);
+    // DE 25/12 19h42 (1a): ve san vung nhin cua trang ke vao cache. Khong phat regionReady, khong dong
+    // m_regionInFlight/generation: nguoi dung thao tac (requestRegion tang generation) thi luot nay tu huy.
+    void prewarmRegion(int pageIndex, double scale, QRect regionPx);
+    // DE 25/12 19h42 (1a): khong vung net nao dang bay hoac xep hang.
+    bool regionIdle() const { return m_regionInFlightPage < 0 && m_regionPendingPage < 0; }
+    // YEU_CAU_CUON_1942: trang nay con vung net dang bay/xep hang (khong phai da bi huy hay bo qua).
+    bool regionBusyFor(int pageIndex) const { return m_regionInFlightPage == pageIndex || m_regionPendingPage == pageIndex; }
     // Like requestPage but only checks memory/disk cache — emits pageReady if hit,
     // returns true on hit, false if no cache found (no render started).
     bool requestFromCacheOnly(int pageIndex, double scale);
@@ -389,7 +412,16 @@ void cancelPending();
     // Cap doi cua acquirePage() — giam borrow cua trang trong PageCache (SPEC R1).
     void releasePage(int pageIndex);
     // T5 (GOP 18/12): m_pageObjectCount duoc ghi tu luong render va doc tu luong thumbnail ⇒ luon qua m_pageObjectMx.
-    void setPageObjectCount(int pageIndex, int count) { QMutexLocker lk(&m_pageObjectMx); m_pageObjectCount[pageIndex] = count; }
+    // DE 20/12 (muc 3f): so doi tuong chi TANG theo trang. Lan dem tu nhanh phu (vd 90 doi tuong
+    // cua vung/phan trang) khong duoc ha gia tri 839769 da biet ⇒ cong cua trang nang (cache kim tu) bi tat.
+    void setPageObjectCount(int pageIndex, int count) {
+        QMutexLocker lk(&m_pageObjectMx);
+        m_pageObjectCount[pageIndex] = qMax(count, m_pageObjectCount.value(pageIndex, 0));
+    }
+    // DE 30/12 06h20: tien trinh phu (pool ve o) dang dem object ho ⇒ bien "chua biet so" la NANG,
+    // khong mo trang o luong nen (PageCache::acquire giu khoa PDFium ~4 s tren trang 840k object).
+    void setCountByPool(bool on) { m_countByPool.store(on, std::memory_order_release); }
+    bool countByPool() const { return m_countByPool.load(std::memory_order_acquire); }
 
     // 🔴🔴 2026-09-01 — GOC CUA "tao Note/Text xong khong hien gi".
     // Render chay tren POOL HANDLE: mot ban sao tai lieu RIENG (`FPDF_LoadMemDocument` tren
@@ -408,6 +440,17 @@ void cancelPending();
     void markAnnotDirty(int pageIndex) {
         QMutexLocker lk(&m_annotDirtyMx);
         m_annotDirtyPages.insert(pageIndex);
+        ++m_annotRevisions[pageIndex];   // B2 (N5): phien ban chu thich cua trang tang moi lan danh dau
+    }
+    // B2 (DE 25/12): so phien ban chu thich cua trang. Tang qua markAnnotDirty (dau vao hang doi) va
+    // qua bumpAnnotRevision (moi lan AnnotationManager doi trang: pageContentChanged).
+    quint64 annotRevision(int pageIndex) const {
+        QMutexLocker lk(&m_annotDirtyMx);
+        return m_annotRevisions.value(pageIndex, 0);
+    }
+    void bumpAnnotRevision(int pageIndex) {
+        QMutexLocker lk(&m_annotDirtyMx);
+        ++m_annotRevisions[pageIndex];
     }
     QList<int> annotDirtyPages() const {
         QMutexLocker lk(&m_annotDirtyMx);
@@ -422,6 +465,16 @@ void cancelPending();
     bool pageIsHeavy(int pageIndex) const { return pageObjectCount(pageIndex) > kHeavyObjectThreshold; }
     // [zoomms] da dem object cua trang chua (lan render dau da chay)
     bool pageObjectCountKnown(int pageIndex) const { QMutexLocker lk(&m_pageObjectMx); return m_pageObjectCount.contains(pageIndex); }
+    // DE 21/12 (muc 1): kich thuoc trang (pt 72) do tien trinh tile-server bao khi warm, va md5 tep khi tile-server dang dung
+    // (rong = khong dung tile-server ⇒ duong cu). Thumbnail trang nang doc hai gia tri nay, khong mo trang trong UI.
+    void setPageSizePts(int pageIndex, QSizeF size) { QMutexLocker lk(&m_pageObjectMx); m_pageSizePts.insert(pageIndex, size); }
+    QSizeF pageSizePts(int pageIndex) const { QMutexLocker lk(&m_pageObjectMx); return m_pageSizePts.value(pageIndex); }
+    void setPyramidMd5(const QString& md5) { QMutexLocker lk(&m_pageObjectMx); m_pyramidMd5 = md5; }
+    QString pyramidMd5() const { QMutexLocker lk(&m_pageObjectMx); return m_pyramidMd5; }
+    // DE 21/12 05h50 (muc 1): tep vua mo, md5/tile-server CHUA san sang (warmPyramidAtOpen dang chay). Thumbnail
+    // trang nang/chua dem khi con cho ⇒ o xam + thu lai, KHONG mo trang trong tien trinh chinh (giu s_pdfiumMutex).
+    void setPyramidPending(bool on) { QMutexLocker lk(&m_pageObjectMx); m_pyramidPending = on; }
+    bool pyramidPending() const { QMutexLocker lk(&m_pageObjectMx); return m_pyramidPending; }
     void setPageAnnotRender(int page, bool on) { m_pageAnnotRender[page] = on; }
     void setPageAnnotOverlay(int page, bool on) { m_pageAnnotOverlay[page] = on; }
     int pageAnnotRenderOf(int page) const  { return m_pageAnnotRender.value(page, true) ? 1 : 0; }
@@ -500,7 +553,7 @@ void cancelPending();
 
 signals:
     void pageReady(int pageIndex, QImage image);
-    void continuousPageReady(int pageIndex, QImage image, double renderedScale);
+    void continuousPageReady(int pageIndex, QImage image, double renderedScale, quint64 contentHash, quint64 annotRevision);
     void pagePartial(int pageIndex, double scale, QImage image);
     void regionReady(int pageIndex, double scale, QRect regionPx, QImage img);
     // DB-ZOOMNET: luot ve vung bi huy/loi (anh rong). Rieng cho ContinuousView xin lai ngay — KHONG di qua regionReady (Single view khong nhan anh rong).
@@ -509,6 +562,16 @@ signals:
     void pageContentApplied(int pageIndex);
     void tileReady(int page, double scale, int col, int row, QImage img);
     void objectCountReady(int pageIndex, int count);
+    // DE 20/12 (muc 3b): trang vuot nguong trang nang (>200k doi tuong) — phat tu dem truoc (pool).
+    void heavyPageDetected(int pageIndex, int count);
+    // DE 21/12 05h50 (muc 1): thumbnail trang chua dem/nang can tile-server nap trang (khong mo trang trong UI).
+    void tileWarmNeeded(int pageIndex);
+
+public:
+    // Ghi so doi tuong (nhu setPageObjectCount) va phat heavyPageDetected neu trang nang.
+    void notePageObjectCount(int pageIndex, int count);
+    // DE 21/12 05h50: xin tile-server nap trang (goi duoc tu luong worker thumbnail; MainWindow khu trung).
+    void requestTileWarm(int pageIndex) { emit tileWarmNeeded(pageIndex); }
 
 private:
     // VIỆC B: Pool handle chỉ-đọc cho render song song. Mở N handle từ cùng file,
@@ -605,6 +668,10 @@ private:
     int            m_regionInFlightPage = -1;
     double         m_regionInFlightScale = 0.0;
     QRect          m_regionInFlightRect;
+    // DE 25/12 19h05 B1: mot khe cho cho vung moi CHUA vung dang bay (cai moi nhat thang).
+    int            m_regionPendingPage = -1;
+    double         m_regionPendingScale = 0.0;
+    QRect          m_regionPendingRect;
     std::shared_ptr<TileCacheFile> m_tileCache;
     QSet<int>                   m_writingCache;      // pages currently being written to disk cache
     QSet<int>                   m_diskDecodePendingSingle; // requestPage: trang dang giai ma .torcache o luong nen
@@ -634,7 +701,20 @@ private:
 
     // Heavy page detection: caches FPDFPage_CountObjects result per page
     QHash<int, int> m_pageObjectCount;
+    // DE 22/12 (YEU_CAU_ZOOM_PROG): trang co Start > 1 s (bao voi m_pageObjectMx). Dung chi khi TR_HEAVY_WORKER=1.
+    QSet<int> m_slowStartPages;
+    static constexpr int kSlowStartMs = 1000;
+    bool isSlowStartPage(int pageIndex) const { QMutexLocker lk(&m_pageObjectMx); return m_slowStartPages.contains(pageIndex); }
+    void noteStartMs(int pageIndex, int ms) {
+        if (ms <= kSlowStartMs) return;
+        QMutexLocker lk(&m_pageObjectMx);
+        m_slowStartPages.insert(pageIndex);
+    }
+    QHash<int, QSizeF> m_pageSizePts;   // DE 21/12: kich thuoc trang (pt 72) tu tile-server (bao voi m_pageObjectMx)
+    QString m_pyramidMd5;               // DE 21/12: md5 tep khi tile-server dang dung cho tep nay (rong = khong dung)
+    bool m_pyramidPending = false;      // DE 21/12 05h50: dang cho md5/tile-server sau khi mo tep (bao voi m_pageObjectMx)
     mutable QMutex m_pageObjectMx;   // T5: bao ve m_pageObjectCount (render ghi, thumbnail doc)
+    std::atomic<bool> m_countByPool{false};   // DE 30/12 06h20: pool dang gui so object
     static constexpr int kHeavyObjectThreshold = 100000;
 
 public:
@@ -647,6 +727,8 @@ public:
     // (mac dinh BAT; TR_HEAVY_RECURSIVE=0 tat). Trang checkback 2: 90 cap tren nhung form con 839k.
     static bool heavyRecursiveEnabled();
     static int heavyObjectCount(FPDF_PAGE page);
+    // DE 29/12 muc 1: dem object con cua form trong [from,to) — de nguoi goi nha khoa giua cac lat.
+    static int heavyObjectCountSlice(FPDF_PAGE page, int from, int to);
     // DE 18/12: ngưỡng ĐỊNH TUYẾN trang sang tiến trình con (chỉ quyết định chuyển worker, không đổi phân loại
     // khác). Mặc định = kHeavyObjectThreshold (hành vi cũ). TR_HEAVY_ROUTE_OBJ=<n> để thử nghiệm (A/B).
     static int heavyRouteThreshold();
@@ -697,6 +779,7 @@ private:
     int                         m_primaryPageHint = -1;
     QHash<int, bool>            m_pageAnnotOverlay;
     QSet<int>                   m_annotDirtyPages;   // xem markAnnotDirty()
+    QHash<int, quint64>         m_annotRevisions;    // B2: phien ban chu thich theo trang (xem annotRevision())
     mutable QMutex              m_annotDirtyMx;
     bool                        m_continuousUseZoomScale = false;  // GOC1
     std::atomic<double>         m_contDisplayScale{0.0};   // 0902: zoom*dpr cua khung nhin (0 = chua biet)

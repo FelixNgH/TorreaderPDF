@@ -1,6 +1,8 @@
 #pragma once
 #include <QAbstractScrollArea>
 #include <QHash>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QSet>
 #include <QPixmap>
 #include <QImage>
@@ -14,10 +16,13 @@
 #include <atomic>
 #include <memory>
 #include "core/VectorLayer.h"
+#include "core/ContentRevisionStore.h"   // B2 (N1/N5/N6): kho o theo noi dung, sau TR_B2_STASH
 #include "core/VectorGpuRenderer.h"
 #include "core/PdfLinks.h"
 #include "core/TextSelection.h"
 #include "PdfGpuView.h"
+#include "TileView.h"
+#include "core/ThumbWorkerPool.h"
 #include <QStringList>
 #include <functional>
 
@@ -37,6 +42,17 @@ public:
     ~ContinuousView() override;
 
     PdfDocument* document() const { return m_doc; }
+    // DE 25/12 22h12: nguon ve o trang da sua. serialOf(doc) tra serial tab (0 = khong co), chay tren UI thread
+    // luc tao TileView; draw(serial,pg,pixels,region,stop) tra anh tu phien sua (rong = dung tep goc).
+    void setEditedTileSource(std::function<quint64(const void*)> serialOf,
+                             std::function<QImage(quint64,int,QSize,QRect,const std::function<bool()>&,bool*)> draw) {
+        m_editedSerialOf = std::move(serialOf); m_editedDraw = std::move(draw);
+    }
+    // DE 26/12 13h32 (3): trang co markup lop phu ve duoc (overlay BAT) thi o giau markup do; trang overlay TAT thi
+    // o giu nguyen markup. Mac dinh true. Goi tu MainWindow khi setPageAnnotOverlay (luong giao dien).
+    void setPageOverlayDrawn(int page, bool on) { m_ovFlags->set(page, on); }
+    // DE 25/12 22h32: cot thu nho trai xin anh qua TileView (chi TR_TILEVIEW=1). Luu lai, ap len TileView khi co.
+    void setThumbWish(const QVector<int>& pages, int widthPx);
     // Attach a document + renderer. Pass nullptr to clear.
     // LÁT A 09/02: `visualsSrc` là KHO CHÚ THÍCH DUY NHẤT theo tài liệu
     // (DocTab::visualsCache) — view ĐỌC, không sở hữu, không tự xoá.
@@ -48,6 +64,8 @@ public:
     // After initial fit/scroll restoration, admit the pending first render before yielding UI.
     void startInitialRender();
     void clearDocument();
+    // TileView: huy luong ve TRUOC khi tai lieu bi FPDF_CloseDocument (goi tu shutdownTab). Khong goi khi giu s_pdfiumMutex.
+    void releaseTileView(FPDF_DOCUMENT doc);
     // 🔴 0928 LƯỢT 22 — MainWindow cần biết view còn ĐANG CẦM renderer của tab
     // sắp đóng không (đóng tab hiện hành lúc ở Single thì onTabChanged không
     // setDocument lại ⇒ con trỏ treo vào object closeJob sẽ delete).
@@ -126,6 +144,9 @@ public:
     // Probe (nghiem thu bang so): vi tri tam cua rectPdf trong viewport SAU khi
     // da cuon — tra (1e9,1e9) neu page/rect khong hop le.
     QPointF probeRectCenterInViewport(int page, const QRectF& rectPdf) const;
+    // Probe-only (DE 23/12 textsel): tam hop ky tu PDF (goc duoi) -> toa do vien, qua cung phep doi
+    // hien thi nhu chuot that (pageRectToDispPt). probeRectCenterInViewport giu nguyen cho MainWindow.
+    QPointF probeCharCenterInViewport(int page, const QRectF& rectPdf) const;
 
     // Nhay link noi bo xong: ve vien khung dich ~1 giay roi mo dan
     // (SPEC_PDF_LINKS muc 4). rectDisp o toa do hien thi cua page.
@@ -156,8 +177,15 @@ public:
     void setSelectionRects(const QHash<int, QList<QRectF>>& byPage);
     void clearSelectionRects();
     void invalidatePage(int pageIndex);
+    // DE 24/12 09h55 (muc 1-2): bytes trang vua ap luc bat Edit (noi dung khong doi) ⇒ giu lop net dam dang co.
+    void invalidatePageKeepSharp(int pageIndex);
+    // DE 24/12 12h05 muc 3: lop chu tam (chi hien thi, khong ghi PDF). Go khi anh that cua trang ve.
+    void setTempTextLayer(int page, const QRectF& oldBoundsPt, const QString& text, const QByteArray& fontData,
+                          double sizePt, QRgb color);
+    void clearTempTextLayers();
     // BETA-95: trang co anh net (sharp) cung zoom hien tai hay khong (kiem thu / quyet dinh vá).
     bool hasSharpRegion(int page) const { return m_sharpPage == page && !m_sharpPixmap.isNull(); }
+    quint64 probeContentRevision(int page) const;
     // BETA-95: Delete tren trang dang xem: giu anh net + anh trang, chi ve lai bbox (pt) roi dan vao
     // anh net. Tra false neu khong ap dung duoc (khong co anh net cung zoom) — goi invalidatePage.
     bool patchPageBounds(int page, const QVector<QRectF>& boundsPt);
@@ -174,6 +202,23 @@ public:
     bool probeVectorBusy() const { return !m_vecBuilding.isEmpty(); }
     bool sharpPatchPending() const { return m_pendingSharpPatchPage >= 0; }
     QRect probeSharpRegion() const { return m_sharpRegion; }
+    // DE 20/12 (do net that): so lan cai vung net moi (onRegionReady) va ti le cua no. CHI-DOC cho probe.
+    quint64 probeSharpSeq() const { return m_sharpInstallSeq; }
+    // DE 21/12 (muc 3): moc "o dau tien co net" — arm truoc wheel; tra ms tu arm toi lan cai net dau tien (-1 = chua).
+    void probeArmFirstSharp() { m_probeArmClock.start(); m_probeFirstSharpMs = -1; m_probeArmed = true; }
+    qint64 probeFirstSharpMs() const { return m_probeFirstSharpMs; }
+    double probeSharpScale() const { return m_sharpScale; }
+    // DE 24/12 14h45 muc b (probe): anh trang da cai o ti le HIEN TAI va khong con cu (sau sua/Undo/phong lai).
+    bool probeImageReady(int p) const {
+        return m_pageImages.contains(p) && m_pageSrcScale.contains(p) && !m_pageImageStale.contains(p)
+               && qAbs(m_pageImageViewZoom.value(p, -1.0) - m_zoom) < 1e-9
+               // DE 24/12 20h50 (C): con no ve lai, yeu cau dang cho, vá dang cho, hoac noi dung moi chua duoc PDFium nhan ⇒ chua san sang.
+               && !m_imgDebt.contains(p) && !m_pendingRenderScale.contains(p)
+               && m_pendingSharpPatchPage != p && !m_contentAwait.contains(p);
+    }
+    // DE 24/12 20h50 (C): trang vua sua/Undo — noi dung moi cho pageContentApplied (dat o MainWindowEdit).
+    void setContentAwaiting(int page, bool on) { if (on) m_contentAwait.insert(page); else m_contentAwait.remove(page); }
+    bool contentAwaiting(int page) const { return m_contentAwait.contains(page); }
     void setVectorAnnotSafe(int page, bool safe);
     // 🔴🔴 2026-09-01: sau khi bo anh cu vi chu thich doi, PHAI dat lai lenh ve.
     // ⚠️ KHONG dung `requestVisiblePages()` — toan bo than ham do nam trong `if (primaryChanged)`,
@@ -186,14 +231,21 @@ public:
     // Goi moi lan doi/dong tab de con tro khong bao gio tro vao tai lieu da giai phong.
     void setVisualsStore(const QHash<int, QList<AnnotVisual>>* src) { m_visualsSrc = src; }
     void setPageLowRes(int pageIndex, const QImage& img);
+    // DE 24/12 13h25 (muc 5, nét): anh thumbnail KHONG duoc ha cap trang dang co ban ve do dang net (preview).
+    bool hasPagePreview(int pageIndex) const { return m_pagePreview.contains(pageIndex); }
     // 1027 (muc 1.6): ban ve DO DANG (progressive partial) cua trang nang — hien thay chu "Loading..."
     // cho toi khi anh that ve toi. Khong dong vao m_pageLowRes (khong doi thu tu dung vector).
     void setPagePartialPreview(int pageIndex, const QImage& img);
+    // DE 20/12 16h58: tile-server vua dung xong 1 muc DPI cua trang ⇒ hen lai duong net (sharp) de vung nhin
+    // tu cache ma khong can cho trang nang duoc ve lai ca trang.
+    void onPyramidTilesReady(int pageIndex) { (void)pageIndex; m_sharpTimer->start(); }
+    // DE 20/12 16h58: tile-server khong dung duoc ⇒ tat duong xin o, tra ve duong ve cu (PdfRenderer).
+    void setTileServerAvailable(bool ok);
     // 1.6 (C/D): anh xem truoc tu cache dia / thumbnail he thong — ve (mo) cho toi khi anh that toi; khong chan viec dung anh that.
     void setCachedPagePreview(int pageIndex, const QImage& img);
     // 🔴 LƯỢT 36 (mục 2): toàn bộ việc làm khi continuousPageReady tới — gom từ 2 lambda
     // trùng nhau; phần thu nhỏ ảnh quá cỡ chạy ở nền, UI chỉ ghi bookkeeping.
-    void acceptContinuousImage(int idx, QImage img, double renderedScale);
+    void acceptContinuousImage(int idx, QImage img, double renderedScale, quint64 contentHash = 0, quint64 annotRev = 0);
     // Bai do bo nho: dung luong 2 kho anh cua Continuous
     qint64 bytesPageImages() const {
         qint64 t=0; for (auto it=m_pageImages.constBegin(); it!=m_pageImages.constEnd(); ++it)
@@ -214,18 +266,45 @@ public:
     int countPageImages() const { return m_pageImages.size(); }
     void probeReleaseGl();   // probe-only (bang ke RAM 7.4): tra bo dem/texture GL cua ve vector de do RIENG tut
     int countPageLowRes() const { return m_pageLowRes.size(); }
+    // DE 24/12 14h30 (WD_B): thumbnail dung lai sau sua KHONG ghi de tho da co cua trang (tho cu cung noi dung trang).
+    bool hasPageLowRes(int pageIndex) const { return m_pageLowRes.contains(pageIndex); }
+    // DE 24/12 14h45: tho cua trang vua sua/Undo/Redo da het han (noi dung cu) ⇒ thumbnail moi phai thay.
+    bool pageLowResStale(int pageIndex) const { return m_pageLowResStale.contains(pageIndex); }
+    int pageLowResWidth(int pageIndex) const { return m_pageLowRes.value(pageIndex).width(); }
     // Probe-only (--owner3tab-probe LƯỢT 17): trang p da co anh raster trong chinh
     // kho ma "[perf] cont ACCEPT continuousPageReady" ghi vao. CHI-DOC.
     bool hasPageImage(int p) const { return !m_pageImages.value(p).isNull(); }
-    bool renderPending() const {
-        return m_contDownscaleInFlight > 0 || m_sharpTimer->isActive()
-            || m_fullRegionTimer->isActive() || m_contSettleTimer->isActive()
-            || m_zoomTimer->isActive() || m_scrollTimer->isActive();
+    // DE 26/12 05h08 (A): TileView bat ⇒ trang khong bao gio co anh ca trang (hasPageImage = false)
+    // nhung o van ve ghi chu. Cho cac cho can "trang co hinh" dung chung dieu kien nay.
+    // DE 29/12: anh trang dang xem ghep tu o TileView (khong qua GL framebuffer). Rong neu chua du o.
+    QImage grabPageFromTiles() const;
+    // DE 29/12 (probe z200): true khi co trang rev>0 da ghep duoc it nhat 1 o TileView.
+    bool probeRevTilesReady() const;
+    bool pageShownByTiles(int p) const { return tileViewOn() && m_tv && m_tv->pageVisibleComplete(p); }
+    // DE 20/12 muc 1: bit tung thanh phan cua renderPending() dang chay.
+    // 1 down, 2 sharp, 4 full, 8 settle, 16 zoom, 32 scroll. renderPending() == (mask != 0).
+    int pendingMask() const {
+        return (m_contDownscaleInFlight > 0 ? 1 : 0)
+             | (m_sharpTimer->isActive() ? 2 : 0)
+             | (m_fullRegionTimer->isActive() ? 4 : 0)
+             | (m_contSettleTimer->isActive() ? 8 : 0)
+             | (m_zoomTimer->isActive() ? 16 : 0)
+             | (m_scrollTimer->isActive() ? 32 : 0);
     }
+    bool renderPending() const { return pendingMask() != 0; }
+    // Probe-only (DE 23/12 zoomscroll): debounce zoom dang dung (ms) de doi chieu voi net p95.
+    int probeZoomDebounceMs() const { return m_zoomDebounceMs; }
     bool probeHasPageContent(int p) const {
         return hasPageImage(p) || !m_pageLowRes.value(p).isNull()
-            || !m_pagePreview.value(p).isNull() || vectorWillRender(p);
+            || !m_pagePreview.value(p).isNull() || vectorWillRender(p)
+            || tileViewOn();   // TileView ve bang o, khong tao anh ca trang: thieu dong nay thi tep moi mo KHONG ve ghi chu duoc
     }
+    // Probe-only (DE 23/12 bai kiem): trang co noi dung HIEN THI = anh trang/vector HOAC anh net vung nhin.
+    // Trang nang/chua biet so doi tuong (TR_COLD_REGION, mac dinh) chi co anh net, khong co anh ca trang.
+    // Khong dung trong duong san pham (probeHasPageContent van giu nguyen cho MainWindow/ContinuousView).
+    bool probeHasVisibleContent(int p) const { return probeHasPageContent(p) || hasSharpRegion(p); }
+    // Probe-only (DE 22/12 22h55): trang p co dang duoc ve bang vector khong.
+    bool probeVectorWillRender(int p) const { return vectorWillRender(p); }
     // Probe-only (LƯỢT 31b): scale THAT cua anh trang p (m_pageImageZoom), -1 khi chua co.
     double pageImageScale(int p) const { return m_pageImageZoom.value(p, -1.0); }
     // Probe-only (LƯỢT 37 bước O): co thu nhỏ nền đang chạy? / bao nhiêu lần guard bỏ bản cũ?
@@ -278,6 +357,10 @@ public:
     // (toa do hien thi) de dat anh moi. Tra false neu khong co trang hop le.
     bool probeViewportCenter(int* page, QPointF* dispCenter) const;
     QSizeF pageSizePt(int page) const { return (page >= 0 && page < m_pageSizePt.size()) ? m_pageSizePt[page] : QSizeF(); }
+    // L3 m1: trang vua doi noi dung (PDFium da doi) ⇒ bump TileView, vung bang ca trang (chua co vung bam chinh xac).
+    void bumpPageRevision(int page, int step, const QVector<QRectF>& boundsPt);
+    // L3 m6: publish cho ThumbnailRenderPool: trang chinh da co anh (TileView missingVisible()==0) cua tai lieu hien tai.
+    void publishMainVisibleReady();
     // Drag-ghost: uid cua annot dang keo (MainWindow day tu annotationPickRequested).
     void setDragTarget(const QString& uid, const QString& ghostText,
                        float fontSizePt, const QColor& ghostColor);
@@ -306,14 +389,21 @@ signals:
     void userPanned();
     // Emitted when the most-visible page changes while scrolling.
     void pageChanged(int pageIndex);
+    // DE 26/12 04h42 muc 3: moi o DANG THAY cua trang chinh da co day du (TileView::visibleReady).
+    void tilesVisibleReady();
     // Emitted 150 ms after the last Ctrl+scroll zoom gesture.
     void zoomChanged(double scale);
+    // DE 25/12 22h32: anh thu nho moi cua mot trang (TileView, chi TR_TILEVIEW=1).
+    void thumbImageReady(int pageIndex, QImage img);
     // Emitted when user finishes dragging a selection rect in text mode.
     // pageRectPts is in PDF-point coordinates (origin bottom-left per PDF spec).
     void textRegionSelected(int pageIndex, QRectF pageRectPts, QPoint globalPos);
     // Emitted 180 ms after the last scroll/zoom/resize to request a sharp-region
     // render of the visible viewport at full zoom (high zoom only).
     void regionNeeded(int pageIndex, double scale, QRect regionPx);
+    // DE 20/12 16h58: trang nang thieu o ⇒ xin tien trinh tile-server cho cac o cua muc dpi (level) trong
+    // hinh chu nhat o (c0..r1), KHONG ve ca trang tren UI. MainWindow tra ve bang onPyramidTilesReady.
+    void tileRegionNeeded(int pageIndex, int dpi, int c0, int r0, int c1, int r1, QString md5);
     void needAnnotVisuals(int page);
     // Chuot phai tren vung trang (SPEC_OCR_4 muc 2b): tim trang duoi con tro.
     void pageContextRequested(int pageIndex, QPoint globalPos);
@@ -355,6 +445,7 @@ protected:
     void wheelEvent(QWheelEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
+    void keyPressEvent(QKeyEvent* event) override;   // DE 29/12 (VIEC 2): phim cung la thao tac nguoi dung
     void mouseReleaseEvent(QMouseEvent* event) override;
     void mouseDoubleClickEvent(QMouseEvent* event) override;
     void contextMenuEvent(QContextMenuEvent* event) override;
@@ -402,6 +493,16 @@ private:
     // Dung chung cho Ctrl+wheel (anchor = con tro) va setZoom (anchor = tam khung nhin).
     // 🔴 KHONG neo bang ti le pixel `canvas * (newZoom/m_zoom)`: bo cuc co kGap/kHPad
     // hang so + can giua (pageLeftX = m_canvasW/2 - pageW/2), khong no theo zoom.
+    // DE 20/12 17h30: trang nang co du o cache cho ca trang o muc zoom newZoom (chi doc dia, khong PDFium).
+    // allowDisk=false: chi doc bo nho (m_wholeCachedOk), KHONG stat tep tren luong UI (duong wheel).
+    bool wholePageCachedAt(int page, double newZoom, bool allowDisk = true) const;
+    // DE 20/12 18h30: nho cac (md5|trang|dpi) da du o tren dia (chi ket qua DUONG). O bi xoa sau do ⇒
+    // requestRegionOrCache tu roi ve duong cu (null ⇒ regionNeeded), khong sai.
+    mutable QSet<QString> m_wholeCachedOk;
+    // CEO 22/12: dem san tren luong nen cac muc o (72/144/288) da co du tren dia, de nac zoom dau tien sang muc moi khong cho het nhip 350 ms.
+    void prewarmWholeCached(int page);
+    QSet<QString> m_wholeCachedProbed;
+    int m_zoomDebounceMs = 350;   // debounce zoom mac dinh (ghi khi khoi tao)
     void zoomAnchored(double newZoom, const QPointF& anchorVp);
 
     // ── Rendering helpers ─────────────────────────────────────────────────────
@@ -412,13 +513,23 @@ private:
     void settlePrimaryPage();
     // True if any part of page i overlaps the current scrolled viewport.
     bool pageVisible(int i) const;
+    // DE 26/12 00h58: TileView dang bat (TR_TILEVIEW=1 va m_tv da tao) ⇒ tat duong ve cu.
+    bool tileViewOn() const;
     // Request a continuous render for page at scale, but skip if an identical
     // (page, scale) render is already in flight (m_pendingRenderScale). If a
     // render for the page is pending at a DIFFERENT scale, cancel it first
     // instead of stacking a duplicate. All continuous render requests must
     // route through here (settle timer, retry timer, neighbor pages).
     void requestContinuousRender(int page, double scale);
+    void requestHeavyPrimaryNow();
+    void requestVisibleSharpRegion();
     bool pageImageMatchesZoom(int page) const;
+    // DE 25/12 (MOT KIEU VE): anh trang dung ti le view m_zoom (ve thang, k=1).
+    bool imageAtViewScale(int page) const;
+    // DE 25/12 16h27 (N1): lop net con DUNG m_zoom×dpr va cung phien ban noi dung/chu thich cua trang.
+    bool sharpCurrentFor(int page) const;
+    // DE 25/12 (muc 3 / buoc 3): dung yen + lop net PDFium dung m_zoom ⇒ KHONG ve vector, ve PDFium thang.
+    bool restingPdfiumOverVector(int page) const;
 
     // ── Coordinate helpers ────────────────────────────────────────────────────
     // Canvas Y of the top edge of page i (before scrolling).
@@ -435,6 +546,47 @@ private:
     // ── Document state ────────────────────────────────────────────────────────
     PdfDocument*   m_doc      = nullptr;
     PdfRenderer*   m_renderer = nullptr;
+    // TileView L2: chi tao khi TR_TILEVIEW=1. Khong co co thi m_tv luon null, app y nhu cu.
+    std::unique_ptr<tr::ui::TileView> m_tv;
+    FPDF_DOCUMENT  m_tvDoc = nullptr;
+    // DE 27/12 (muc 2): dinh danh tang dan moi lan setDocument; con tro FPDF co the duoc cap lai cho tab moi.
+    quint64 m_docSerial = 0;
+    quint64 m_tvDocSerial = 0;
+    // DE 27/12 (loi 10): the he TileView. Tin hieu thumbReady da xep hang cua TileView CU
+    // (tep truoc) van toi sau khi m_tv thay; chi phat khi the he khop m_tvGen hien hanh.
+    quint64 m_tvGen = 0;
+    std::function<quint64(const void*)> m_editedSerialOf;
+    std::function<QImage(quint64,int,QSize,QRect,const std::function<bool()>&,bool*)> m_editedDraw;
+    // DE 26/12 13h32 (3): co overlay theo trang, doc tu luong ve o (khoa rieng, mac dinh true).
+    struct OverlayFlags {
+        QMutex mu;
+        QHash<int, bool> on;
+        void set(int p, bool v) { QMutexLocker l(&mu); on[p] = v; }
+        bool get(int p) { QMutexLocker l(&mu); return on.value(p, true); }
+    };
+    std::shared_ptr<OverlayFlags> m_ovFlags = std::make_shared<OverlayFlags>();
+    QVector<int> m_thumbWishPages;   // DE 25/12 22h32: trang cot thu nho dang thay
+    std::unique_ptr<tr::core::ThumbWorkerPool> m_thumbPool;   // DE 25/12 22h50: thu nho rev 0 o tien trinh phu
+    bool m_thumbPoolOff = true;      // true: TileView lo het (co mat khau, loi tien trinh phu)
+    // DE 27/12 (muc 2): the he cua pool thu nho. Moi lan mo tep tang len; ket qua muon cua tep cu
+    // (dang nam trong hang doi signal) co the trung revision 0 voi tep moi ⇒ bi bo theo the he.
+    quint64 m_thumbPoolGen = 0;
+    void requestPoolThumbs();
+    QSet<int>    m_thumbDirect;      // trang rev 0 da co anh thu nho VE THANG (anh ghep tu o khong duoc de len)
+    // DE 27/12 (loi 6): giu anh thu nho rev 0 cua tep dang mo; TileView moi (sau setDocument/openTab) nap lai,
+    // de o trong khong bi ve trang trang trong ~300 ms cho pool.
+    QHash<int, QImage> m_thumbKeep;
+    QString            m_thumbKeepPath;
+    int                m_thumbKeepW = 0;
+    void rememberThumb(int page, int w, const QImage& img);
+    void restoreThumbsToTv();
+    int          m_thumbWishW = 0;   // chieu rong thu nho (px)
+    int            m_tvLastY = 0;   // vi tri cuon truoc de suy ra huong (dir) cho TileView
+    void syncTileView();
+    // L3 m3: lich su phien ban theo trang (Undo/Redo). Xoa khi TileView doi.
+    QHash<int, QVector<quint32>> m_revUndo, m_revRedo;
+    // DE 25/12 22h00: chay SAU khi PageCache cua trang da bo (xem bumpPageRevision). Khong bo qua khi m_tv doi.
+    void applyPageRevision(FPDF_DOCUMENT doc, int page, int step, const QVector<QRectF>& boundsPt);
     int            m_pageCount = 0;
     QVector<QSizeF> m_pageSizePt;   // size in PDF points for each page
 
@@ -461,6 +613,7 @@ private:
     // ── Render cache ──────────────────────────────────────────────────────────
     QHash<int, QPixmap> m_pageImages; // keyed by page index
     QHash<int, QPixmap> m_pageLowRes; // low-res placeholders for fast scroll
+    QSet<int>           m_pageLowResStale; // DE 24/12 14h45: tho cu het han sau sua/Undo/Redo (xoa khi thumbnail moi ghi vao)
     QHash<int, QPixmap> m_pagePreview;   // 1027: ban ve do dang cua trang nang, chi de thay "Loading..."
     QHash<int, qint64>  m_pagePreviewMs;
     QHash<int, int>     m_pagePreviewInk;   // 1.6: so mau 'co muc' cua anh tam/xem truoc — ban ve do dang thua hon thi khong de len
@@ -485,6 +638,8 @@ private:
         std::atomic<qint64> workerFinishedMs{-1};
         std::atomic<quintptr> workerThreadId{0};
         std::atomic<int> workerPriority{-1};
+        // DE 22/12 (muc 2, chuoi UNSETTLED): job da bi thay the boi job moi cung trang (gen moi) ⇒ worker bo qua.
+        std::atomic<bool> superseded{false};
     };
     struct PendingContinuousConversion {
         qint64 imageKey;
@@ -500,12 +655,26 @@ private:
     qint64 m_contStaleDrops = 0;
     QHash<int, double>  m_pageImageZoom; // zoom level when each image was rendered
     QHash<int, double>  m_pageImageViewZoom; // display zoom whose sampling produced the bitmap
+    QHash<int, quint64> m_pageImageContentHash; // B2: bam noi dung luc render cua m_pageImages (0 = chua ro)
+    QHash<int, quint64> m_pageImageAnnotRev;    // B2 (N6): phien ban chu thich luc YEU CAU render (0 = chua ro)
+    tr::ContentRevisionStore m_contentStash;   // B2: anh trang bi bo, khoa (trang, bam, annotRev, zoom); chi dung khi TR_B2_STASH=1
+    // DE 24/12 12h35: trang mo dau ve LON roi thu nho mượt. Luu (tỉ lệ lon/DPR, zoom) de lan xin lai sau sua/Undo
+    // ve cung tỉ lệ lon ⇒ cung duong thu nho ⇒ khong ra net dam.
+    QHash<int, QPair<double,double>> m_contBigScale;
+    // bg: mau nen that lay tu vien quanh o chu cu (luc dat lop), khong phai mau trang.
+    struct TempTextLayer { QRectF boundsPt; QString text; QString family; double sizePt=0; QRgb color=0xff000000; QRgb bg=0xff000000; };
+    QHash<int, TempTextLayer> m_tempText;   // DE 12h05 muc 3: chu moi ve tam tren khung chu cu
     QSet<int>           m_continuousRequested; // pages currently being rendered
     // Yeu cau render dang bay theo cap (page, scale): lan chong bom viec trung —
     // trang 2,54 trieu path render lau, setDocument/scroll retry hoi lai lien tuc
     // cung (page, scale) lam render CU chua xong da bi da di lam lai tu dau.
     // Xoa khi anh ve xong (continuousPageReady) va khi doi tai lieu/reset zoom.
     QHash<int, double>  m_pendingRenderScale;
+    // CEO 25/12 19h28 (2): trang có VÙNG NÉT đang bay (xin từ emitRegionNeeded, chưa về onRegionReady).
+    // Trong lúc đó trang này KHÔNG đặt g_pdfiumUrgentPage (syncUrgentPrimary); về rồi đặt lại.
+    // Có trần 2 s: yêu cầu bị huỷ có thể không bao giờ về, không được khoá cờ mãi.
+    int                 m_sharpFlightPage = -1;
+    qint64              m_sharpFlightMs = 0;
 
 // ── View state ────────────────────────────────────────────────────────────
      double  m_zoom     = 1.0;
@@ -630,6 +799,10 @@ private:
     QMetaObject::Connection m_regionReadyConn;
     QMetaObject::Connection m_regionFailedConn;   // DB-ZOOMNET: vung loi/huy -> xin lai ngay
     QMetaObject::Connection m_regionNeededConn;
+    QElapsedTimer m_diagRegionClock;   // DE 20/12 16h58: do thoi gian regionNeeded -> onRegionReady (chi TR_TILE_DIAG)
+    int m_diagRegionPage = -1; QRect m_diagRegionRect;
+    // DE 21/12 (lan 6): dem yeu cau o tile-server phat ra tu duong ghep cache (chi chan doan, TR_TILE_DIAG)
+    int m_tileReqCount = 0; QElapsedTimer m_tileReqClock;
 
     // Tracks which (page → zoom) pairs have already been probed from cache.
     // Prevents repeated synchronous disk reads when cached images don't match
@@ -644,14 +817,78 @@ private:
     // clamped (kMaxPx limit), providing crisp text at high zoom levels.
     int     m_sharpPage    = -1;
     double  m_sharpScale   = 0.0;
+    double  m_sharpDpr     = 0.0;   // DE 25/12 16h27: dpr luc ve lop net (SKIP chi khi trung)
+    quint64 m_sharpContentHash = 0; // DE 25/12 16h27: bam noi dung trang luc ve lop net
+    quint64 m_sharpAnnotRev    = 0; // DE 25/12 16h27: phien ban chu thich luc ve lop net
+    // DE 25/12 17h40 (rao vong lap): yeu cau lop net gan nhat (trang, noi dung, chu thich, zoom, dpr, vung, thoi diem).
+    // Cung khoa trong 2 s va chua co lop net ⇒ khong hen them. Lop net duoc dat ⇒ xoa (page = -1).
+    struct SharpAsk { int page = -1; quint64 hash = 0; quint64 rev = 0; double zoom = 0; double dpr = 0; QRect region; qint64 ms = 0; };
+    SharpAsk m_sharpAsk;
     QRect   m_sharpRegion;
+    bool m_probeArmed = false;            // DE 21/12: probe dang do moc net dau tien
+    qint64 m_probeFirstSharpMs = -1;
+    QElapsedTimer m_probeArmClock;
+    quint64 m_sharpInstallSeq = 0;        // tang moi khi cai vung net moi (probe do thoi diem net that)
     QRect   m_pendingSharpPatch;          // BETA-95: vung ve lai (px) cho Delete, dan vao anh net
     int     m_pendingSharpPatchPage = -1;
+    // DE 23/12 (muc 1): trang vua bi sua/Undo. Anh net tu duong ghep tile (72 dpi, lay mau lai) chi la anh tam;
+    // lan ghep tile dau tien sau do phai duoc thay bang mot lan render net o scale that (regionNeeded), roi xoa co.
+    QSet<int> m_editTempSharpPages;
+    // DE 24/12 09h55 (a): vung sua/Undo duoc dung lai bang PDFium o TI LE ANH TRANG (m_pageImages) roi dan vao anh do.
+    // Chi giu MOT yeu cau dang cho; ket qua den ma khong khop ⇒ bo qua (duong cu).
+    int     m_pendingImgPatchPage = -1;
+    QRect   m_pendingImgPatch;            // vung dang xin render (o ti le x4 khi DE 12h05 muc 2)
+    QRect   m_pendingImgPatchDst;         // khung dich (px anh trang) sau khi thu nho mượt; invalid = dan thang
+    double  m_pendingImgPatchScale = 0;   // ti le (px/pt) cua anh trang luc xin
+    int     m_pendingImgPatchRetry = 0;   // so lan xin lai (renderer bo yeu cau bi thay the im lang)
+    // DE 24/12 09h55 (b): trang da duoc va anh trang sau sua/Undo ⇒ khong cai lop net zoom thap len tren no.
+    QSet<int> m_imagePatchedPages;
+    // DE 24/12 11h15: anh trang GIU sau khi noi dung doi nhung chua va: co the con noi dung cu. Region PDFium moi
+    // o dung ti le anh trang duoc dan vao anh (onRegionReady); anh trang moi ve thi xoa dau.
+    QSet<int> m_pageImageStale;
+    // DE 24/12 14h45 (WD_B): tỉ lệ vẽ LẦN MỞ ĐẦU của ảnh trang (renderedScale, zoom lúc vẽ). Vá sau sửa/Undo
+    // xin PDFium đúng tỉ lệ này rồi thu nhỏ mượt, như đường đã làm ra ảnh trang (không dùng 4x ti le hien thi).
+    QHash<int, QPair<double,double>> m_pageSrcScale;
+    // DE 24/12 19h40 (WD_C): anh LON cua trang dang nhin bi bo (genMismatch) va khong ai xin lai ⇒ lop net
+    // 0,39x nam do. "Con no anh lon": xin lai toi da 3 lan khi trang van nhin thay va chua co yeu cau dang cho.
+    // Xoa khi co anh lon, doi zoom, mo tep khac. KHONG cai lop net co ti le nho hon ti le anh nguon khi con no.
+    struct ImgDebt { double targetScale = 0.0; double zoom = 0.0; int tries = 0; };
+    QHash<int, ImgDebt> m_imgDebt;
+    // DE 24/12 20h50 (C): trang dang cho noi dung moi (pageContentApplied) — probe khong tinh la san sang.
+    QSet<int> m_contentAwait;
+    QTimer* m_imgDebtTimer = nullptr;
+    void serviceImgDebt();
+    // DE 24/12 12h05 (2): vung dan bi hoan vi byte noi dung chua ap ⇒ nho lai, xin lai khi trang da ap noi dung.
+    int m_staleWaitPage = -1;
+    QRect m_staleWaitRegion;
+    double m_staleWaitScale = 0.0;
+    bool m_keepSharpOnInvalidate = false;
+    bool pageImageDpiOk(int page) const;
+    bool queueImagePatchRender(int page, double scale, const QRect& regionPx, const QPixmap& pageImage);
     QPixmap m_sharpPixmap;
+    // DE 25/12 18h16 (a): lop net hien tai chi la anh tam ghep tu kho o (k != 1) chu chua phai anh ve thang o m_zoom.
+    bool m_sharpTemp = false;
+    // DE 25/12 B1 (N3): lop net cua cac trang DANG THAY ma KHONG phai trang giua (m_sharp* chi giu trang giua).
+    struct SideSharp { double scale = 0.0; QRect region; QPixmap pix; };
+    QHash<int, SideSharp> m_sharpSide;
+    void requestSideSharpRegions();
     // DB-ZOOMNET (D): vung nhin xin 2 buoc — LOI GIUA (~38% dien tich, ve nhanh) roi ca vung. Buoc 2 chi
     // phat khi loi ve xong (hoac het 450 ms), vi moi yeu cau region moi huy yeu cau region truoc.
     void onRegionReady(int pageIndex, double scale, QRect regionPx, QImage img);
     void requestFullRegionNow();
+    // DE 20/12 (muc 3e): trang nang co o kim tu thap tren dia ⇒ ghep vung nhin tu o (khong ve lai);
+    // thieu o ⇒ xin renderer nhu cu. Ket qua tra qua onRegionReady o lan vong su kien ke tiep.
+    void requestRegionOrCache(int pageIndex, double scale, QRect regionPx);
+    // DE 24/12 23h05 B1(b): diem phat DUY NHAT cua regionNeeded; trang dang cho noi dung moi (m_contentAwait) ⇒ bo.
+    void emitRegionNeeded(int pageIndex, double scale, QRect regionPx);
+    QString m_pyramidMd5;
+    bool m_tileOk = true;   // false: tile-server hong ⇒ dung duong ve cu cho trang nang
+    // DE 22/12 (muc 2b, perf_continuous): tileRegionNeeded khong co nguoi nhan (khong co MainWindow ⇒ khong co tile-server)
+    // thi yeu cau o bi mat im lang, vong thu lai xin mai ma khong ve gi. Khi khong co nguoi nhan ⇒ dung duong cu (regionNeeded).
+    bool tileServerWired() const {
+        return m_tileOk && receivers(SIGNAL(tileRegionNeeded(int, int, int, int, int, int, QString))) > 0;
+    }
+    QString m_pyramidMd5Path;
     int     m_pendFullPage  = -1;
     double  m_pendFullScale = 0.0;
     QRect   m_pendFullRect;
@@ -663,6 +900,13 @@ private:
     // viewport) and treats it like single-mode: cache-first, then 400ms settle
     // timer, then render. Neighbors only after primary is done.
     QTimer* m_contSettleTimer = nullptr;
+    // DE 25/12 19h42 (1a): dung yen 200 ms ⇒ ve san vung nhin cua trang ke (center±1) vao cache.
+    QTimer* m_prewarmTimer = nullptr;
+    int m_prewarmRetries = 0;
+    void prewarmNeighborRegions();
+    // DE 25/12 18h28 (B): khoang dung yen truoc lan doi trang chinh gan nhat (ms). >= 400 ⇒ trang moi ve ngay, khong settle.
+    qint64  m_primarySetMs = 0;
+    qint64  m_primaryIdleMs = 1000000;
     // 🔴 2026-08-31: cong cho phep DUNG lop vector. Mac dinh TAT.
     // Chi bat khi (a) cuon da dung han va (b) trang do DA co thu gi day du de nhin.
     bool m_vecBuildArmed = false;

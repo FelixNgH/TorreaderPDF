@@ -892,6 +892,17 @@ void ThumbnailPanel::invalidatePage(int pageIndex) {
         m_thumbPool->requestThumbnail(pageIndex, 0);
 }
 
+void ThumbnailPanel::setTileThumb(int pageIndex, const QImage& img) {
+    if (!m_list || pageIndex < 0 || pageIndex >= m_list->count() || img.isNull()) return;
+    QListWidgetItem* item = m_list->item(pageIndex);
+    if (!item) return;
+    const QIcon icon(QPixmap::fromImage(img));
+    item->setIcon(icon);
+    fitThumbItem(item, img.size(), m_thumbScale, m_thumbImgH);
+    m_draftThumbs.remove(pageIndex);
+    cacheIcon(pageIndex, icon);
+}
+
 void ThumbnailPanel::cacheIcon(int page, const QIcon& icon) {
     constexpr int kIconCacheMax = 256;
     m_iconCache.insert(page, icon);
@@ -911,6 +922,19 @@ void ThumbnailPanel::requestVisibleThumbnails() {
     if (!m_list->isVisible()) return;
     int n = m_list->count();
     if (n == 0) return;
+    // DE 25/12 22h32: TR_TILEVIEW=1 ⇒ khong dung ThumbnailRenderPool; bao cho MainWindow biet cot dang thay.
+    static const bool tileMode = qEnvironmentVariable("TR_TILEVIEW") != QStringLiteral("0");
+    if (tileMode) {
+        const QRect vp0 = m_list->viewport()->rect();
+        QVector<int> wish;
+        for (int r = 0; r < n; ++r) {
+            if (!m_list->visualItemRect(m_list->item(r)).intersects(vp0)) continue;
+            wish.push_back(r);
+        }
+        // DE 30/12 03h40 (luat 1): chi xin cac thu nho dang thay trong cot; khong ke can ±3 (trang xa khong xep).
+        emit tileWishChanged(wish, qRound(kThumbBaseW * m_thumbScale));
+        return;
+    }
 
     const QRect vp = m_list->viewport()->rect();
     int first = -1, last = -1;
@@ -975,10 +999,15 @@ void ThumbnailPanel::setDocument(PdfDocument* doc, PdfRenderer* renderer,
     // Epoch must always track the current pool, even when we don't rebuild the list.
     // If we skip the epoch update on early-return, thumbnails rendered after a
     // pool-reopen (epoch++) will all be gated out by the stale m_acceptEpoch.
+    // DE 27/12 (muc 2): con tro doc/renderer/pool co the TRUNG DIA CHI sau khi tab cu
+    // dong va tab moi cap phat lai ⇒ so sanh ca epoch (duy nhat theo moi lan mo pool),
+    // neu khong danh sach thumbnail cua tep cu se duoc giu cho tep moi.
+    const quint64 prevEpoch = m_acceptEpoch;
     m_acceptEpoch = pool ? pool->epoch() : 0;
 
     if (!forceRebuild && doc == m_doc && renderer == m_renderer
-        && pool == m_thumbPool && m_list->count() > 0) {
+        && pool == m_thumbPool && (!pool || prevEpoch == m_acceptEpoch)
+        && m_list->count() > 0) {
         // O8: tài liệu có thể đã đổi nội dung (mở lại từ bản gốc, không structureChanged).
         // Không được khôi phục ảnh nhỏ cũ cho trang ngoài vùng xem ⇒ xoá cache như trước O8.
         m_iconCache.clear();
@@ -1535,13 +1564,23 @@ void ThumbnailPanel::onPageReady(int pageIndex, const QImage& image, quint64 epo
         ~_SlotMs() { if (t.elapsed() > 50) qDebug().noquote() << "[slotms]" << name << "ms=" << t.elapsed() << "page=" << pg; }
     };
     _SlotMs _sm("thumbOnPageReady", pageIndex);
-    if (m_acceptEpoch != 0 && epoch != m_acceptEpoch) {
+    // DE 27/12 (muc 2): m_acceptEpoch==0 (tab chua co pool) KHONG con nghia la "nhan moi epoch".
+    // Pool epoch luon >= 1 nen 0 se loai moi khung cua pool tab cu (thumbnail trang 1 cua file khac).
+    if (epoch != m_acceptEpoch) {
         qDebug() << "[perf] thumb DROP stale page=" << pageIndex
                  << "epoch=" << epoch << "accept=" << m_acceptEpoch;
         ++m_dbgDropped;
         return;
     }
+    // Lỗi 10 (DE 27/12): khung đã xếp hàng trước khi đổi tab có thể tới sau khi relay của pool cũ
+    // đã ngắt. Chỉ nhận khung từ đúng pool hiện tại (sender()==nullptr là gọi trực tiếp, vd harness).
+    if (auto* src = qobject_cast<ThumbnailRenderPool*>(sender()); src && src != m_thumbPool) {
+        qDebug() << "[perf] thumb DROP foreign pool page=" << pageIndex << "epoch=" << epoch;
+        ++m_dbgDropped;
+        return;
+    }
     qDebug() << "[perf] thumb recv page=" << pageIndex
+             << "docId=" << (void*)m_doc << "epoch=" << epoch << "accept=" << m_acceptEpoch
              << "imgW=" << image.width()
              << "listCount=" << (m_list ? m_list->count() : -1)
              << "hasDoc=" << (m_doc != nullptr)
@@ -1575,12 +1614,16 @@ void ThumbnailPanel::onPageReady(int pageIndex, const QImage& image, quint64 epo
         // Dem MOT lan cho moi trang — prefetch duoc goi tu nhieu cho (openFile +
         // setDocument batch + requestVisibleThumbnails) nen cung mot trang co the
         // den nhieu luot; dem moi luot lam m_dbgAccepted vuot so trang, vo nghia.
-        if (item->icon().isNull()) ++m_dbgAccepted;
-        m_draftThumbs.remove(pageIndex);
-        item->setIcon(QIcon(QPixmap::fromImage(image)));
-        if (!draft) cacheIcon(pageIndex, item->icon());
-        fitThumbItem(item, image.size(), m_thumbScale, m_thumbImgH);
-        if (m_doc && m_doc->pageCount() <= 3 && !m_docCardPending) { m_docCardPending = true; QTimer::singleShot(80, this, [this] { m_docCardPending = false; updateDocCard(); }); }
+        // B (DE 26/12): ban nhap KHONG BAO GIO de anh da xong. Chi anh that (hoac nhap thay nhap) moi ghi.
+        const bool hasFinal = !item->icon().isNull() && !m_draftThumbs.contains(pageIndex);
+        if (!(draft && hasFinal)) {
+            if (item->icon().isNull()) ++m_dbgAccepted;
+            if (draft) m_draftThumbs.insert(pageIndex); else m_draftThumbs.remove(pageIndex);
+            item->setIcon(QIcon(QPixmap::fromImage(image)));
+            if (!draft) cacheIcon(pageIndex, item->icon());
+            fitThumbItem(item, image.size(), m_thumbScale, m_thumbImgH);
+            if (m_doc && m_doc->pageCount() <= 3 && !m_docCardPending) { m_docCardPending = true; QTimer::singleShot(80, this, [this] { m_docCardPending = false; updateDocCard(); }); }
+        }
     }
     // Day ban tho sang che do xem lien tuc: co san anh mo de ve ngay khi pan/zoom.
     // ⛔ 0928 LƯỢT 15 — KHÔNG đưa BẢN NHÁP vào đây. `setPageLowRes` cắm cờ
@@ -2607,6 +2650,15 @@ int ThumbnailPanel::debugIconCount() const {
     for (int i = 0; i < m_list->count(); ++i)
         if (m_list->item(i) && !m_list->item(i)->icon().isNull()) ++n;
     return n;
+}
+
+QList<int> ThumbnailPanel::debugVisibleRows() const {
+    QList<int> rows;
+    if (!m_list || !m_list->isVisible()) return rows;
+    const QRect vp = m_list->viewport()->rect();
+    for (int r = 0; r < m_list->count(); ++r)
+        if (m_list->visualItemRect(m_list->item(r)).intersects(vp)) rows.append(r);
+    return rows;
 }
 
 // 🔍 0927 LƯỢT 4 (VIỆC C) — probe đọc trạng thái ô sửa chú thích.

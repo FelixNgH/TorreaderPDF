@@ -27,6 +27,7 @@
 #include <QFontMetricsF>
 #include <QVector>
 #include <vector>
+#include <memory>
 #include <cstring>
 #include <algorithm>
 #include <cmath>
@@ -1061,6 +1062,12 @@ void AnnotationManager::setDocument(FPDF_DOCUMENT doc, const QString& filePath) 
     }
     m_doc  = doc;
     m_path = filePath;
+    {   // DE 25/12 (B2): tai lieu moi ⇒ chi muc /Annots phai doc lai.
+        QMutexLocker lk(&m_annotsIndexMx);
+        m_pagesWithAnnots.clear();
+        m_annotsIndexReady = false;
+        m_annotsIndexFailed = false;
+    }
     m_unicodeFont = nullptr;
     m_unicodeFontData.clear();
 }
@@ -1181,12 +1188,12 @@ QList<AnnotInfo> AnnotationManager::loadPage(int pageIndex, bool* outOk) {
         // sang prefetch nen — dung luc do tai lieu bi dong ⇒ use-after-free.
         // Chi khi ben goi CO outOk (duong GUI "khong duoc chan") moi duoc phep bo qua.
         if (outOk) {
-            PageCache::prefetch(m_doc, pageIndex);
+            PageCache::prefetch(m_doc, pageIndex, "AnnotMgr::loadPageSkip");
             *outOk = false;
             qDebug().noquote() << "[annot] loadPage SKIP — page chua vao cache, day sang prefetch page=" << pageIndex;
             return result;
         }
-        PageCache::prefetch(m_doc, pageIndex);
+        PageCache::prefetch(m_doc, pageIndex, "AnnotMgr::loadPageWait");
         for (int w = 0; w < 250 && !PageCache::tryAcquire(m_doc, pageIndex); ++w) {
             if (m_stopScan.load()) return result;
             QThread::msleep(20);
@@ -1285,6 +1292,194 @@ QList<AnnotInfo> AnnotationManager::loadAll(int pageCount) {
     return all;
 }
 
+// DE 27/12 (muc 1, buoc 3): doc annot TRUC TIEP tu tu dien trang bang QPDF, KHONG
+// FPDF_LoadPage (FPDF_LoadPage trang nang giu s_pdfiumMutex 5-8 s). Chi dung cho trang
+// CHUA SUA (revision 0). Gap gi la khong chac chan (chuoi khong phai UTF-8/UTF-16 hop le,
+// hop trang bat thuong, goc quay khong phai boi cua 90) ⇒ tra false, ben goi dung PDFium.
+static QPDFObjectHandle qpdfInherited(QPDFObjectHandle page, const char* key) {
+    QPDFObjectHandle n = page;
+    for (int depth = 0; depth < 32 && n.isDictionary(); ++depth) {
+        if (n.hasKey(key)) return n.getKey(key);
+        n = n.getKey("/Parent");
+    }
+    return QPDFObjectHandle::newNull();
+}
+
+static bool qpdfText(const QPDFObjectHandle& o, QString& out) {
+    out.clear();
+    if (!o.isString()) return true;
+    const std::string b = o.getStringValue();
+    if (b.empty()) return true;
+    if (b.size() >= 3 && static_cast<unsigned char>(b[0]) == 0xEF
+        && static_cast<unsigned char>(b[1]) == 0xBB && static_cast<unsigned char>(b[2]) == 0xBF)
+        return false;   // BOM UTF-8: PDFium cat BOM, de cho PDFium xu ly
+    if (b.size() >= 2 && static_cast<unsigned char>(b[0]) == 0xFE
+        && static_cast<unsigned char>(b[1]) == 0xFF) {
+        std::vector<char16_t> u;
+        for (size_t i = 2; i + 1 < b.size(); i += 2)
+            u.push_back(char16_t((static_cast<unsigned char>(b[i]) << 8)
+                                 | static_cast<unsigned char>(b[i + 1])));
+        out = QString::fromUtf16(u.data(), static_cast<qsizetype>(u.size()));
+        return true;
+    }
+    const QString s = QString::fromUtf8(b.data(), static_cast<qsizetype>(b.size()));
+    if (s.toUtf8().toStdString() != b) return false;   // khong phai UTF-8 hop le (PDFDocEncoding...)
+    out = s;
+    return true;
+}
+
+static bool qpdfSubtypeName(const std::string& sub, QString& out) {
+    // Chuoi if thay vi QHash<std::string>: ban QHash cu tra "Annotation" cho moi subtype.
+    struct Pair { const char* sub; const char* type; };
+    static const Pair kMap[] = {
+        {"Text", "Note"}, {"FreeText", "FreeText"}, {"Highlight", "Highlight"},
+        {"Underline", "Underline"}, {"StrikeOut", "Strikethrough"}, {"Square", "Rectangle"},
+        {"Circle", "Ellipse"}, {"Line", "Line"}, {"Ink", "Freehand"}, {"Stamp", "Stamp"},
+        {"Widget", "Widget"}};
+    out = QStringLiteral("Annotation");
+    for (const Pair& p : kMap) {
+        if (sub == p.sub) { out = QString::fromLatin1(p.type); break; }
+    }
+    return true;
+}
+
+static bool qpdfReadPageAnnots(QPDFObjectHandle page, int pageIndex, QList<AnnotInfo>& result) {
+    result.clear();
+    // Hop trang: CropBox (ke thua) neu hop le, khong thi MediaBox — nhu pdfBoxOrigin.
+    QPDFObjectHandle box = qpdfInherited(page, "/CropBox");
+    if (!box.isArray() || box.getArrayNItems() < 4) box = qpdfInherited(page, "/MediaBox");
+    if (!box.isArray() || box.getArrayNItems() < 4) return false;
+    double x0 = box.getArrayItem(0).getNumericValue(), y0 = box.getArrayItem(1).getNumericValue();
+    double x1 = box.getArrayItem(2).getNumericValue(), y1 = box.getArrayItem(3).getNumericValue();
+    const double l = qMin(x0, x1), r = qMax(x0, x1), b = qMin(y0, y1), t = qMax(y0, y1);
+    if (!(r > l && t > b)) return false;
+    QPDFObjectHandle rotO = qpdfInherited(page, "/Rotate");
+    const long long rotDeg = rotO.isInteger() ? rotO.getIntValue() : 0;
+    if (rotDeg % 90 != 0) return false;
+    const int rot = static_cast<int>(((rotDeg % 360) + 360) % 360 / 90);
+    const double pw = r - l, ph = t - b;
+    const double Wd = (rot % 2) ? ph : pw;
+    const double Hd = (rot % 2) ? pw : ph;
+
+    QPDFObjectHandle annots = page.getKey("/Annots");
+    if (!annots.isArray()) return true;
+    const int n = annots.getArrayNItems();
+    for (int i = 0; i < n; ++i) {
+        QPDFObjectHandle a = annots.getArrayItem(i);
+        if (!a.isDictionary()) continue;
+        const std::string subRaw = a.hasKey("/Subtype") && a.getKey("/Subtype").isName()
+                                    ? a.getKey("/Subtype").getName() : std::string();
+        // QPDF getName() co the kem dau "/" ⇒ bo de so khop ten PDFium.
+        const std::string sub = (!subRaw.empty() && subRaw[0] == '/') ? subRaw.substr(1) : subRaw;
+        // Popup: bo qua (khong phai chu thich). Subtype khac map qua qpdfSubtypeName
+        // (mac dinh "Annotation"). Kiem chung voi PDFium: trAnnotCompareQpdf.
+        if (sub == "Popup") continue;
+        // Co /C ⇒ mau chua khop PDFium (annot Acrobat: PDFium tra den, QPDF doc dung /C).
+        // Tranh sai mau hien thi: de PDFium quyet dinh ca trang.
+        if (a.hasKey("/C")) return false;
+
+        AnnotInfo info;
+        info.pageIndex = pageIndex;
+        info.indexInPage = i;
+        qpdfSubtypeName(sub, info.type);
+        QString trtool, text, author, da, uid;
+        if (!qpdfText(a.hasKey("/TRTOOL") ? a.getKey("/TRTOOL") : QPDFObjectHandle::newNull(), trtool)) return false;
+        if (!trtool.isEmpty()) info.type = trtool;
+        if (!qpdfText(a.hasKey("/Contents") ? a.getKey("/Contents") : QPDFObjectHandle::newNull(), text)) return false;
+        info.text = trUnescapeContents(text);
+        if (!qpdfText(a.hasKey("/T") ? a.getKey("/T") : QPDFObjectHandle::newNull(), author)) return false;
+        info.author = author;
+
+        if (a.hasKey("/Rect")) {
+            QPDFObjectHandle rc = a.getKey("/Rect");
+            if (rc.isArray() && rc.getArrayNItems() >= 4) {
+                const double rx0 = rc.getArrayItem(0).getNumericValue(), ry0 = rc.getArrayItem(1).getNumericValue();
+                const double rx1 = rc.getArrayItem(2).getNumericValue(), ry1 = rc.getArrayItem(3).getNumericValue();
+                const double rl = qMin(rx0, rx1), rr = qMax(rx0, rx1);
+                const double rb = qMin(ry0, ry1), rt = qMax(ry0, ry1);
+                const QPointF d1 = pdfToDisp(rl, rb, Wd, Hd, rot, l, b);
+                const QPointF d2 = pdfToDisp(rr, rt, Wd, Hd, rot, l, b);
+                info.rect = QRectF(d1, d2).normalized();
+            }
+        }
+
+        // Mau /C: 1 = gray, 3 = RGB, 4 = CMYK; khong co ⇒ den (nhu FPDFAnnot_GetColor khi loi).
+        unsigned int cr = 0, cg = 0, cb = 0, ca = 255;
+        if (a.hasKey("/C")) {
+            QPDFObjectHandle c = a.getKey("/C");
+            if (c.isArray()) {
+                const int nc = c.getArrayNItems();
+                auto comp = [&](int k) { return static_cast<unsigned int>(qBound(0.0, c.getArrayItem(k).getNumericValue(), 1.0) * 255.0 + 0.5); };
+                if (nc == 1) { cr = cg = cb = comp(0); }
+                else if (nc == 3) { cr = comp(0); cg = comp(1); cb = comp(2); }
+                else if (nc != 0) return false;   // CMYK / loai khac: de PDFium (chuyen doi mau khac)
+            }
+        }
+        info.color = QColor(cr, cg, cb, ca);
+        if (sub == "FreeText") {
+            if (!qpdfText(a.hasKey("/DA") ? a.getKey("/DA") : QPDFObjectHandle::newNull(), da)) return false;
+            QColor daColor; float daSize;
+            if (parseDA(da, daColor, daSize)) info.color = daColor;
+        } else if (sub == "Text") {
+            info.color = QColor(255, 220, 0);  // bb-ok: mau du lieu/overlay/test
+        }
+        info.isDraft = a.hasKey("/TRSD");
+        if (!qpdfText(a.hasKey("/TRUID") ? a.getKey("/TRUID") : QPDFObjectHandle::newNull(), uid)) return false;
+        info.uid = uid;
+        info.isOwn = a.hasKey("/TRUID") || a.hasKey("/TRID");
+        result.append(info);
+    }
+    return true;
+}
+
+// DE 27/12 (muc 1, kiem chung): so sanh duong QPDF voi PDFium tren tung trang.
+// Tra so trang lech; pagesChecked = so trang QPDF doc duoc, fallbacks = so trang QPDF tu choi.
+int trAnnotCompareQpdf(AnnotationManager& mgr, const QString& path,
+                       int& pagesChecked, int& fallbacks, QStringList& diffs) {
+    pagesChecked = 0;
+    fallbacks = 0;
+    int mism = 0;
+    QPDF pdf;
+    pdf.processFile(path.toUtf8().constData());
+    const auto pages = QPDFPageDocumentHelper(pdf).getAllPages();
+    for (int i = 0; i < static_cast<int>(pages.size()); ++i) {
+        QList<AnnotInfo> q;
+        if (!qpdfReadPageAnnots(pages[i].getObjectHandle(), i, q)) {
+            ++fallbacks;
+            continue;
+        }
+        QList<AnnotInfo> p = mgr.loadPage(i);
+        ++pagesChecked;
+        if (p.size() != q.size()) {
+            ++mism;
+            diffs << QStringLiteral("p%1 count pdfium=%2 qpdf=%3").arg(i + 1).arg(p.size()).arg(q.size());
+            continue;
+        }
+        for (int k = 0; k < p.size(); ++k) {
+            const AnnotInfo& a = p[k];
+            const AnnotInfo& b = q[k];
+            const bool sameRect = std::abs(a.rect.left() - b.rect.left()) < 0.01
+                && std::abs(a.rect.top() - b.rect.top()) < 0.01
+                && std::abs(a.rect.right() - b.rect.right()) < 0.01
+                && std::abs(a.rect.bottom() - b.rect.bottom()) < 0.01;
+            const bool sameColor = a.color.rgba() == b.color.rgba();
+            if (a.indexInPage == b.indexInPage && a.type == b.type && a.text == b.text && a.author == b.author && a.uid == b.uid
+                && a.isOwn == b.isOwn && a.isDraft == b.isDraft && sameRect && sameColor)
+                continue;
+            ++mism;
+            diffs << (QStringLiteral("p") + QString::number(i + 1) + "#" + QString::number(k)
+                      + " type " + a.type + "/" + b.type
+                      + " text[" + a.text + "|" + b.text + "]"
+                      + " rect=" + (sameRect ? "ok" : "DIFF")
+                      + " color=" + (sameColor ? "ok" : "DIFF")
+                      + " (" + a.color.name(QColor::HexArgb) + " vs " + b.color.name(QColor::HexArgb) + ")"
+                      + " own=" + QString::number(a.isOwn) + "/" + QString::number(b.isOwn)
+                      + " draft=" + QString::number(a.isDraft) + "/" + QString::number(b.isDraft));
+        }
+    }
+    return mism;
+}
+
 void AnnotationManager::loadAllStreaming(int pageCount, int startPage) {
     if (!m_doc) return;
     startPage = qBound(0, startPage, pageCount - 1);
@@ -1304,10 +1499,76 @@ void AnnotationManager::loadAllStreaming(int pageCount, int startPage) {
         if (startPage - d >= 0) order.append(startPage - d);
     }
 
-    for (int i : order) {
+    // DE 27/12 (muc 1): trang chua co trong PageCache se nap trong s_pdfiumMutex (5-8 s/trang).
+    // Khi nguoi dung dang thao tac, KHONG cho khoa o trang do: day no xuong cuoi hang doi
+    // (toi da 3 lan), trang co san trong cache duoc quet truoc.
+    QHash<int, int> deferCount;
+    // DE 27/12 (muc 1, buoc 3): mot QPDF cho ca lan quet (mo tep 1 lan, khong mo moi trang).
+    bool qpdfTried = false;
+    std::unique_ptr<QPDF> qpdfDoc;
+    std::vector<QPDFPageObjectHelper> qpdfPages;
+    static const bool scanSkipOnUp = !qEnvironmentVariableIsSet("TR_NO_ANNOT_SKIP");
+    if (m_path.isEmpty()) qpdfTried = true;
+    // DE 27/12 (muc 1): mo QPDF DUY NHAT cho ca lan quet; cung dung no dung chi so /Annots
+    // (pageMayHaveAnnots) de khong parse tep hai lan.
+    if (!qpdfTried && scanSkipOnUp) {
+        qpdfTried = true;
+        QElapsedTimer openTimer;
+        openTimer.start();
+        try {
+            qpdfDoc = std::make_unique<QPDF>();
+            qpdfDoc->processFile(m_path.toUtf8().constData());
+            qpdfPages = QPDFPageDocumentHelper(*qpdfDoc).getAllPages();
+        } catch (...) {
+            qpdfDoc.reset();
+            qpdfPages.clear();
+        }
+        if (qpdfDoc) {
+            QMutexLocker lk(&m_annotsIndexMx);
+            if (!m_annotsIndexReady && !m_annotsIndexFailed) {
+                for (int p = 0; p < static_cast<int>(qpdfPages.size()); ++p) {
+                    QPDFObjectHandle annots = qpdfPages[p].getObjectHandle().getKey("/Annots");
+                    if (annots.isArray() && annots.getArrayNItems() > 0) m_pagesWithAnnots.insert(p);
+                }
+                m_annotsIndexReady = true;
+            }
+        }
+        qDebug().noquote() << "[comments] qpdf open ms=" << openTimer.elapsed()
+                           << "pages=" << qpdfPages.size();
+    }
+    QVector<bool> doneScan(pageCount, false);   // DE 27/12 muc 7: chong quet trung khi chen uu tien
+    int priPage = -1;
+    for (int k = 0; k < order.size(); ++k) {
+        // DE 27/12 muc 7: trang nguoi dung dang cho (bam comment) ⇒ quet ke tiep, khong cho userBusy.
+        const int pri = m_priorityPage.exchange(-1);
+        if (pri >= 0 && pri < pageCount && !doneScan[pri]) {
+            priPage = pri;
+            order.insert(k, pri);
+            qDebug().noquote() << "[comments] uu tien page=" << pri;
+        }
+        const int i = order[k];
+        if (doneScan[i]) continue;
         if (m_stopScan.load()) {
             qDebug().noquote() << "[comments] scan CANCEL";
             return;
+        }
+        // DE 27/12 (muc 1, buoc 2): trang KHONG co /Annots trong tep va chua sua trong
+        // phien ⇒ khong co chu thich, bo qua HOAN TOAN (khong loadPage, khong giu
+        // s_pdfiumMutex). Chi doc /Annots bang QPDF (pageMayHaveAnnots), khong PDFium.
+        static const bool scanSkipOn = !qEnvironmentVariableIsSet("TR_NO_ANNOT_SKIP");
+        if (scanSkipOn && pageRevision(i) == 0 && !pageMayHaveAnnots(i)) {
+            ++pagesScanned;
+            continue;
+        }
+        if (m_userBusy.load() && i != priPage && m_doc && deferCount.value(i) < 3
+            && !PageCache::tryAcquire(m_doc, i)) {
+            deferCount[i] = deferCount.value(i) + 1;
+            order.append(i);
+            qDebug().noquote() << "[comments] defer page=" << i << "(chua cache, userBusy)";
+            // DE 27/12 (muc 1): hoan KHONG chu y gi thi trang duoc lay lai ngay va nap
+            // trong khi nguoi dung dang thao tac. Nhuong 50 ms de thao tac chay truoc.
+            QThread::msleep(50);
+            continue;
         }
         // 🔴 LƯỢT 33b (J — tab nặng chặn tab mới): annot scan của tab NỀN dừng ở
         // ranh giới trang. loadPage một trang nặng giữ s_pdfiumMutex ~1,7 s
@@ -1344,9 +1605,35 @@ void AnnotationManager::loadAllStreaming(int pageCount, int startPage) {
                               <= g_pdfiumUrgentPageDeadline().load(std::memory_order_acquire))))
                 QThread::msleep(20);
         }
+        doneScan[i] = true;
         QElapsedTimer pageTimer;
         pageTimer.start();
-        QList<AnnotInfo> pageAnnots = loadPage(i);
+        // DE 27/12 (muc 1, buoc 3): trang chua sua ⇒ doc annot bang QPDF (khong FPDF_LoadPage,
+        // khong giu s_pdfiumMutex). Khong doc duoc chac chan ⇒ roi ve PDFium.
+        QList<AnnotInfo> pageAnnots;
+        bool fromQpdf = false;
+        if (scanSkipOn && pageRevision(i) == 0) {
+            if (qpdfDoc && i < static_cast<int>(qpdfPages.size())) {
+                try {
+                    fromQpdf = qpdfReadPageAnnots(qpdfPages[i].getObjectHandle(), i, pageAnnots);
+                } catch (...) {
+                    fromQpdf = false;
+                }
+            }
+        }
+        // DE 27/12 (muc 8): trang can PDFium (co /C hoac QPDF khong doc duoc) giu
+        // s_pdfiumMutex ca giay den vai giay. Khi nguoi dung dang thao tac, KHONG
+        // bat dau nap trang nay: cho nguoi dung xong (tran 10 s chong doi), roi moi nap.
+        if (!fromQpdf && i != priPage && m_userBusy.load()) {
+            int waitedMs = 0;
+            while (m_userBusy.load() && !m_stopScan.load() && waitedMs < 10000) {
+                QThread::msleep(50);
+                waitedMs += 50;
+            }
+            qDebug().noquote() << "[comments] wait-user page=" << i << "ms=" << waitedMs;
+            pageTimer.restart();
+        }
+        if (!fromQpdf) pageAnnots = loadPage(i);
         qint64 pageMs = pageTimer.elapsed();
 
         if (pageMs > 150)
@@ -1546,6 +1833,30 @@ bool AnnotationManager::buildVisual(FPDF_PAGE page, FPDF_ANNOTATION annot, int p
     return true;
 }
 
+// DE 25/12 (B2): trang co the co chu thich trong tep? Chi muc QPDF (khong giu khoa PDFium), dung 1 lan/tai lieu.
+// Chi chay o luong nen (GUI khong bao gio parse ca tep). Loi doc tep ⇒ tra true (bao thu, quet nhu cu).
+bool AnnotationManager::pageMayHaveAnnots(int page) {
+    QMutexLocker lk(&m_annotsIndexMx);
+    if (m_annotsIndexFailed) return true;
+    if (!m_annotsIndexReady) {
+        if (m_path.isEmpty()) return true;
+        try {
+            QPDF pdf;
+            pdf.processFile(m_path.toUtf8().constData());
+            const auto pages = QPDFPageDocumentHelper(pdf).getAllPages();
+            for (int i = 0; i < static_cast<int>(pages.size()); ++i) {
+                QPDFObjectHandle annots = pages[i].getObjectHandle().getKey("/Annots");
+                if (annots.isArray() && annots.getArrayNItems() > 0) m_pagesWithAnnots.insert(i);
+            }
+            m_annotsIndexReady = true;
+        } catch (...) {
+            m_annotsIndexFailed = true;
+            return true;
+        }
+    }
+    return m_pagesWithAnnots.contains(page);
+}
+
 QList<AnnotVisual> AnnotationManager::loadPageVisuals(int page, bool* outOverlayCapable,
                                                       bool* hasForeign, bool* aborted,
                                                       bool* unloadable, bool heavyPage) {
@@ -1645,9 +1956,19 @@ QList<AnnotVisual> AnnotationManager::loadPageVisuals(int page, bool* outOverlay
             return result;
         }
     }
+    // DE 25/12 (B2): trang KHONG co /Annots trong tep va chua sua trong phien ⇒ khong mo trang (khong FPDF_LoadPage).
+    static const bool annotSkipOn = !qEnvironmentVariableIsSet("TR_NO_ANNOT_SKIP");
+    if (annotSkipOn && QThread::currentThread() != QCoreApplication::instance()->thread()
+        && pageRevision(page) == 0 && !pageMayHaveAnnots(page)) {
+        qDebug().noquote() << "[annot] loadPageVisuals SKIP page=" << page << "khong co /Annots (B2)";
+        if (outOverlayCapable) *outOverlayCapable = true;
+        if (hasForeign) *hasForeign = false;
+        if (aborted) *aborted = false;
+        return result;
+    }
     // 🔴 L6: Tranh om khoa 15 s tai :1624 khi trang quai vat chua nap vao cache
     if (!PageCache::tryAcquire(m_doc, page)) {
-        PageCache::prefetch(m_doc, page);
+        PageCache::prefetch(m_doc, page, "AnnotMgr:1650");
         qDebug().noquote() << "[annot] loadPageVisuals SKIP — page chua vao cache, day prefetch page=" << page;
         if (outOverlayCapable) *outOverlayCapable = false;
         if (hasForeign) *hasForeign = false;
@@ -1754,6 +2075,7 @@ QList<AnnotVisual> AnnotationManager::loadPageVisuals(int page, bool* outOverlay
 bool AnnotationManager::createPopupNote(int pageIndex, QPointF pointDisp,
                                           const QString& text, const QString& author, AnnotInfo* created) {
     if (!m_doc) return false;
+    PageCache::pin(m_doc, pageIndex);   // DE 28/12 muc 2: ghim trang dang markup
     QElapsedTimer _w; _w.start();
     TimedPdfiumLock lock(__FILE__, __LINE__);
     if (_w.elapsed() > 300)
@@ -1789,6 +2111,8 @@ bool AnnotationManager::createInlineNote(int pageIndex, QRectF rectPdf,
                                           float fontSize) {
     if (!m_doc) return false;
     QElapsedTimer _totalT; _totalT.start();
+    // DE 28/12 muc 2: ghim trang dang markup de LRU khong dua no ra khoi cache giua cac lan sua.
+    PageCache::pin(m_doc, pageIndex);
     QElapsedTimer _w; _w.start();
     TimedPdfiumLock lock(__FILE__, __LINE__);
     if (_w.elapsed() > 300)
@@ -1831,7 +2155,7 @@ AnnotationManager::TryCreateResult AnnotationManager::tryCreatePopupNote(
     FPDF_PAGE page = PageCache::tryAcquire(m_doc, pageIndex, true);
     if (!page) {
         lock.unlock();
-        PageCache::prefetch(m_doc, pageIndex);
+        PageCache::prefetch(m_doc, pageIndex, "AnnotMgr:1834");
         return TryCreateResult::Busy;
     }
     PageCache::PageBorrow borrow(m_doc, pageIndex, page);
@@ -1854,18 +2178,26 @@ AnnotationManager::TryCreateResult AnnotationManager::tryCreateInlineNote(
     int pageIndex, QRectF rectPdf, const QString& text, const QString& author,
     bool withBackground, QColor textColor, float fontSize) {
     if (!m_doc) return TryCreateResult::Failed;
+    // DE 28/12 (do pha): [annotT] = thoi gian tung pha ghi PDFium trong khoa, de tim nguoi giu khi ghi cham.
+    QElapsedTimer _tLock; _tLock.start();
     TryPdfiumLock lock(__FILE__, __LINE__, pageIndex);
     if (!lock.held()) return TryCreateResult::Busy;
+    const qint64 msLock = _tLock.elapsed();
+    QElapsedTimer _tAcq; _tAcq.start();
     FPDF_PAGE page = PageCache::tryAcquire(m_doc, pageIndex, true);
+    const qint64 msAcq = _tAcq.elapsed();
     if (!page) {
         lock.unlock();
-        PageCache::prefetch(m_doc, pageIndex);
+        PageCache::prefetch(m_doc, pageIndex, "AnnotMgr:1862");
         return TryCreateResult::Busy;
     }
     PageCache::PageBorrow borrow(m_doc, pageIndex, page);
     AnnotInfo info;
+    QElapsedTimer _tCreate; _tCreate.start();
     const bool ok = createInlineNote_locked(page, pageIndex, rectPdf, text, author,
                                              withBackground, textColor, fontSize, &info);
+    const qint64 msCreate = _tCreate.elapsed();
+    QElapsedTimer _tGen; _tGen.start();
     if (ok) {
         setOwnNoteObjectsActive(page, true);
         FPDFPage_GenerateContent(page);
@@ -1873,6 +2205,10 @@ AnnotationManager::TryCreateResult AnnotationManager::tryCreateInlineNote(
         PageCache::bumpAnnotGeneration(m_doc, pageIndex);
         recordCreatedVisual_locked(page, pageIndex);
     }
+    const qint64 msGen = _tGen.elapsed();
+    qInfo().noquote() << "[annotT] inlineNote page=" << pageIndex << "ok=" << ok
+                      << "lockWait=" << msLock << "acquire=" << msAcq
+                      << "create=" << msCreate << "gen=" << msGen;
     lock.unlock();
     if (!ok) return TryCreateResult::Failed;
     bumpPageRevision(pageIndex);

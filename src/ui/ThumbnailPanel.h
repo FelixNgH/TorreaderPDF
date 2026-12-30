@@ -57,6 +57,8 @@ public:
     void setCurrentPage(int pageIndex);
     // T11 (GOP 18/12): trang vua sua noi dung ⇒ bo anh thumbnail cu va xep lai ve.
     void invalidatePage(int pageIndex);
+    // DE 25/12 22h32 (TR_TILEVIEW=1): anh thu nho do TileView ve gan vao o; cung luu cache icon.
+    void setTileThumb(int pageIndex, const QImage& img);
     void setActiveToolButton(int id);
     int  activeTool() const { return m_activeTool; }
     // Goi dung luong dien tu khi bam nut cong cu trong luoi (probe + dieu khien
@@ -170,7 +172,10 @@ public:
     int debugCacheRestoredCount() const { return m_dbgCacheRestored; }
     // O8 self-test: số ô sidebar (trang) và số ô đã có ảnh nhỏ.
     int debugItemCount() const { return m_list ? m_list->count() : 0; }
+    bool debugListVisible() const { return m_list && m_list->isVisible(); }
     int debugIconCount() const;
+    // Probe (--thumb-probe): so hang co hinh hoc giao viewport cua danh sach (dung dung nhu requestVisibleThumbnails).
+    QList<int> debugVisibleRows() const;
 
     // Panel OCR cua sidebar (tab id 5, SPEC_OCR_TAB_AND_SELECT phan 1).
     OcrPanel* ocrPanel() const { return m_ocrPanel; }
@@ -195,6 +200,8 @@ public slots:
     void acceptPartialPreview(int pageIndex, const QImage& partial);
 
 signals:
+    // DE 25/12 22h32: danh sach trang cot dang thay (+ ke can) de TileView uu tien ve; chi phat khi TR_TILEVIEW=1.
+    void tileWishChanged(const QVector<int>& pages, int widthPx);
     void     pageMenuRequested();   // B6: nut ⋯ cua panel Page Thumbnails — MainWindow mo menu thao tac trang
     void pageClicked(int pageIndex);
     void pageContextMenu(int pageIndex, QPoint globalPos);

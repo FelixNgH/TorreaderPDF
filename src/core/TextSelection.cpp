@@ -3,6 +3,7 @@
 #include "PageCache.h"
 #include "PdfiumLock.h"
 #include <QMutex>
+#include <QTimer>
 #include <QList>
 #include <QChar>
 #include <fpdf_edit.h>
@@ -19,6 +20,13 @@ namespace TextSelection {
 PageInfo pageFor(FPDF_DOCUMENT doc, int page) {
     PageInfo out;
     if (!doc || page < 0) return out;
+    // DE 22/12 (muc 2): luong GUI KHONG cho s_pdfiumMutex va KHONG nap trang o day: chi doc cache
+    // (tryAcquire). Thieu cache ⇒ giao nap nen (PageCache::prefetch) va tra rong; lan sau co cache.
+    if (QThread::currentThread() == QCoreApplication::instance()->thread()) {
+        PageInfo c = pageForCached(doc, page);
+        if (!c.tp) PageCache::prefetch(doc, page, "textsel");
+        return c;
+    }
     TimedPdfiumLock lk(__FILE__, __LINE__);
     FPDF_PAGE pg = PageCache::acquire(doc, page);
     if (!pg) return out;
@@ -49,12 +57,30 @@ PageInfo pageForCached(FPDF_DOCUMENT doc, int page) {
 
 void closePage(FPDF_DOCUMENT doc, int page) {
     if (!doc || page < 0) return;
-    TimedPdfiumLock lk(__FILE__, __LINE__);
+    // DE 21/12 (muc 2): luong UI KHONG cho khoa PDFium. Goi tu vong lap OCR (MainWindow) tren luong UI giu khoa
+    // 466 ms ([lockhold] TextSelection.cpp:60). Khong lay duoc ngay ⇒ hen lai 20 ms (vo hieu hoa trang van dung).
+    TryPdfiumLock lk(__FILE__, __LINE__, page);
+    if (!lk.held()) {
+        QTimer::singleShot(20, qApp, [doc, page]() { closePage(doc, page); });
+        return;
+    }
     PageCache::invalidate(doc, page);
 }
 
 void closeDocument(FPDF_DOCUMENT doc) {
     if (!doc) return;
+    // DE 29/12 muc 1 (lockhold TextSelection.cpp:74 ~145 ms): dong bot tung trang (1 trang/nhip),
+    // moi nhip giu khoa rieng va NHA khoa giua cac nhip. Trang con lai (borrow>0) do forgetDocument xu ly.
+    for (int i = 0; i < 64; ++i) {
+        int left = 0;
+        {
+            TryPdfiumLock lk(__FILE__, __LINE__);
+            if (!lk.held()) break;
+            // maxPages=1: moi nhip dong dung 1 trang roi nha khoa.
+            left = PageCache::trimDocument(doc, 1 << 30, 1);
+        }
+        if (left <= 0) break;
+    }
     // 🔴 VIỆC 1: GUI chi duoc tryLock(0). Khong lay duoc thi bo qua —
     // PdfDocument::close cung goi PageCache::forgetDocument.
     TryPdfiumLock lk(__FILE__, __LINE__);
@@ -78,7 +104,9 @@ QRectF pageRectToDispPt(const PageInfo& info, const QRectF& r) {
 
 int charIndexAt(FPDF_TEXTPAGE tp, double x, double y, double tolX, double tolY) {
     if (!tp) return -1;
-    TimedPdfiumLock lock(__FILE__, __LINE__);
+    // DE 22/12 (muc 2): goi duoc tu luong GUI (chuot) ⇒ TryPdfiumLock: khong lay duoc thi -1 (khong cho khoa).
+    TryPdfiumLock lock(__FILE__, __LINE__);
+    if (!lock.held()) return -1;
     return FPDFText_GetCharIndexAtPos(tp, x, y, tolX, tolY);
 }
 
@@ -91,7 +119,8 @@ int charIndexAtTry(FPDF_TEXTPAGE tp, double x, double y, double tolX, double tol
 
 int nearestCharAt(FPDF_TEXTPAGE tp, double x, double y, double tolY) {
     if (!tp) return -1;
-    TimedPdfiumLock lock(__FILE__, __LINE__);
+    TryPdfiumLock lock(__FILE__, __LINE__);   // DE 22/12 (muc 2): khong cho khoa tren luong GUI
+    if (!lock.held()) return -1;
     const int total = FPDFText_CountChars(tp);
     if (total <= 0) return -1;
     // Tim DONG (line rect) chua y (dung CountRects+GetRect — cung nguon su
@@ -124,6 +153,18 @@ int nearestCharAt(FPDF_TEXTPAGE tp, double x, double y, double tolY) {
 QVector<QRectF> rectsForRange(FPDF_TEXTPAGE tp, int start, int count) {
     QVector<QRectF> out;
     if (!tp || count <= 0) return out;
+    // DE 22/12 (muc 2): luong GUI khong cho s_pdfiumMutex; khong lay duoc thi tra rong (highlight ve o lan sau).
+    if (QThread::currentThread() == QCoreApplication::instance()->thread()) {
+        TryPdfiumLock lock(__FILE__, __LINE__);
+        if (!lock.held()) return out;
+        const int n = FPDFText_CountRects(tp, start, count);
+        for (int i = 0; i < n; ++i) {
+            double l = 0, t = 0, r = 0, b = 0;
+            if (!FPDFText_GetRect(tp, i, &l, &t, &r, &b)) continue;
+            out.append(QRectF(l, b, r - l, t - b));
+        }
+        return out;
+    }
     TimedPdfiumLock lock(__FILE__, __LINE__);
     const int n = FPDFText_CountRects(tp, start, count);
     for (int i = 0; i < n; ++i) {
@@ -155,7 +196,8 @@ void wordRange(FPDF_TEXTPAGE tp, int idx, int* start, int* count) {
     *start = 0;
     *count = 0;
     if (!tp || idx < 0) return;
-    TimedPdfiumLock lock(__FILE__, __LINE__);
+    TryPdfiumLock lock(__FILE__, __LINE__);   // DE 22/12 (muc 2): khong cho khoa tren luong GUI
+    if (!lock.held()) { *start = idx; *count = 1; return; }   // khong lay duoc: chon ky tu tai diem bam
     const int total = FPDFText_CountChars(tp);
     if (idx >= total) return;
     auto isSpace = [&](int i) -> bool {
@@ -176,7 +218,8 @@ void lineRange(FPDF_TEXTPAGE tp, int idx, int* start, int* count) {
     *start = 0;
     *count = 0;
     if (!tp || idx < 0) return;
-    TimedPdfiumLock lock(__FILE__, __LINE__);
+    TryPdfiumLock lock(__FILE__, __LINE__);   // DE 22/12 (muc 2): khong cho khoa tren luong GUI
+    if (!lock.held()) { *start = idx; *count = 1; return; }   // khong lay duoc: chon ky tu tai diem bam
     const int total = FPDFText_CountChars(tp);
     if (idx >= total) return;
     double l = 0, b = 0, r = 0, t = 0;

@@ -1,0 +1,55 @@
+TorReader PDF Edit / Pro — Thỏa thuận giấy phép người dùng cuối
+Phiên bản 1 — ngày 4 tháng 12 năm 2026
+Bản quyền (c) 2026 B&B Creations. Tác giả: Loc Nguyen Huy.
+
+1. Giấy phép ứng dụng
+TorReader PDF được cấp phép sử dụng. Giấy phép Pro hợp lệ cho phép bạn
+cài đặt và dùng tính năng Edit / Pro trả phí theo số người dùng, thiết bị
+và thời hạn ghi trong giấy phép hoặc chứng từ mua hàng. Giữ kín thông tin
+giấy phép. Bạn được giữ bản sao dự phòng. Bản Edit beta được cung cấp riêng
+để đánh giá trên máy; nhận bản beta không đồng nghĩa với mua giấy phép Pro.
+Thỏa thuận này không thay đổi phạm vi của giấy phép đã mua riêng.
+
+2. Tài liệu và quyền sửa
+Bạn giữ các quyền của mình đối với tài liệu. Bạn có trách nhiệm được phép
+sửa tài liệu và kiểm tra bản đã sửa trước khi sử dụng.
+Chỉ sửa tài liệu bạn sở hữu hoặc được phép thay đổi. Bản đã sửa không phải
+là tài liệu gốc.
+Edit only documents you own or are allowed to change. Edited copies are not the original document.
+Không dùng ứng dụng để làm sai lệch nguồn gốc tài liệu hoặc vượt qua hạn
+chế truy cập của tài liệu. Sửa PDF đã ký có thể làm chữ ký số mất hiệu lực.
+Giữ nguyên bản đã ký và lưu một bản sao đã sửa. Giấy phép ứng dụng không
+cấp quyền đối với tài liệu của người khác.
+
+3. Thành phần bên thứ ba và Qt
+Thành phần bên thứ ba có giấy phép riêng, xem THIRD-PARTY-LICENSES.txt.
+Không điều khoản nào của thỏa thuận này hạn chế quyền của bạn theo các
+giấy phép đó, bao gồm quyền sửa và dịch ngược thư viện Qt theo LGPL để
+gỡ lỗi những sửa đổi đó.
+Third-party components are licensed under their own terms (see THIRD-PARTY-LICENSES.txt); nothing in this EULA restricts your rights under those licenses, including modifying and reverse-engineering the LGPL Qt libraries for debugging such modifications.
+Qt được liên kết động. Bạn được thay DLL và plugin Qt rời bằng phiên bản
+tương thích, kể cả phiên bản bạn sửa hoặc tự dựng. Kiểm tra giấy phép
+ứng dụng không được ngăn việc thay thế này. Mã băm tải xuống xác định gói
+được cung cấp; chúng không hạn chế quyền của bạn đối với Qt. Gói ứng dụng
+kèm ghi công, giấy phép và địa chỉ mã nguồn Qt.
+
+4. Quyền sở hữu và phân phối ứng dụng
+Ứng dụng và tài nguyên do tác giả tạo thuộc các chủ sở hữu tương ứng.
+Giấy phép Pro không cấp quyền bán lại phần ứng dụng độc quyền hoặc chuyển
+khóa giấy phép của người khác. Điều này không hạn chế quyền phân phối,
+sửa đổi hay quyền khác theo giấy phép bên thứ ba hoặc pháp luật áp dụng.
+
+5. Không bảo hành; trách nhiệm kiểm tra kết quả
+Trong phạm vi pháp luật cho phép, ứng dụng, kể cả bản beta, được cung cấp
+theo hiện trạng, không bảo đảm khả năng thương mại, phù hợp một mục đích
+cụ thể hoặc không xâm phạm quyền. Việc sửa PDF có thể không giữ được mọi
+tính năng của mọi tài liệu. Hãy kiểm tra kết quả và giữ bản gốc.
+Trong phạm vi pháp luật cho phép, chủ sở hữu ứng dụng không chịu trách
+nhiệm về mất dữ liệu, lợi nhuận bị mất hay thiệt hại gián tiếp hoặc hệ quả
+do sử dụng ứng dụng. Miễn trừ này không loại bỏ quyền hoặc trách nhiệm
+mà pháp luật không cho phép các bên loại bỏ.
+
+6. Ngôn ngữ và quyền bắt buộc
+Bản tiếng Anh đi kèm nằm trong EULA.txt. Quyền bắt buộc của người tiêu
+dùng và giấy phép bên thứ ba vẫn áp dụng bất kể thỏa thuận này.
+Liên hệ: https://torreader.cloud .
