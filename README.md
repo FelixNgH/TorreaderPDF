@@ -51,17 +51,16 @@ backed by a memory + disk cache, and off-screen pages are evicted so RAM stays f
 
 ### ⬇ Download
 
-Packages are on the [Releases](https://github.com/FelixNgH/TorreaderPDF/releases) page. The latest published
-release is **2.5.0**; 2.6.0 packages are not published yet.
+Packages are on the [Releases](https://github.com/FelixNgH/TorreaderPDF/releases) page. The latest published release is **2.6.0**.
 
 | Platform | Install |
 |----------|---------|
-| **Windows** (x64) | [`TorReader_PDF_2.5.0_portable_win64.zip`](https://github.com/FelixNgH/TorreaderPDF/releases/latest) — unzip & run `TorReader.exe` |
+| **Windows** (x64) | [`TorReader_PDF_2.6.0_portable_win64.zip`](https://github.com/FelixNgH/TorreaderPDF/releases/latest) — unzip & run `TorReader.exe` |
 | **Windows** (Microsoft Store) | [Get it from the Microsoft Store](https://apps.microsoft.com/detail/9NC25BVNFBGQ) — automatic updates |
 | **Ubuntu / Debian** (APT) | `sudo mkdir -p /etc/apt/keyrings`<br>`sudo curl -fsSL https://torreader.cloud/apt/torreader-archive-keyring.gpg -o /etc/apt/keyrings/torreader.gpg`<br>`echo "deb [signed-by=/etc/apt/keyrings/torreader.gpg] https://torreader.cloud/apt stable main" \| sudo tee /etc/apt/sources.list.d/torreader.list`<br>`sudo apt update && sudo apt install torreader` |
-| **Ubuntu / Debian** (.deb) | `sudo apt install ./torreader_2.5.0_amd64.deb` |
+| **Ubuntu / Debian** (.deb) | `sudo apt install ./torreader_2.6.0_amd64.deb` |
 | **Arch Linux** | `yay -S torreader-bin` *(pending publication on AUR)* |
-| **Any distro** (AppImage) | [`TorReaderPDF-2.5.0-x86_64.AppImage`](https://github.com/FelixNgH/TorreaderPDF/releases/latest) — `chmod +x` & run (glibc 2.35+, requires system OpenGL) |
+| **Any distro** (AppImage) | [`TorReaderPDF-2.6.0-x86_64.AppImage`](https://github.com/FelixNgH/TorreaderPDF/releases/latest) — `chmod +x` & run (glibc 2.35+, requires system OpenGL) |
 
 Ships a freedesktop `.desktop` file and AppStream metadata, so it appears in your application
 menu and in "Open with" for PDFs.
@@ -72,7 +71,7 @@ menu and in "Open with" for PDFs.
 > project's name and description reused to push generic `Application-x.y.zip` archives on
 > third-party sites. Two checks settle it: the link must be on `github.com/FelixNgH/...` or
 > `torreader.cloud`, and the file name carries the product name and version
-> (`TorReader_PDF_2.5.0_portable_win64.zip`), never a bare `setup.exe`.
+> (`TorReader_PDF_2.6.0_portable_win64.zip`), never a bare `setup.exe`.
 > Found a copy elsewhere? [Open an issue](https://github.com/FelixNgH/TorreaderPDF/issues).
 
 ## Features

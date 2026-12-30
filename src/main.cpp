@@ -31,6 +31,9 @@
 #include <QEvent>
 #include <cstdio>
 #include <cstdlib>
+#ifndef _WIN32
+#include "core/WinProbeShim.h"
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
@@ -13190,6 +13193,7 @@ static int trMainImpl(int argc, char* argv[]) {
         const int watchSec = qEnvironmentVariableIntValue("TORREADER_GUILOCK_WATCH");
         std::shared_ptr<std::atomic<bool>> wdDone = std::make_shared<std::atomic<bool>>(false);
         if (watchSec > 0) {
+#ifdef _WIN32
             HANDLE mainTh = nullptr;
             DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &mainTh, 0, FALSE, DUPLICATE_SAME_ACCESS);
             std::thread([wdDone, mainTh, watchSec] {
@@ -13220,6 +13224,7 @@ static int trMainImpl(int argc, char* argv[]) {
                 fprintf(stderr, "GWATCH-STACK end\n"); fflush(stderr);
                 ResumeThread(mainTh);
             }).detach();
+#endif
         }
         static std::atomic<int> glCount{0};
         static std::atomic<int> glBlock{0};
@@ -15637,10 +15642,12 @@ static int trMainImpl(int argc, char* argv[]) {
         // DE 24/12 03h42 muc 2 (bai giu tep): TR_JOURNEY_HOLD_SAVE_MS=N giu tep dich bang handle chi FILE_SHARE_READ
         // (khong co SHARE_DELETE) trong N ms ngay truoc Ctrl+S, nhu OneDrive/antivirus. N=1000 ⇒ luu dat; N=8000 ⇒ loi dung.
         const int holdMs = qEnvironmentVariableIntValue("TR_JOURNEY_HOLD_SAVE_MS");
+#ifdef _WIN32
         HANDLE holdHandle = INVALID_HANDLE_VALUE;
         if (holdMs > 0)
             holdHandle = CreateFileW(reinterpret_cast<LPCWSTR>(workPath.utf16()), GENERIC_READ, FILE_SHARE_READ,
                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+#endif
         QElapsedTimer holdClock; holdClock.start();
         pressShortcut(QKeySequence(QStringLiteral("Ctrl+S")));
         bool saved = false;
@@ -15650,13 +15657,17 @@ static int trMainImpl(int argc, char* argv[]) {
         bool changed = false;
         for (int i = 0; i < 300 && !changed; ++i) {
             pump(100);
+#ifdef _WIN32
             if (holdHandle != INVALID_HANDLE_VALUE && holdClock.elapsed() >= holdMs) { CloseHandle(holdHandle); holdHandle = INVALID_HANDLE_VALUE; }
+#endif
             const QFileInfo fi(workPath);
             changed = fi.size() != initSize || fi.lastModified() != initMod;
             // Luu da that bai (UI bao "File is in use"): dung cho ngay, khong cho het 30 s.
             if (!changed && w.property("contentEditError").toString().contains(QStringLiteral("File is in use"))) break;
         }
+#ifdef _WIN32
         if (holdHandle != INVALID_HANDLE_VALUE) { CloseHandle(holdHandle); holdHandle = INVALID_HANDLE_VALUE; }
+#endif
         const qint64 saveWaitMs = saveClock.elapsed();
         pump(1500);
         { QFile f(workPath); if (f.open(QIODevice::ReadOnly)) { saved = f.readAll() != initBytes; } }
@@ -16147,6 +16158,7 @@ static int trMainImpl(int argc, char* argv[]) {
         // cua luong chinh (SuspendThread + StackWalk64) ra stderr. Chi cho probe.
         auto watchDone = std::make_shared<std::atomic<bool>>(false);
         {
+#ifdef _WIN32
             HANDLE mainTh = nullptr;
             DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &mainTh, 0, FALSE, DUPLICATE_SAME_ACCESS);
             std::thread([watchDone, mainTh] {
@@ -16177,6 +16189,7 @@ static int trMainImpl(int argc, char* argv[]) {
                 fprintf(stderr, "T12-STACK end\n"); fflush(stderr);
                 ResumeThread(mainTh);
             }).detach();
+#endif
         }
 
         QString saveErr; w.probeSaveViaGuiAsync(&saveErr);

@@ -54,7 +54,7 @@ bool replaceFileAtomically(const QString& source, const QString& destination,
         QFile::remove(backup);
         QFile backupFile(destination);
         bool renamed = false;
-        DWORD winErr = 0;
+        unsigned long winErr = 0;
 #ifdef _WIN32
         // DE 28/12 muc 3: tile-server va render-worker nay mo tep bang SharedPdfFile (FILE_SHARE_DELETE),
         // nen rename khong con gap ERROR_SHARING_VIOLATION (32) tu chung. Van giu vong thu lai toi 5 s,

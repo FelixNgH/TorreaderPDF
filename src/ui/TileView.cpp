@@ -11,7 +11,11 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QRegion>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <unistd.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -58,12 +62,14 @@ qint64 TileView::msSinceUserInput() {
 TileView::TileView(RenderFn render, QObject* parent) : QObject(parent), m_render(std::move(render)) {
     // DE 26/12 01h52 (muc 3): tran dem theo RAM may (~RAM/32, kep 250 MB..1 GB): 8 GB ⇒ 250 MB, 31 GB ⇒ 1 GB.
     {
+#ifdef _WIN32
         MEMORYSTATUSEX ms{};
         ms.dwLength = sizeof(ms);
-        if (GlobalMemoryStatusEx(&ms)) {
-            const qint64 ramBytes = qint64(ms.ullTotalPhys);
-            m_budget = qBound<qint64>(250LL * 1024 * 1024, ramBytes / 32, 1024LL * 1024 * 1024);
-        }
+        const qint64 ramBytes = GlobalMemoryStatusEx(&ms) ? qint64(ms.ullTotalPhys) : 0;
+#else
+        const qint64 ramBytes = qint64(sysconf(_SC_PHYS_PAGES)) * qint64(sysconf(_SC_PAGE_SIZE));
+#endif
+        if (ramBytes > 0) m_budget = qBound<qint64>(250LL * 1024 * 1024, ramBytes / 32, 1024LL * 1024 * 1024);
     }
 
     // DE 26/12 00h28 (muc B): het 300 ms khong thao tac ⇒ prewarm(). Moi thao tac (setView/setRevision) khoi dong lai.

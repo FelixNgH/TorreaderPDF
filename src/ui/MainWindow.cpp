@@ -1,6 +1,10 @@
 #include <QPainter>
 #include <QRadialGradient>
 #include "MainWindow.h"
+#ifndef _WIN32
+#include <cerrno>
+#include <signal.h>
+#endif
 #include "edit/EditRoutes.h"
 #include "ui/AnnotDeletePolicy.h"
 #include "core/PyramidTileRender.h"
